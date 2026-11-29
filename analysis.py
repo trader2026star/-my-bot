@@ -1,8 +1,9 @@
 # ============================================================
-# analysis.py — StrategyEngine V137.0 (LONG Only — 1W / 1M)
+# analysis.py — StrategyEngine V137.1 (LONG Only — 1W / 1M)
 # Long-only position engine on Monthly (1M) + Weekly (1W) closed
 # candles with Daily (1D) timing, RSI 45-66 sweet spot, volume
-# expansion, ADX trend filter, and BTC macro regime check.
+# expansion, ADX trend filter, BTC regime check, and tight
+# focused entry zone.
 # ============================================================
 
 import logging
@@ -160,7 +161,6 @@ class StrategyEngine:
                 if avg_vol_d * float(price) < 50000:
                     return False, False
 
-            # Volume expansion check on latest confirmed weekly candle vs prior average
             last_vol = float(vol_series.iloc[-1])
             prev_avg = float(vol_series.iloc[:-1].tail(8).mean()) if len(vol_series) > 1 else avg_vol_w
             vol_expanded = (prev_avg > 0) and (last_vol >= prev_avg * 1.10)
@@ -227,7 +227,6 @@ class StrategyEngine:
             score += 11 * mult
             reasons.append(struct_tag)
 
-        # RSI 45-66 sweet spot filter + anti-chase penalty above 68
         if 45.0 <= rsi <= 66.0:
             score += 6 * mult
             reasons.append(f"RSI({rsi:.1f}) Ideal")
@@ -240,7 +239,6 @@ class StrategyEngine:
         else:
             reasons.append(f"RSI({rsi:.1f})")
 
-        # ADX trend strength check on 1W
         adx_ok = True
         if label == "1W":
             if adx >= 22.0:
@@ -304,24 +302,27 @@ class StrategyEngine:
         return {"ok": ok, "score": score, "rsi": rsi_d, "atr": atr_d, "reason": "، ".join(reasons)}
 
     def _long_levels(self, df_w, df_m, price, atr_w):
-        """Computes long-term support/resistance and TP1/TP2/TP3 from 1W & 1M."""
+        """Computes ordered long-term support/resistance levels around current price."""
         try:
             w_closed = self._closed_slice(df_w, min_remaining=4)
             m_closed = self._closed_slice(df_m, min_remaining=3)
-            w_lows = w_closed["low"].tail(20).to_numpy(dtype=float) if (w_closed is not None and len(w_closed) >= 4) else np.array([price - 2 * atr_w])
-            w_highs = w_closed["high"].tail(20).to_numpy(dtype=float) if (w_closed is not None and len(w_closed) >= 4) else np.array([price + 2 * atr_w])
+            w_lows = w_closed["low"].tail(20).to_numpy(dtype=float) if (w_closed is not None and len(w_closed) >= 4) else np.array([price * 0.94])
+            w_highs = w_closed["high"].tail(20).to_numpy(dtype=float) if (w_closed is not None and len(w_closed) >= 4) else np.array([price * 1.06])
             m_lows = m_closed["low"].tail(12).to_numpy(dtype=float) if (m_closed is not None and len(m_closed) >= 3) else w_lows
             m_highs = m_closed["high"].tail(12).to_numpy(dtype=float) if (m_closed is not None and len(m_closed) >= 3) else w_highs
 
-            below_w = sorted([v for v in w_lows if v < price], reverse=True)
-            above_w = sorted([v for v in w_highs if v > price])
-            below_m = sorted([v for v in m_lows if v < price], reverse=True)
-            above_m = sorted([v for v in m_highs if v > price])
+            below_all = sorted([v for v in np.concatenate([w_lows, m_lows]) if v < price * 0.992], reverse=True)
+            above_all = sorted([v for v in np.concatenate([w_highs, m_highs]) if v > price * 1.008])
 
-            key_sup = float(below_w[0]) if below_w else float(price - 1.6 * atr_w)
-            deep_sup = float(below_m[0]) if below_m else (float(below_w[1]) if len(below_w) > 1 else float(price - 2.8 * atr_w))
-            res_low = float(above_w[0]) if above_w else float(price + 1.6 * atr_w)
-            res_high = float(above_m[0]) if above_m else (float(above_w[1]) if len(above_w) > 1 else float(price + 2.8 * atr_w))
+            key_sup = float(below_all[0]) if len(below_all) > 0 else float(price * 0.94)
+            deep_sup = float(below_all[1]) if len(below_all) > 1 else float(min(key_sup * 0.96, price * 0.90))
+            if deep_sup > key_sup:
+                key_sup, deep_sup = deep_sup, key_sup
+
+            res_low = float(above_all[0]) if len(above_all) > 0 else float(price * 1.06)
+            res_high = float(above_all[1]) if len(above_all) > 1 else float(max(res_low * 1.06, price * 1.12))
+            if res_low > res_high:
+                res_low, res_high = res_high, res_low
 
             return {
                 "key_support": key_sup,
@@ -331,46 +332,52 @@ class StrategyEngine:
             }
         except Exception:
             return {
-                "key_support": max(0.0, price - 1.6 * atr_w),
-                "deep_support": max(0.0, price - 2.8 * atr_w),
-                "resistance_low": price + 1.6 * atr_w,
-                "resistance_high": price + 2.8 * atr_w,
+                "key_support": max(0.0, price * 0.94),
+                "deep_support": max(0.0, price * 0.90),
+                "resistance_low": price * 1.06,
+                "resistance_high": price * 1.12,
             }
 
     def _build_long_plan(self, entry_price, atr_w, levels):
-        """Builds stop-loss and TP1/TP2/TP3 for LONG 1W/1M position trades."""
+        """Builds focused entry zone, stop-loss (max 14% risk), and TP1/TP2/TP3 targets."""
         if entry_price <= 0 or atr_w <= 0:
             return None
-        max_risk_pct = 16.0
+        max_risk_pct = 14.0
         min_risk_pct = 2.5
 
-        structural_sl = min(levels["key_support"], levels["deep_support"]) - 0.35 * atr_w
-        atr_sl = entry_price - 1.85 * atr_w
-        stop = max(min(structural_sl, atr_sl), entry_price * (1.0 - max_risk_pct / 100.0))
-        risk = entry_price - stop
-        if risk <= 0 or (risk / entry_price * 100) > max_risk_pct:
+        # Keep entry zone focused within a reasonable band around current price
+        entry_low = max(0.0, min(entry_price - min(0.20 * atr_w, entry_price * 0.055), entry_price * 0.945))
+        entry_high = max(entry_low * 1.005, min(entry_price + min(0.05 * atr_w, entry_price * 0.015), entry_price * 1.015))
+        entry_mid = (entry_low + entry_high) / 2.0
+
+        structural_sl = min(levels["key_support"], levels["deep_support"]) - 0.25 * atr_w
+        atr_sl = entry_mid - 1.65 * atr_w
+        sl_floor = entry_mid * (1.0 - max_risk_pct / 100.0)
+        stop = max(min(structural_sl, atr_sl), sl_floor)
+        if stop >= entry_low:
+            stop = entry_low * 0.96
+
+        risk = entry_mid - stop
+        if risk <= 0 or (risk / entry_mid * 100) > max_risk_pct:
             return None
-        if (risk / entry_price * 100) < min_risk_pct:
-            stop = entry_price * (1.0 - min_risk_pct / 100.0)
-            risk = entry_price - stop
+        if (risk / entry_mid * 100) < min_risk_pct:
+            stop = entry_mid * (1.0 - min_risk_pct / 100.0)
+            risk = entry_mid - stop
 
-        entry_low = max(0.0, entry_price - 0.25 * atr_w)
-        entry_high = entry_price + 0.05 * atr_w
-
-        tp1_cand = entry_price + 1.00 * risk
-        if levels["resistance_low"] > entry_price * 1.03 and levels["resistance_low"] < entry_price + 1.35 * risk:
+        tp1_cand = entry_mid + 1.10 * risk
+        if levels["resistance_low"] > entry_mid * 1.03 and levels["resistance_low"] < entry_mid + 1.45 * risk:
             tp1 = max(tp1_cand, levels["resistance_low"])
         else:
             tp1 = tp1_cand
 
-        tp2_cand = entry_price + 1.95 * risk
-        if levels["resistance_high"] > tp1 * 1.04 and levels["resistance_high"] < entry_price + 2.60 * risk:
+        tp2_cand = entry_mid + 2.00 * risk
+        if levels["resistance_high"] > tp1 * 1.04 and levels["resistance_high"] < entry_mid + 2.75 * risk:
             tp2 = levels["resistance_high"]
         else:
             tp2 = tp2_cand
 
-        tp3 = max(tp2 + 0.85 * risk, entry_price + 2.95 * risk)
-        tp2_rr = abs(tp2 - entry_price) / max(risk, 1e-12)
+        tp3 = max(tp2 + 0.85 * risk, entry_mid + 3.00 * risk)
+        tp2_rr = abs(tp2 - entry_mid) / max(risk, 1e-12)
         if tp2_rr < MIN_TP2_RR:
             return None
 
@@ -381,7 +388,7 @@ class StrategyEngine:
             "tp1": tp1,
             "tp2": tp2,
             "tp3": tp3,
-            "risk_pct": round(risk / entry_price * 100, 2),
+            "risk_pct": round(risk / entry_mid * 100, 2),
             "tp2_rr": round(tp2_rr, 2),
         }
 
@@ -441,10 +448,7 @@ class StrategyEngine:
             d_info = self._daily_long_timing(daily) if len(daily) >= 31 else {"ok": True, "score": 8, "reason": "1D N/A"}
 
             vol_bonus = 6 if vol_expanded else 0
-            btc_penalty = 0
-            if asset_type == "crypto" and not btc_bullish:
-                btc_penalty = -12
-
+            btc_penalty = -12 if (asset_type == "crypto" and not btc_bullish) else 0
             effective_min_score = self.min_score + (6 if (asset_type == "crypto" and not btc_bullish) else 0)
 
             if has_monthly:
@@ -465,9 +469,9 @@ class StrategyEngine:
 
             if macro_ok and total_score >= effective_min_score:
                 plan = self._build_long_plan(ref_price, atr_w, levels)
-                if plan and (plan["stop_loss"] < ref_price < plan["tp1"]):
+                if plan and (plan["stop_loss"] < plan["entry_low"] <= plan["entry_high"] < plan["tp1"]):
                     quality = "A+" if total_score >= 88 else "A" if total_score >= 80 else "B+"
-                    reason = f"LONG ONLY [1W/1M Closed] | V137.0 | 1W: {w_info['reason']} | Vol: {vol_tag}"
+                    reason = f"LONG ONLY [1W/1M Closed] | V137.1 | 1W: {w_info['reason']} | Vol: {vol_tag}"
                     decimals = 10 if ref_price < 0.0001 else 8 if ref_price < 0.01 else 7 if ref_price < 0.1 else 6 if ref_price < 1 else 4 if ref_price < 100 else 2
 
                     signal = build_signal(
@@ -482,7 +486,7 @@ class StrategyEngine:
                         reason,
                         {
                             "quality": quality,
-                            "trade_style": "LONG_ONLY_1W_1M_V137",
+                            "trade_style": "LONG_ONLY_1W_1M_V137_1",
                             "regime": "BULLISH_MACRO",
                             "adx": round(w_info["adx"], 1),
                             "tp2_rr": plan["tp2_rr"],
