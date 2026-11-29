@@ -1,8 +1,8 @@
 # ============================================================
-# main.py — Bot V136.2 (LONG Only — Weekly & Monthly)
+# main.py — Bot V137.0 (LONG Only — Weekly & Monthly)
 # Long-only position engine on Weekly (1W) and Monthly (1M)
-# with Daily (1D) timing, TP1/TP2/TP3 tracking, and safe
-# Telegram HTML/plain-text fallback sender.
+# with Daily (1D) timing, BTC regime guard, TP1/TP2/TP3
+# tracking, and safe Telegram HTML/plain-text fallback sender.
 # ============================================================
 
 import os
@@ -57,6 +57,7 @@ _all_markets_cache = []
 _markets_cache_time = 0
 _sent_signals_cache = {}
 _active_pos_cache = {"items": [], "ts": 0.0}
+_btc_regime_cache = {"bullish": True, "ts": 0.0}
 SIGNAL_COOLDOWN_SECONDS = 86400 * 3
 MAX_SAME_DIRECTION_PER_SCAN = 5
 MAX_TRACKED_POSITIONS = 15
@@ -410,6 +411,30 @@ def configure_webhook():
         logger.error("Webhook setup error: %s", exc)
 
 
+def get_btc_bullish_status(force=False):
+    """Returns whether BTC is structurally bullish on 1W/1M (cached for 15 minutes)."""
+    now_ts = time.time()
+    with cache_lock:
+        if not force and (now_ts - _btc_regime_cache["ts"]) < 900:
+            return bool(_btc_regime_cache["bullish"])
+    try:
+        _, w1, _ = fetch_ohlcv("BTC/USDT:USDT", "1w", 80)
+        _, mn1, _ = fetch_ohlcv("BTC/USDT:USDT", "1m", 48)
+        if not w1 or len(w1) < 9:
+            return True
+        df_w = engine.prepare_dataframe(w1)
+        df_m = engine.prepare_dataframe(mn1)
+        m_l = engine._macro_long_structure(df_m, "1M")
+        w_l = engine._macro_long_structure(df_w, "1W", boost_without_monthly=len(df_m) < 6)
+        is_bull = bool(w_l["ok"] and (m_l["ok"] or len(df_m) < 6))
+        with cache_lock:
+            _btc_regime_cache["bullish"] = is_bull
+            _btc_regime_cache["ts"] = now_ts
+        return is_bull
+    except Exception:
+        return True
+
+
 def get_macro_long_regime(force=False):
     """Evaluates Weekly (1W) & Monthly (1M) LONG readiness on BTC and ETH."""
     leaders = ["BTC/USDT:USDT", "ETH/USDT:USDT"]
@@ -502,7 +527,7 @@ def monitor_tracked_positions(chat_id=None):
 
             d = decimals_for(current_price)
             msg = (
-                "🟢 <b>متابعة صفقة شراء طويلة المدى (LONG — 1W/1M) — V136.2</b>\n"
+                "🟢 <b>متابعة صفقة شراء طويلة المدى (LONG — 1W/1M) — V137.0</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> (LONG)\n"
                 f"💵 <b>السعر الحالي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -526,10 +551,10 @@ def monitor_tracked_positions(chat_id=None):
             logger.debug("Monitor position error for %s: %s", pos.get("resolved"), exc)
 
 
-def analyze_symbol(symbol_raw, chat_id=None, manual=False, direction_counts=None):
+def analyze_symbol(symbol_raw, chat_id=None, manual=False, direction_counts=None, btc_bullish=None):
     try:
         resolved, w1, asset_type = fetch_ohlcv(symbol_raw, "1w", 120)
-        if not resolved or not w1 or len(w1) < 8:
+        if not resolved or not w1 or len(w1) < 9:
             if manual:
                 tg_send(f"❌ الأصل <code>{symbol_raw}</code> غير متوفر أو بياناته الأسبوعية (1W) غير كافية.", chat_id)
             return False, None
@@ -555,9 +580,19 @@ def analyze_symbol(symbol_raw, chat_id=None, manual=False, direction_counts=None
                 )
                 return True, None
 
+        if btc_bullish is None:
+            btc_bullish = get_btc_bullish_status(force=False)
+
         scan_stats["scanned_pairs"] += 1
         direction, price, signal = engine.analyze_market_structure(
-            daily, ohlcv_4h=None, ohlcv_1h=None, asset_type=asset_type, ohlcv_15m=None, ohlcv_1w=w1, ohlcv_1m=mn1
+            daily,
+            ohlcv_4h=None,
+            ohlcv_1h=None,
+            asset_type=asset_type,
+            ohlcv_15m=None,
+            ohlcv_1w=w1,
+            ohlcv_1m=mn1,
+            btc_bullish=btc_bullish,
         )
         market_tag = {"crypto": "🪙 Crypto", "stock": "📈 Stocks / ETFs", "forex": "💱 Forex / Metals"}.get(asset_type, "📊 Market")
         details = (signal or {}).get("details", {}) or {}
@@ -587,10 +622,10 @@ def analyze_symbol(symbol_raw, chat_id=None, manual=False, direction_counts=None
             rr_tp2 = _calc_rr(signal.get("entry_low"), signal.get("entry_high"), signal.get("stop_loss"), tps[1])
 
             msg = (
-                "🟢 <b>MY EXPERT LONG-ONLY BOT V136.2 (1W / 1M)</b>\n"
+                "🟢 <b>MY EXPERT LONG-ONLY BOT V137.0 (1W / 1M)</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"🏷️ <b>السوق:</b> {market_tag}\n"
-                "🕰️ <b>الفريمات:</b> <b>أسبوعي (1W) + شهري (1M)</b> + توقيت يومي (1D)\n"
+                "🕰️ <b>الفريمات:</b> <b>أسبوعي (1W) + شهري (1M)</b> مغلق + توقيت يومي (1D)\n"
                 "🟢 <b>شراء طويل المدى LONG فقط</b>\n\n"
                 f"💎 <b>الأصل:</b> <code>{resolved}</code>\n"
                 f"⭐ <b>التقييم:</b> <code>{sig_score}/100</code> ({details.get('quality','A')})\n\n"
@@ -651,10 +686,11 @@ def run_full_scan(chat_id=None):
         return
     try:
         monitor_tracked_positions(chat_id=chat_id)
+        btc_bullish = get_btc_bullish_status(force=True)
         macro_info = get_macro_long_regime(force=True)
         if chat_id:
             tg_send(
-                "🟢 <b>جارٍ فحص فرص الشراء (LONG ONLY) على الفريم الأسبوعي والشهري (1W / 1M — V136.2)...</b>\n"
+                "🟢 <b>جارٍ فحص فرص الشراء (LONG ONLY) على الفريم الأسبوعي والشهري (1W / 1M — V137.0)...</b>\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -663,7 +699,13 @@ def run_full_scan(chat_id=None):
         direction_counts = {"LONG": 0}
         for sym in symbols:
             try:
-                ok, _ = analyze_symbol(sym, chat_id=None, manual=False, direction_counts=direction_counts)
+                ok, _ = analyze_symbol(
+                    sym,
+                    chat_id=None,
+                    manual=False,
+                    direction_counts=direction_counts,
+                    btc_bullish=btc_bullish,
+                )
                 if ok:
                     found += 1
             except Exception as exc:
@@ -698,7 +740,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "🟢 <b>MY EXPERT LONG-ONLY BOT V136.2</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+    "🟢 <b>MY EXPERT LONG-ONLY BOT V137.0</b>\n━━━━━━━━━━━━━━━━━━\n\n"
     "📈 <b>الاتجاه:</b> شراء (<b>LONG</b>) فقط على الفريم <b>الأسبوعي (1W) + الشهري (1M)</b>\n"
     "🧭 <b>الأسواق:</b> Crypto + Stocks/ETFs + Forex/Metals\n"
     "📌 أرسل BTC أو ETH أو SOXS أو XAUUSD أو أي رمز مدعوم\n"
@@ -754,7 +796,7 @@ def handle_update(data):
 
 @app.route("/")
 def index():
-    return jsonify({"status": "running", "version": "V136.2-LONG-Only-1W-1M", "stats": scan_stats})
+    return jsonify({"status": "running", "version": "V137.0-LONG-Only-1W-1M", "stats": scan_stats})
 
 
 @app.route("/health")
@@ -777,7 +819,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot V136.2 bootstrapped: LONG Only on Weekly & Monthly.")
+    logger.info("Bot V137.0 bootstrapped: LONG Only on Weekly & Monthly.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
