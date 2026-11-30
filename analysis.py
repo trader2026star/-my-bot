@@ -76,7 +76,11 @@ class StrategyEngine:
         self.total_capital = max(1.0, float(capital))
         self.risk_per_trade = min(max(float(risk_per_trade), 0.001), 0.02)
         self.min_score = int(min_score)
-        dirs = tuple(str(d).upper() for d in (allowed_directions or ("LONG",)) if str(d).upper() in ("LONG", "SHORT"))
+        dirs = tuple(
+            str(d).upper()
+            for d in (allowed_directions or ("LONG",))
+            if str(d).upper() in ("LONG", "SHORT")
+        )
         self.allowed_directions = dirs or ("LONG",)
 
     # ---------------- Indicators ----------------
@@ -223,9 +227,9 @@ class StrategyEngine:
         h = df["high"].values
         l = df["low"].values
         for i in range(lookback, len(df) - lookback):
-            if h[i] >= max(h[i-lookback:i]) and h[i] >= max(h[i+1:i+lookback+1]):
+            if h[i] >= max(h[i - lookback : i]) and h[i] >= max(h[i + 1 : i + lookback + 1]):
                 highs.append((i, float(h[i])))
-            if l[i] <= min(l[i-lookback:i]) and l[i] <= min(l[i+1:i+lookback+1]):
+            if l[i] <= min(l[i - lookback : i]) and l[i] <= min(l[i + 1 : i + lookback + 1]):
                 lows.append((i, float(l[i])))
         return highs, lows
 
@@ -236,7 +240,7 @@ class StrategyEngine:
         v = pd.to_numeric(df["volume"], errors="coerce")
         if v.isna().all() or float(v.iloc[-1]) <= 0:
             return 1.0
-        base = v.iloc[-n-1:-1].replace(0, np.nan).mean()
+        base = v.iloc[-n - 1 : -1].replace(0, np.nan).mean()
         if not np.isfinite(base) or base <= 0:
             return 1.0
         return float(v.iloc[-1] / base)
@@ -289,8 +293,16 @@ class StrategyEngine:
                 score += 5
                 reasons.append("recent bearish BOS")
 
-        return score, {"close": close, "ema20": ema20, "ema50": ema50, "rsi": rsi, "adx": adx,
-                       "macd": macd_v, "macd_signal": sig_v, "reasons": reasons}
+        return score, {
+            "close": close,
+            "ema20": ema20,
+            "ema50": ema50,
+            "rsi": rsi,
+            "adx": adx,
+            "macd": macd_v,
+            "macd_signal": sig_v,
+            "reasons": reasons,
+        }
 
     def _daily_bias(self, d1, direction):
         d = self._closed(d1, 40)
@@ -343,10 +355,18 @@ class StrategyEngine:
         if direction == "LONG":
             prior_low = float(prev["low"].min())
             sweep = float(last["low"]) < prior_low and float(last["close"]) > prior_low
-            return sweep, prior_low, {"prior_level": prior_low, "last_low": float(last["low"]), "last_close": float(last["close"])}
+            return sweep, prior_low, {
+                "prior_level": prior_low,
+                "last_low": float(last["low"]),
+                "last_close": float(last["close"]),
+            }
         prior_high = float(prev["high"].max())
         sweep = float(last["high"]) > prior_high and float(last["close"]) < prior_high
-        return sweep, prior_high, {"prior_level": prior_high, "last_high": float(last["high"]), "last_close": float(last["close"])}
+        return sweep, prior_high, {
+            "prior_level": prior_high,
+            "last_high": float(last["high"]),
+            "last_close": float(last["close"]),
+        }
 
     def _find_zone(self, df, direction):
         d = self._closed(df, 40)
@@ -628,16 +648,27 @@ class StrategyEngine:
         **kwargs,
     ):
         if any(x is None for x in [ohlcv_1d, ohlcv_4h, ohlcv_1h, ohlcv_15m]):
-            return self._neutral("WAIT: missing 1D/4H/1H/15M data")
+            msg = "WAIT: missing 1D/4H/1H/15M data"
+            logger.info("[DIAG] %s", msg)
+            return self._neutral(msg)
 
         candidates = []
+        rejections = []
 
         for direction in self.allowed_directions:
             macro_score, macro_ok, macro = self._macro_score(ohlcv_1w, ohlcv_1m, direction)
-            day_ok, day_score, day = self._daily_bias(ohlcv_1d, direction)
-            anti_ok, anti_score, anti = self._anti_chase(ohlcv_1d, ohlcv_4h, ohlcv_1h, direction)
+            if not macro_ok:
+                rejections.append(f"{direction}: macro_ok=False (macro_score={macro_score})")
+                continue
 
-            if not macro_ok or not day_ok or not anti_ok:
+            day_ok, day_score, day = self._daily_bias(ohlcv_1d, direction)
+            if not day_ok:
+                rejections.append(f"{direction}: day_ok=False (day_score={day_score})")
+                continue
+
+            anti_ok, anti_score, anti = self._anti_chase(ohlcv_1d, ohlcv_4h, ohlcv_1h, direction)
+            if not anti_ok:
+                rejections.append(f"{direction}: anti_chase failed ({anti})")
                 continue
 
             btc_bonus = 0
@@ -646,32 +677,46 @@ class StrategyEngine:
                     btc_bonus = 7
                 elif direction == "SHORT" and btc_bearish is True:
                     btc_bonus = 7
-                elif (direction == "LONG" and btc_bearish is True) or (direction == "SHORT" and btc_bullish is True):
+                elif (direction == "LONG" and btc_bearish is True) or (
+                    direction == "SHORT" and btc_bullish is True
+                ):
                     btc_bonus = -8
 
             zone = self._find_zone(ohlcv_1h, direction)
             if not zone:
+                rejections.append(f"{direction}: no valid 1H zone")
                 continue
 
             try:
                 current = float(self._closed(ohlcv_1h, 45)["close"].iloc[-1])
             except Exception:
+                rejections.append(f"{direction}: missing closed 1H price")
                 continue
 
             plan = self._plan(ohlcv_1h, direction, zone, current)
-            if not plan or not plan["in_zone"]:
+            if not plan:
+                rejections.append(f"{direction}: plan invalid or risk_pct out of 1.2%-10% range")
+                continue
+            if not plan["in_zone"]:
+                rejections.append(
+                    f"{direction}: outside zone (price={current:.6g}, zone={plan['entry_low']:.6g}-{plan['entry_high']:.6g})"
+                )
                 continue
 
             confirm_ok, confirm_score, confirm, confirm_reason = self._entry_confirmation(
                 ohlcv_1h, ohlcv_15m, direction
             )
             if not confirm_ok:
+                rejections.append(
+                    f"{direction}: 15M confirmation failed (score={confirm_score}, reasons={confirm_reason or 'none'})"
+                )
                 continue
 
             score = macro_score + day_score + anti_score + confirm_score + btc_bonus
             score = max(0, min(100, int(round(score))))
 
             if score < self.min_score:
+                rejections.append(f"{direction}: total score {score} < min_score {self.min_score}")
                 continue
 
             rsi = confirm["m15"]["rsi"]
@@ -714,9 +759,9 @@ class StrategyEngine:
             )
 
         if not candidates:
-            return self._neutral(
-                "NO TRADE: no fresh LONG confirmed setup; anti-chase/zone/entry filters active"
-            )
+            diag = " | ".join(rejections) if rejections else "no candidate passed"
+            logger.info("[DIAG] %s", diag)
+            return self._neutral(f"NO TRADE → {diag}", {"rejections": rejections})
 
         candidates.sort(key=lambda x: x[0], reverse=True)
         return candidates[0][1]
