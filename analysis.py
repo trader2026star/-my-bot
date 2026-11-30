@@ -1,6 +1,6 @@
 # ============================================================
-# analysis.py — MY EXPERT CRYPTO BOT V138.1
-# LONG + SHORT | Anti-Chase | Pullback Confirmation
+# analysis.py — MY EXPERT CRYPTO BOT V138.1 (LONG ONLY)
+# LONG Only | Anti-Chase | Pullback Confirmation
 # 1M/1W Macro -> 1D Bias -> 4H Setup -> 1H Zone -> 15M Entry
 # Signal-only: NEVER places exchange orders.
 # ============================================================
@@ -56,8 +56,8 @@ def build_signal(
 
 class StrategyEngine:
     """
-    V138:
-      - Both LONG and SHORT.
+    V138.1 (LONG ONLY):
+      - LONG signals only.
       - Uses closed candles only.
       - Separates macro, setup, zone and entry confirmation.
       - Strong anti-chase protection.
@@ -65,10 +65,19 @@ class StrategyEngine:
       - Supports crypto, stocks/ETFs and FX/metals.
     """
 
-    def __init__(self, capital=10000, risk_per_trade=0.01, min_score=MIN_SCORE_DEFAULT, **kwargs):
+    def __init__(
+        self,
+        capital=10000,
+        risk_per_trade=0.01,
+        min_score=MIN_SCORE_DEFAULT,
+        allowed_directions=("LONG",),
+        **kwargs,
+    ):
         self.total_capital = max(1.0, float(capital))
         self.risk_per_trade = min(max(float(risk_per_trade), 0.001), 0.02)
         self.min_score = int(min_score)
+        dirs = tuple(str(d).upper() for d in (allowed_directions or ("LONG",)) if str(d).upper() in ("LONG", "SHORT"))
+        self.allowed_directions = dirs or ("LONG",)
 
     # ---------------- Indicators ----------------
 
@@ -186,7 +195,6 @@ class StrategyEngine:
         df = StrategyEngine.prepare_dataframe(df)
         if df is None or len(df) < minimum:
             return None
-        # Always remove the currently-forming candle.
         return df.iloc[:-1].copy()
 
     @staticmethod
@@ -313,7 +321,6 @@ class StrategyEngine:
             score += min(20, max(0, ms))
             info["monthly"] = mi
 
-        # Macro must agree, but monthly is allowed to be neutral.
         if direction == "LONG":
             ok = wi["close"] >= wi["ema50"] and wi["rsi"] < 75
             if m is not None:
@@ -349,13 +356,11 @@ class StrategyEngine:
         if not atr or atr <= 0:
             return None
 
-        # Prefer a recent impulse origin, otherwise use a recent swing range.
         recent = d.iloc[-12:]
         if direction == "LONG":
             lows = recent["low"].astype(float)
             zone_low = float(lows.min())
             zone_high = zone_low + max(0.65 * atr, float(d["close"].iloc[-1]) * 0.004)
-            # Pull the zone upward toward the most recent local body when sensible.
             for i in range(len(recent) - 2, -1, -1):
                 row = recent.iloc[i]
                 if row["close"] < row["open"]:
@@ -413,7 +418,6 @@ class StrategyEngine:
             score += 15
             reasons.append("liquidity sweep")
 
-        # MSS/BOS using the last few closed candles.
         if direction == "LONG":
             prior_high = float(q["high"].iloc[-7:-1].max())
             mss = float(q["close"].iloc[-1]) > prior_high
@@ -437,7 +441,6 @@ class StrategyEngine:
             score += 7
             reasons.append("1H FVG")
 
-        # Avoid an entry if the final candle is a huge chase candle.
         atr15 = self._last_val(self._atr(q), 0.0)
         body = abs(float(q["close"].iloc[-1]) - float(q["open"].iloc[-1]))
         impulse = bool(atr15 and body > 1.8 * atr15)
@@ -487,7 +490,6 @@ class StrategyEngine:
             room_to_low = (price - last_swing_low) / atr1
             extended = dist_atr > 2.25 or daily_dist > 2.75 or room_to_low < 0.65
 
-        # Last 6 H1 candles: reject a one-way vertical move.
         move = (price - float(h1c["close"].iloc[-7])) / max(1e-12, float(h1c["close"].iloc[-7]))
         if direction == "LONG" and move > 0.08:
             extended = True
@@ -515,7 +517,6 @@ class StrategyEngine:
         if direction == "LONG":
             entry_low = zone["low"]
             entry_high = zone["high"]
-            # Signal only if price is actually in/very close to the zone.
             tolerance = max(0.35 * atr, current_price * 0.006)
             in_zone = entry_low - tolerance <= current_price <= entry_high + tolerance
             structural = min(entry_low, float(d["low"].iloc[-8:].min()))
@@ -523,7 +524,6 @@ class StrategyEngine:
             risk = current_price - stop
             if risk <= 0:
                 return None
-            # Do not use an absurdly tight stop.
             stop = min(stop, current_price - max(0.018 * current_price, 0.9 * atr))
             risk = current_price - stop
             tp1 = current_price + 1.0 * risk
@@ -627,13 +627,12 @@ class StrategyEngine:
         btc_bearish=None,
         **kwargs,
     ):
-        # Lower timeframes are mandatory for a fresh signal.
         if any(x is None for x in [ohlcv_1d, ohlcv_4h, ohlcv_1h, ohlcv_15m]):
             return self._neutral("WAIT: missing 1D/4H/1H/15M data")
 
         candidates = []
 
-        for direction in ("LONG", "SHORT"):
+        for direction in self.allowed_directions:
             macro_score, macro_ok, macro = self._macro_score(ohlcv_1w, ohlcv_1m, direction)
             day_ok, day_score, day = self._daily_bias(ohlcv_1d, direction)
             anti_ok, anti_score, anti = self._anti_chase(ohlcv_1d, ohlcv_4h, ohlcv_1h, direction)
@@ -641,7 +640,6 @@ class StrategyEngine:
             if not macro_ok or not day_ok or not anti_ok:
                 continue
 
-            # BTC is a context filter, never an automatic bullish default.
             btc_bonus = 0
             if str(asset_type).lower() in ("crypto", "cryptocurrency"):
                 if direction == "LONG" and btc_bullish is True:
@@ -673,7 +671,6 @@ class StrategyEngine:
             score = macro_score + day_score + anti_score + confirm_score + btc_bonus
             score = max(0, min(100, int(round(score))))
 
-            # A signal needs actual entry confirmation, not just aligned trends.
             if score < self.min_score:
                 continue
 
@@ -718,10 +715,9 @@ class StrategyEngine:
 
         if not candidates:
             return self._neutral(
-                "NO TRADE: no fresh confirmed setup; anti-chase/zone/entry filters active"
+                "NO TRADE: no fresh LONG confirmed setup; anti-chase/zone/entry filters active"
             )
 
-        # If both directions somehow qualify, use the higher score.
         candidates.sort(key=lambda x: x[0], reverse=True)
         return candidates[0][1]
 
