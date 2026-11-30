@@ -198,6 +198,16 @@ class StrategyEngine:
             return default
 
     @staticmethod
+    def _last_val(series, default=0.0):
+        try:
+            if series is None or len(series) == 0:
+                return default
+            x = float(series.iloc[-1])
+            return x if math.isfinite(x) else default
+        except Exception:
+            return default
+
+    @staticmethod
     def _swing_points(df, lookback=3):
         highs, lows = [], []
         if df is None or len(df) < lookback * 2 + 3:
@@ -226,14 +236,14 @@ class StrategyEngine:
     # ---------------- Structure ----------------
 
     def _trend_score(self, df, direction):
-        close = self._last(df, "close")
-        ema20 = self._last(self._ema(df["close"], 20))
-        ema50 = self._last(self._ema(df["close"], 50))
-        rsi = self._last(self._rsi(df["close"]))
-        adx = self._last(self._adx(df))
+        close = self._last(df, "close", 0.0)
+        ema20 = self._last_val(self._ema(df["close"], 20), close)
+        ema50 = self._last_val(self._ema(df["close"], 50), close)
+        rsi = self._last_val(self._rsi(df["close"]), 50.0)
+        adx = self._last_val(self._adx(df), 0.0)
         macd, sig = self._macd(df["close"])
-        macd_v = self._last(macd)
-        sig_v = self._last(sig)
+        macd_v = self._last_val(macd, 0.0)
+        sig_v = self._last_val(sig, 0.0)
 
         score = 0
         reasons = []
@@ -251,7 +261,7 @@ class StrategyEngine:
                 score -= 8
             if adx >= 18:
                 score += 4
-            if close > float(df["close"].iloc[-5:-1].max()):
+            if len(df) >= 6 and close > float(df["close"].iloc[-5:-1].max()):
                 score += 5
                 reasons.append("recent bullish BOS")
         else:
@@ -267,7 +277,7 @@ class StrategyEngine:
                 score -= 8
             if adx >= 18:
                 score += 4
-            if close < float(df["close"].iloc[-5:-1].min()):
+            if len(df) >= 6 and close < float(df["close"].iloc[-5:-1].min()):
                 score += 5
                 reasons.append("recent bearish BOS")
 
@@ -335,7 +345,7 @@ class StrategyEngine:
         d = self._closed(df, 40)
         if d is None:
             return None
-        atr = self._last(self._atr(d), 14)
+        atr = self._last_val(self._atr(d), 0.0)
         if not atr or atr <= 0:
             return None
 
@@ -344,7 +354,6 @@ class StrategyEngine:
         if direction == "LONG":
             lows = recent["low"].astype(float)
             zone_low = float(lows.min())
-            idx = int(lows.idxmin() is not None)  # deterministic no-op
             zone_high = zone_low + max(0.65 * atr, float(d["close"].iloc[-1]) * 0.004)
             # Pull the zone upward toward the most recent local body when sensible.
             for i in range(len(recent) - 2, -1, -1):
@@ -429,7 +438,7 @@ class StrategyEngine:
             reasons.append("1H FVG")
 
         # Avoid an entry if the final candle is a huge chase candle.
-        atr15 = self._last(self._atr(q), 14)
+        atr15 = self._last_val(self._atr(q), 0.0)
         body = abs(float(q["close"].iloc[-1]) - float(q["open"].iloc[-1]))
         impulse = bool(atr15 and body > 1.8 * atr15)
 
@@ -456,19 +465,20 @@ class StrategyEngine:
             return False, 0, {"reason": "missing anti-chase data"}
 
         price = float(h1c["close"].iloc[-1])
-        atr1 = self._last(self._atr(h1c), 14)
-        ema20_1 = self._last(self._ema(h1c["close"], 20))
-        ema20_d = self._last(self._ema(d["close"], 20))
+        atr1 = self._last_val(self._atr(h1c), 0.0)
+        ema20_1 = self._last_val(self._ema(h1c["close"], 20), price)
+        ema20_d = self._last_val(self._ema(d["close"], 20), float(d["close"].iloc[-1]))
+        atr_d = self._last_val(self._atr(d), 0.0)
 
-        if not atr1 or not ema20_1 or not ema20_d:
+        if not atr1 or atr1 <= 0 or not ema20_1 or not ema20_d:
             return False, 0, {"reason": "invalid ATR/EMA"}
 
         dist_atr = abs(price - ema20_1) / atr1
-        daily_dist = abs(float(d["close"].iloc[-1]) - ema20_d) / max(1e-12, float(self._atr(d).iloc[-1]))
+        daily_dist = abs(float(d["close"].iloc[-1]) - ema20_d) / max(1e-12, atr_d)
 
         highs, lows = self._swing_points(h1c, 3)
-        last_swing_high = highs[-1][1] if highs else max(h1c["high"].iloc[-10:-1])
-        last_swing_low = lows[-1][1] if lows else min(h1c["low"].iloc[-10:-1])
+        last_swing_high = highs[-1][1] if highs else float(h1c["high"].iloc[-10:-1].max())
+        last_swing_low = lows[-1][1] if lows else float(h1c["low"].iloc[-10:-1].min())
 
         if direction == "LONG":
             room_to_high = (last_swing_high - price) / atr1
@@ -498,7 +508,7 @@ class StrategyEngine:
         d = self._closed(h1, 45)
         if d is None or zone is None:
             return None
-        atr = self._last(self._atr(d), 14)
+        atr = self._last_val(self._atr(d), 0.0)
         if not atr:
             return None
 
@@ -667,11 +677,7 @@ class StrategyEngine:
             if score < self.min_score:
                 continue
 
-            if direction == "LONG":
-                rsi = confirm["m15"]["rsi"]
-            else:
-                rsi = confirm["m15"]["rsi"]
-
+            rsi = confirm["m15"]["rsi"]
             risk = self.calculate_risk_management(current, plan["stop"], direction)
 
             details = {
@@ -725,7 +731,6 @@ class StrategyEngine:
             direction = str(position.get("direction", "LONG")).upper()
             sl = float(position["stop_loss"])
             tp1, tp2, tp3 = [float(x) for x in position["take_profits"][:3]]
-            entry = float(position.get("entry_price", (position.get("entry_low", 0) + position.get("entry_high", 0)) / 2))
         except Exception:
             return "HOLD"
 
