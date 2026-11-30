@@ -1,8 +1,8 @@
 # ============================================================
-# analysis.py — StrategyEngine V137.1 (LONG Only — 1W / 1M)
+# analysis.py — StrategyEngine V137.2 (LONG Only — 1W / 1M)
 # Long-only position engine on Monthly (1M) + Weekly (1W) closed
-# candles with Daily (1D) timing, RSI 45-66 sweet spot, volume
-# expansion, ADX trend filter, BTC regime check, and tight
+# candles with Daily (1D) timing, balanced RSI scoring,
+# volume expansion, ADX trend filter, BTC regime check, and
 # focused entry zone.
 # ============================================================
 
@@ -227,10 +227,14 @@ class StrategyEngine:
             score += 11 * mult
             reasons.append(struct_tag)
 
+        # Balanced RSI scoring: 45-66 ideal, 35-45 healthy pullback on macro, >68 late chase penalty
         if 45.0 <= rsi <= 66.0:
             score += 6 * mult
             reasons.append(f"RSI({rsi:.1f}) Ideal")
-        elif 38.0 <= rsi < 45.0 or 66.0 < rsi <= 68.0:
+        elif 35.0 <= rsi < 45.0:
+            score += 4 * mult
+            reasons.append(f"RSI({rsi:.1f}) Pullback")
+        elif 66.0 < rsi <= 68.0:
             score += 2 * mult
             reasons.append(f"RSI({rsi:.1f})")
         elif rsi > 68.0:
@@ -252,9 +256,11 @@ class StrategyEngine:
                 score -= 6
                 reasons.append(f"ADX({adx:.1f}) Weak")
 
+        min_rsi_floor = 34.0 if label == "1M" else 36.0
         ok = (
             (close >= ema_fast * 0.96)
             and (struct_ok or (ema_fast >= ema_slow * 0.97 and hist >= 0))
+            and (rsi >= min_rsi_floor)
             and (rsi <= 68.0)
             and (adx_ok if label == "1W" else True)
         )
@@ -345,7 +351,6 @@ class StrategyEngine:
         max_risk_pct = 14.0
         min_risk_pct = 2.5
 
-        # Keep entry zone focused within a reasonable band around current price
         entry_low = max(0.0, min(entry_price - min(0.20 * atr_w, entry_price * 0.055), entry_price * 0.945))
         entry_high = max(entry_low * 1.005, min(entry_price + min(0.05 * atr_w, entry_price * 0.015), entry_price * 1.015))
         entry_mid = (entry_low + entry_high) / 2.0
@@ -419,7 +424,7 @@ class StrategyEngine:
                                  asset_type="crypto", ohlcv_15m=None,
                                  ohlcv_1w=None, ohlcv_1m=None, btc_bullish=True):
         """LONG-only analysis on Monthly (1M) + Weekly (1W) closed candles with Daily (1D) timing,
-        RSI 45-66 filter, volume expansion, ADX filter, and BTC regime filter."""
+        balanced RSI scoring, volume expansion, ADX filter, and BTC regime check."""
         neutral = self._make_neutral()
         try:
             daily = self.prepare_dataframe(ohlcv_daily)
@@ -452,7 +457,7 @@ class StrategyEngine:
             effective_min_score = self.min_score + (6 if (asset_type == "crypto" and not btc_bullish) else 0)
 
             if has_monthly:
-                macro_ok = (m_info["ok"] and w_info["ok"]) or (m_info["score"] >= 20 and w_info["ok"] and w_info["score"] >= 26)
+                macro_ok = (m_info["ok"] and w_info["ok"]) or (m_info["score"] >= 18 and w_info["ok"] and w_info["score"] >= 26)
             else:
                 macro_ok = w_info["ok"] and w_info["score"] >= 34
 
@@ -471,7 +476,7 @@ class StrategyEngine:
                 plan = self._build_long_plan(ref_price, atr_w, levels)
                 if plan and (plan["stop_loss"] < plan["entry_low"] <= plan["entry_high"] < plan["tp1"]):
                     quality = "A+" if total_score >= 88 else "A" if total_score >= 80 else "B+"
-                    reason = f"LONG ONLY [1W/1M Closed] | V137.1 | 1W: {w_info['reason']} | Vol: {vol_tag}"
+                    reason = f"LONG ONLY [1W/1M Closed] | V137.2 | 1W: {w_info['reason']} | Vol: {vol_tag}"
                     decimals = 10 if ref_price < 0.0001 else 8 if ref_price < 0.01 else 7 if ref_price < 0.1 else 6 if ref_price < 1 else 4 if ref_price < 100 else 2
 
                     signal = build_signal(
@@ -486,7 +491,7 @@ class StrategyEngine:
                         reason,
                         {
                             "quality": quality,
-                            "trade_style": "LONG_ONLY_1W_1M_V137_1",
+                            "trade_style": "LONG_ONLY_1W_1M_V137_2",
                             "regime": "BULLISH_MACRO",
                             "adx": round(w_info["adx"], 1),
                             "tp2_rr": plan["tp2_rr"],
@@ -504,8 +509,9 @@ class StrategyEngine:
                     )
                     return "LONG", ref_price, signal
 
+            extra_note = "" if macro_ok else " (الهيكل الشهري/الأسبوعي لم يكتمل بالكامل)"
             return "NEUTRAL", 0.0, self._make_neutral(
-                f"لا توجد فرصة شراء (LONG) أسبوعية/شهرية مكتملة حالياً ({total_score}/{effective_min_score})",
+                f"لا توجد فرصة شراء (LONG) أسبوعية/شهرية مكتملة حالياً ({total_score}/{effective_min_score}){extra_note}",
                 total_score,
                 float(self.calculate_rsi(w1_closed["close"]).iloc[-1]),
                 atr_w,
