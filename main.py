@@ -1,1024 +1,993 @@
-# ============================================================
-# main.py — Unified Bot (V138.1 + V132.0 LONG ONLY)
-# Telegram + Flask + BingX + yfinance
-# LONG Only | Auto Scheduler + /scan + /gainers + /regime
-# Signal-only: NEVER places exchange orders.
-# ============================================================
-
 import os
+import re
 import time
 import warnings
 import threading
 import logging
 import sqlite3
 from collections import deque
-
 import ccxt
 import requests
 import pandas as pd
 import yfinance as yf
-from flask import Flask, request, jsonify
+from flask import Flask, jsonify, request
+from analysis import StrategyEngine
 
-from analysis import StrategyEngine, decimals_for_price
-
-warnings.filterwarnings("ignore")
-
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
+    level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("MY_EXPERT_CRYPTO_BOT")
 logging.getLogger("yfinance").setLevel(logging.ERROR)
-
-# ---------------- ENV ----------------
-BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
-DEFAULT_CHAT_ID = (os.getenv("TELEGRAM_CHAT_ID") or os.getenv("CHAT_ID") or "").strip()
-ALLOWED_CHAT_IDS = {
-    x.strip() for x in os.getenv("ALLOWED_CHAT_IDS", "").split(",") if x.strip()
-}
-if DEFAULT_CHAT_ID:
-    ALLOWED_CHAT_IDS.add(str(DEFAULT_CHAT_ID))
-
-DB_PATH = os.getenv("DB_PATH", "/tmp/bot_state.db")
-WEBHOOK_URL = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip()
-
-CAPITAL = float(os.getenv("BOT_CAPITAL_USD", os.getenv("BOT_CAPITAL", "10000")))
-RISK_PER_TRADE = float(os.getenv("RISK_PER_TRADE", "0.01"))
-MIN_SCORE = int(os.getenv("MIN_SCORE", "80"))
-
-SIGNAL_COOLDOWN_SECONDS = int(os.getenv("SIGNAL_COOLDOWN_SECONDS", str(4 * 3600)))
-POSITION_TTL_SECONDS = int(os.getenv("POSITION_TTL_SECONDS", str(30 * 86400)))
-MAX_SAME_DIRECTION_PER_SCAN = int(os.getenv("MAX_SAME_DIRECTION_PER_SCAN", "4"))
-MAX_TRACKED_POSITIONS = int(os.getenv("MAX_TRACKED_POSITIONS", "15"))
-SCAN_INTERVAL_SECONDS = int(os.getenv("SCAN_INTERVAL_SECONDS", str(2 * 3600)))
-
-API_MIN_INTERVAL_SECONDS = float(os.getenv("API_MIN_INTERVAL_SECONDS", "0.35"))
-SYMBOL_PAUSE_SECONDS = float(os.getenv("SYMBOL_PAUSE_SECONDS", "0.08"))
-MAX_API_RETRIES = 3
-RETRY_DELAYS = (1.5, 3.0, 6.0)
-
-engine = StrategyEngine(
-    capital=CAPITAL,
-    risk_per_trade=RISK_PER_TRADE,
-    min_score=MIN_SCORE,
-    allowed_directions=("LONG",),
-)
-
-exchange = ccxt.bingx({
-    "enableRateLimit": True,
-    "timeout": 20000,
-    "options": {"defaultType": "swap"},
-})
-
-exchange_lock = threading.Lock()
-scan_lock = threading.Lock()
-db_lock = threading.Lock()
-cache_lock = threading.Lock()
-_seen_lock = threading.Lock()
-_seen_updates = deque(maxlen=500)
-last_api_call = 0.0
-
-_markets_cache = None
-_markets_cache_ts = 0.0
-_signal_cooldown = {}
-_btc_cache = {"ts": 0.0, "bullish": None, "bearish": None, "summary": ""}
-
-CCXT_TIMEFRAMES = {
-    "15m": "15m",
-    "1h": "1h",
-    "4h": "4h",
-    "1D": "1d",
-    "1W": "1w",
-    "1M": "1M",
-}
-
-US_STOCKS_AND_ETFS = [
-    "SOXS", "SOXL", "SPY", "QQQ", "TQQQ", "SQQQ",
-    "NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "AMD",
-]
-
-FOREX_AND_METALS = [
-    "XAUUSD=X", "EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X",
-]
-
-PRIORITY_SYMBOLS = [
-    "BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT",
-    "BNB/USDT:USDT", "XRP/USDT:USDT",
-]
-
+logger = logging.getLogger("MainBot")
 app = Flask(__name__)
 
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+ALLOWED_CHAT_IDS = {
+    c.strip() for c in os.environ.get("ALLOWED_CHAT_IDS", "").split(",") if c.strip()
+}
+if TELEGRAM_CHAT_ID:
+    ALLOWED_CHAT_IDS.add(TELEGRAM_CHAT_ID)
 
-# ---------------- DB ----------------
-def db():
-    con = sqlite3.connect(DB_PATH, timeout=20)
-    con.row_factory = sqlite3.Row
-    return con
+DB_PATH = os.environ.get("DB_PATH", "/tmp/bot_state.db")
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip().rstrip("/")
+if not WEBHOOK_URL:
+    WEBHOOK_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+
+bingx = ccxt.bingx(
+    {
+        "enableRateLimit": True,
+        "timeout": 15000,
+        "options": {"defaultType": "swap"},
+    }
+)
+
+BASE_MIN_SCORE = 75
+engine = StrategyEngine(capital=10000.0, risk_per_trade=0.01, min_score=BASE_MIN_SCORE)
+
+db_lock = threading.RLock()
+exchange_lock = threading.RLock()
+scan_lock = threading.Lock()
+cache_lock = threading.Lock()
+stats_lock = threading.Lock()
+
+scan_stats = {
+    "scanned_pairs": 0,
+    "signals_sent": 0,
+    "guard_alerts_sent": 0,
+    "errors": 0,
+}
+
+_seen_updates = deque(maxlen=500)
+_seen_lock = threading.Lock()
+_all_markets_cache = []
+_markets_cache_time = 0
+_sent_signals_cache = {}
+_active_pos_cache = {"items": [], "ts": 0.0}
+_btc_regime_cache = {"bullish": True, "ts": 0.0}
+
+SIGNAL_COOLDOWN_SECONDS = 86400 * 3
+MAX_SAME_DIRECTION_PER_SCAN = 5
+MAX_TRACKED_POSITIONS = 15
+POSITION_TTL_SECONDS = 86400 * 30
+SCAN_INTERVAL_SECONDS = 21600
+
+US_STOCKS_AND_ETFS = [
+    "SOXS",
+    "SOXL",
+    "SPY",
+    "QQQ",
+    "TQQQ",
+    "SQQQ",
+    "NVDA",
+    "TSLA",
+    "AAPL",
+    "MSFT",
+    "AMZN",
+    "META",
+    "AMD",
+]
+FOREX_AND_METALS = ["XAUUSD=X", "EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X"]
+PRIORITY_SYMBOLS = [
+    "BTC/USDT:USDT",
+    "ETH/USDT:USDT",
+    "SOL/USDT:USDT",
+    "BNB/USDT:USDT",
+    "XRP/USDT:USDT",
+    "XAUUSD=X",
+    "SOXS",
+    "SOXL",
+    "NVDA",
+    "TSLA",
+]
 
 
-def init_db():
+def _inc_stat(key, delta=1):
+    with stats_lock:
+        scan_stats[key] = scan_stats.get(key, 0) + delta
+
+
+def _db():
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def db_query(sql, params=(), one=False):
     with db_lock:
-        con = db()
-        con.execute("""
+        conn = _db()
+        try:
+            cur = conn.execute(sql, params)
+            rows = cur.fetchall()
+            conn.commit()
+            return rows[0] if rows and one else (None if one else rows)
+        finally:
+            conn.close()
+
+
+def db_init():
+    try:
+        db_query("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT)")
+        db_query(
+            """
             CREATE TABLE IF NOT EXISTS tracked_positions (
                 signal_id TEXT PRIMARY KEY,
                 symbol_raw TEXT NOT NULL,
                 resolved TEXT NOT NULL,
                 direction TEXT NOT NULL,
                 entry_price REAL NOT NULL,
-                entry_low REAL,
-                entry_high REAL,
                 stop_loss REAL NOT NULL,
                 tp1 REAL NOT NULL,
                 tp2 REAL NOT NULL,
                 tp3 REAL NOT NULL,
-                last_action TEXT,
+                last_action TEXT DEFAULT 'NEW',
                 created_ts REAL NOT NULL,
                 updated_ts REAL NOT NULL
             )
-        """)
-        con.commit()
-        con.close()
+            """
+        )
+    except Exception as exc:
+        logger.error("DB init error: %s", exc)
 
 
-def normalize_symbol(symbol):
-    s = str(symbol or "").strip().upper()
-    if not s:
-        return ""
-    aliases = {
-        "XAU": "XAUUSD=X",
-        "XAUUSD": "XAUUSD=X",
-        "GOLD": "XAUUSD=X",
-        "EURUSD": "EURUSD=X",
-        "GBPUSD": "GBPUSD=X",
-        "USDJPY": "USDJPY=X",
-        "AUDUSD": "AUDUSD=X",
-    }
-    if s in aliases:
-        return aliases[s]
-    if s.endswith(".P"):
-        s = s[:-2]
-    if "/" not in s and s.endswith("USDT") and len(s) > 4:
-        return f"{s[:-4]}/USDT:USDT"
-    if "/" in s:
-        if s.endswith(":USDT"):
-            return s
-        if s.endswith("/USDT"):
-            return s + ":USDT"
-        return s
-    return s
-
-
-def symbol_base(symbol):
-    s = normalize_symbol(symbol)
-    return s.split("/")[0].upper()
-
-
-def is_yf_symbol(symbol):
-    s = str(symbol or "").upper()
-    return s.endswith("=X") or s in US_STOCKS_AND_ETFS
-
-
-def asset_type_for(symbol):
-    s = normalize_symbol(symbol)
-    if is_yf_symbol(s):
-        return "forex" if s.endswith("=X") else "stock"
-    return "crypto"
-
-
-def save_tracked_position(symbol_raw, signal):
-    now = time.time()
-    entry_low = float(signal["entry_low"])
-    entry_high = float(signal["entry_high"])
-    entry = (entry_low + entry_high) / 2.0
-    tps = list(signal.get("take_profits") or [])
-    while len(tps) < 3:
-        tps.append(0.0)
-    resolved = normalize_symbol(symbol_raw)
-
-    with db_lock:
-        con = db()
-        con.execute("""
-            INSERT OR REPLACE INTO tracked_positions
-            (signal_id, symbol_raw, resolved, direction, entry_price,
-             entry_low, entry_high, stop_loss, tp1, tp2, tp3,
-             last_action, created_ts, updated_ts)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            signal["signal_id"], symbol_raw, resolved,
-            "LONG", entry,
-            entry_low, entry_high,
-            float(signal["stop_loss"]), float(tps[0]), float(tps[1]), float(tps[2]),
-            "OPEN", now, now,
-        ))
-        rows = con.execute("SELECT signal_id FROM tracked_positions ORDER BY created_ts DESC").fetchall()
-        if len(rows) > MAX_TRACKED_POSITIONS:
-            for r in rows[MAX_TRACKED_POSITIONS:]:
-                con.execute("DELETE FROM tracked_positions WHERE signal_id=?", (r["signal_id"],))
-        con.commit()
-        con.close()
-
-
-def load_positions():
-    with db_lock:
-        con = db()
-        rows = con.execute("SELECT * FROM tracked_positions ORDER BY created_ts DESC").fetchall()
-        con.close()
-    return [dict(x) for x in rows]
-
-
-def delete_position(signal_id):
-    with db_lock:
-        con = db()
-        con.execute("DELETE FROM tracked_positions WHERE signal_id=?", (signal_id,))
-        con.commit()
-        con.close()
-
-
-def update_position_state(signal_id, stop_loss, action):
-    with db_lock:
-        con = db()
-        con.execute("""
-            UPDATE tracked_positions
-            SET stop_loss=?, last_action=?, updated_ts=?
-            WHERE signal_id=?
-        """, (float(stop_loss), action, time.time(), signal_id))
-        con.commit()
-        con.close()
-
-
-# ---------------- Telegram ----------------
-def telegram_url(method):
-    return f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-
-
-def sanitize_html(text):
-    if text is None:
-        return ""
-    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-def send_telegram(text, chat_id=None):
-    if not BOT_TOKEN:
-        logger.error("TELEGRAM_BOT_TOKEN is missing")
-        return False
-    cid = str(chat_id or DEFAULT_CHAT_ID or "").strip()
-    if not cid:
-        logger.error("No Telegram chat id")
-        return False
-    payload = {
-        "chat_id": cid,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    try:
-        r = requests.post(telegram_url("sendMessage"), json=payload, timeout=20)
-        if r.ok:
-            return True
-        plain_payload = {
-            "chat_id": cid,
-            "text": text,
-            "disable_web_page_preview": True,
-        }
-        r2 = requests.post(telegram_url("sendMessage"), json=plain_payload, timeout=20)
-        if not r2.ok:
-            logger.error("Telegram send failed: %s %s", r2.status_code, r2.text[:300])
-        return bool(r2.ok)
-    except Exception:
-        logger.exception("Telegram send failed")
-        return False
-
-
-def allowed_chat(chat_id):
-    if not ALLOWED_CHAT_IDS:
-        return True
-    return str(chat_id) in ALLOWED_CHAT_IDS
-
-
-# ---------------- Market / API ----------------
-def ex_call(fn, *args, **kwargs):
-    global last_api_call
-    with exchange_lock:
-        for attempt in range(MAX_API_RETRIES):
-            wait = API_MIN_INTERVAL_SECONDS - (time.time() - last_api_call)
-            if wait > 0:
-                time.sleep(wait)
-            try:
-                result = fn(*args, **kwargs)
-                last_api_call = time.time()
-                return result
-            except Exception as exc:
-                last_api_call = time.time()
-                msg = str(exc)
-                is_retryable = any(
-                    code in msg
-                    for code in ("100410", "100415", "109429", "109400", "429", "timeout", "timed out")
-                )
-                if attempt < MAX_API_RETRIES - 1 and is_retryable:
-                    time.sleep(RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)])
-                    continue
-                raise
-
-
-def load_markets_cached(force=False):
-    global _markets_cache, _markets_cache_ts
-    now = time.time()
+def _invalidate_positions_cache():
     with cache_lock:
-        if not force and _markets_cache is not None and (now - _markets_cache_ts) < 1800:
-            return _markets_cache
+        _active_pos_cache["ts"] = 0.0
+
+
+def save_tracked_position(signal, symbol_raw, resolved):
     try:
-        markets = ex_call(exchange.load_markets, True)
-        with cache_lock:
-            _markets_cache = markets
-            _markets_cache_ts = time.time()
-        return markets
+        tps = list(signal.get("take_profits") or [])
+        while len(tps) < 3:
+            tps.append(0.0)
+        e_low = float(signal.get("entry_low") or 0.0)
+        e_high = float(signal.get("entry_high") or 0.0)
+        entry_mid = (
+            (e_low + e_high) / 2.0
+            if (e_low > 0 and e_high > 0)
+            else max(e_low, e_high)
+        )
+        now_ts = time.time()
+        db_query(
+            """
+            INSERT OR REPLACE INTO tracked_positions
+            (signal_id, symbol_raw, resolved, direction, entry_price, stop_loss, tp1, tp2, tp3, last_action, created_ts, updated_ts)
+            VALUES (?, ?, ?, 'LONG', ?, ?, ?, ?, ?, 'NEW', ?, ?)
+            """,
+            (
+                signal.get("signal_id"),
+                symbol_raw,
+                resolved,
+                entry_mid,
+                float(signal.get("stop_loss") or 0.0),
+                float(tps[0]),
+                float(tps[1]),
+                float(tps[2]),
+                now_ts,
+                now_ts,
+            ),
+        )
+        rows = db_query("SELECT signal_id FROM tracked_positions ORDER BY created_ts DESC")
+        if len(rows) > MAX_TRACKED_POSITIONS:
+            stale = [r["signal_id"] for r in rows[MAX_TRACKED_POSITIONS:]]
+            for sid in stale:
+                db_query("DELETE FROM tracked_positions WHERE signal_id = ?", (sid,))
+        _invalidate_positions_cache()
     except Exception as exc:
-        logger.warning("load_markets failed: %s", exc)
-        with cache_lock:
-            return _markets_cache
+        logger.error("save_tracked_position error: %s", exc)
 
 
-def _candidate_crypto_symbols(symbol):
-    raw = str(symbol or "").strip().upper()
-    if raw.endswith(".P"):
-        raw = raw[:-2]
-
-    candidates = []
-    if "/" in raw:
-        candidates.append(raw)
-        if raw.endswith(":USDT"):
-            candidates.append(raw[:-5])
-        elif raw.endswith("/USDT"):
-            candidates.append(raw + ":USDT")
-    else:
-        base = raw[:-4] if (raw.endswith("USDT") and len(raw) > 4) else raw
-        markets = load_markets_cached()
-        if isinstance(markets, dict):
-            for m_sym, m_info in markets.items():
-                try:
-                    m_base = str((m_info or {}).get("base") or m_sym.split("/")[0]).upper()
-                    m_quote = str((m_info or {}).get("quote") or "").upper()
-                    if m_base == base and m_quote == "USDT" and (m_info or {}).get("active", True):
-                        if m_sym not in candidates:
-                            candidates.append(m_sym)
-                except Exception:
-                    continue
-        for fallback in (f"{base}/USDT:USDT", f"{base}/USDT"):
-            if fallback not in candidates:
-                candidates.append(fallback)
-    return candidates
-
-
-def _yf_fetch(symbol, timeframe, limit=150):
-    yf_map = {
-        "15m": ("5d", "15m"),
-        "1h": ("1mo", "1h"),
-        "4h": ("3mo", "1h"),
-        "1D": ("1y", "1d"),
-        "1W": ("10y", "1wk"),
-        "1M": ("10y", "1mo"),
-    }
-    cfg = yf_map.get(timeframe)
-    if not cfg:
-        return None
-    period, interval = cfg
-    df = yf.download(symbol, period=period, interval=interval, progress=False, auto_adjust=False, threads=False)
-    if df is None or df.empty:
-        return None
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-
-    df = df.reset_index()
-    ts_col = "Datetime" if "Datetime" in df.columns else ("Date" if "Date" in df.columns else df.columns[0])
-    out = pd.DataFrame({
-        "timestamp": pd.to_datetime(df[ts_col], utc=True, errors="coerce"),
-        "open": pd.to_numeric(df.get("Open"), errors="coerce"),
-        "high": pd.to_numeric(df.get("High"), errors="coerce"),
-        "low": pd.to_numeric(df.get("Low"), errors="coerce"),
-        "close": pd.to_numeric(df.get("Close"), errors="coerce"),
-        "volume": pd.to_numeric(df.get("Volume", 1000.0), errors="coerce").fillna(1000.0),
-    }).dropna(subset=["timestamp", "open", "high", "low", "close"])
-
-    if out.empty:
-        return None
-
-    if timeframe == "4h":
-        out = out.set_index("timestamp").resample("4h").agg({
-            "open": "first",
-            "high": "max",
-            "low": "min",
-            "close": "last",
-            "volume": "sum",
-        }).dropna(subset=["open", "high", "low", "close"]).reset_index()
-
-    return out.tail(limit).reset_index(drop=True)
-
-
-def fetch_ohlcv(symbol, timeframe, limit=150):
-    resolved = normalize_symbol(symbol)
-    if not resolved:
-        return None
-
-    if asset_type_for(resolved) != "crypto":
-        try:
-            df = _yf_fetch(resolved, timeframe, limit)
-            if df is not None and not df.empty:
-                return df.tail(limit).copy()
-        except Exception as exc:
-            logger.warning("yfinance fetch %s %s failed: %s", symbol, timeframe, exc)
-        return None
-
-    ccxt_tf = CCXT_TIMEFRAMES.get(timeframe, timeframe)
-    last_exc = None
-    for c_sym in _candidate_crypto_symbols(symbol):
-        try:
-            raw = ex_call(exchange.fetch_ohlcv, c_sym, ccxt_tf, None, limit)
-            if not raw:
-                continue
-            df = pd.DataFrame(raw, columns=["timestamp", "open", "high", "low", "close", "volume"])
-            df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-            for col in ["open", "high", "low", "close", "volume"]:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
-            df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
-            if not df.empty:
-                return df.tail(limit).copy()
-        except Exception as exc:
-            last_exc = exc
-            continue
-
-    if last_exc is not None:
-        logger.warning("fetch_ohlcv %s %s failed: %s", symbol, timeframe, last_exc)
-    return None
-
-
-def get_current_price(symbol):
-    resolved = normalize_symbol(symbol)
-    if not resolved:
-        return None
-    if is_yf_symbol(resolved):
-        df = _yf_fetch(resolved, "1D", 5)
-        if df is None or df.empty:
-            return None
-        return float(df["close"].iloc[-1])
-
-    for c_sym in _candidate_crypto_symbols(symbol):
-        try:
-            ticker = ex_call(exchange.fetch_ticker, c_sym)
-            p = ticker.get("last") or ticker.get("close") or ticker.get("mark")
-            if p is not None:
-                return float(p)
-        except Exception:
-            continue
-    return None
-
-
-def get_top_gainers(limit=15):
+def clear_tracked_positions():
     try:
-        tickers = ex_call(exchange.fetch_tickers)
-        gainers = []
-        for sym, t in (tickers or {}).items():
-            if not sym.endswith(":USDT") and "/USDT" not in sym:
-                continue
-            pct = (t or {}).get("percentage")
-            if pct is None:
-                continue
-            try:
-                pct_val = float(pct)
-            except Exception:
-                continue
-            if pct_val > 3.5:
-                gainers.append((pct_val, sym))
-        gainers.sort(key=lambda x: x[0], reverse=True)
-        return gainers[:limit]
+        db_query("DELETE FROM tracked_positions")
+        _invalidate_positions_cache()
+        return True
     except Exception as exc:
-        logger.warning("get_top_gainers failed: %s", exc)
+        logger.error("clear_tracked_positions error: %s", exc)
+        return False
+
+
+def get_active_positions(force_refresh=False):
+    try:
+        now_ts = time.time()
+        with cache_lock:
+            if not force_refresh and (now_ts - _active_pos_cache["ts"]) < 5.0:
+                return list(_active_pos_cache["items"])
+        db_query(
+            "DELETE FROM tracked_positions WHERE (? - created_ts) > ?",
+            (now_ts, POSITION_TTL_SECONDS),
+        )
+        rows = db_query("SELECT * FROM tracked_positions ORDER BY created_ts DESC")
+        items = [dict(r) for r in rows]
+        with cache_lock:
+            _active_pos_cache["items"] = items
+            _active_pos_cache["ts"] = now_ts
+        return items
+    except Exception as exc:
+        logger.error("get_active_positions error: %s", exc)
         return []
 
 
-# ---------------- BTC regime ----------------
-def get_btc_regime(force=False):
-    now = time.time()
-    with cache_lock:
-        if not force and (now - _btc_cache["ts"]) < 900:
-            return _btc_cache["bullish"], _btc_cache["bearish"], _btc_cache.get("summary", "")
-
+def _find_active_position(resolved):
     try:
-        d = fetch_ohlcv("BTC/USDT:USDT", "1D", 120)
-        h4 = fetch_ohlcv("BTC/USDT:USDT", "4h", 120)
-        if d is None or h4 is None:
-            with cache_lock:
-                _btc_cache.update({"ts": time.time(), "bullish": None, "bearish": None, "summary": "⚪ BTC: بيانات غير متوفرة"})
-            return None, None, "⚪ BTC: بيانات غير متوفرة"
-
-        dc = engine._closed(d, 40)
-        hc = engine._closed(h4, 40)
-        if dc is None or hc is None:
-            return None, None, "⚪ BTC: شموع غير كافية"
-
-        d_close = float(dc["close"].iloc[-1])
-        d_ema = float(engine._ema(dc["close"], 50).iloc[-1])
-        h_close = float(hc["close"].iloc[-1])
-        h_ema = float(engine._ema(hc["close"], 50).iloc[-1])
-
-        bullish = bool(d_close > d_ema and h_close > h_ema)
-        bearish = bool(d_close < d_ema and h_close < h_ema)
-        if bullish:
-            summary = f"🟢 BTC BULLISH (1D {d_close:.2f} > EMA50 {d_ema:.2f} | 4H {h_close:.2f} > EMA50 {h_ema:.2f})"
-        elif bearish:
-            summary = f"🔴 BTC BEARISH (1D {d_close:.2f} < EMA50 {d_ema:.2f} | 4H {h_close:.2f} < EMA50 {h_ema:.2f})"
-        else:
-            summary = f"⚖️ BTC SIDEWAYS / MIXED (1D {d_close:.2f} vs EMA50 {d_ema:.2f})"
-
-        with cache_lock:
-            _btc_cache.update({"ts": time.time(), "bullish": bullish, "bearish": bearish, "summary": summary})
-        return bullish, bearish, summary
+        base_sym = str(resolved or "").split("/")[0].upper()
+        for pos in get_active_positions():
+            pos_base = str(pos.get("resolved") or "").split("/")[0].upper()
+            if pos_base == base_sym:
+                return pos
+        return None
     except Exception:
-        logger.exception("BTC regime failed")
-        with cache_lock:
-            _btc_cache.update({"ts": time.time(), "bullish": None, "bearish": None, "summary": "⚪ BTC: تعذر التحديد"})
-        return None, None, "⚪ BTC: تعذر التحديد"
-
-
-# ---------------- Signal formatting ----------------
-def fmt_price(x):
-    try:
-        x = float(x)
-        dec = decimals_for_price(x)
-        return f"{x:.{dec}f}"
-    except Exception:
-        return "-"
-
-
-def signal_message(symbol, signal):
-    details = signal.get("details") or {}
-    risk = details.get("risk") or {}
-    fib_poc = details.get("fib_poc") or {}
-    tps = list(signal.get("take_profits") or [])
-    while len(tps) < 3:
-        tps.append(0.0)
-
-    vol_ratio = details.get("vol_ratio")
-    rr_tp2 = details.get("rr_tp2")
-    setup_type = sanitize_html(details.get("setup_type") or "LONG_SETUP")
-
-    extra_lines = []
-    if rr_tp2 is not None:
-        extra_lines.append(f"📊 R:R (TP2): <b>1 : {float(rr_tp2):.2f}</b>")
-    if vol_ratio is not None:
-        extra_lines.append(f"🔊 Volume Ratio: <b>{float(vol_ratio):.2f}x</b>")
-    if fib_poc.get("poc"):
-        extra_lines.append(f"🧲 PoC: <b>{fmt_price(fib_poc['poc'])}</b>")
-
-    extra_block = ("\n".join(extra_lines) + "\n\n") if extra_lines else "\n"
-
-    return (
-        f"🟢 <b>MY EXPERT CRYPTO BOT (LONG ONLY)</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"🪙 <b>{sanitize_html(symbol)}</b> | <b>{setup_type}</b>\n"
-        f"📌 الاتجاه: <b>LONG</b>\n"
-        f"⭐ القوة: <b>{signal['score']}/100</b>\n\n"
-        f"🎯 منطقة الدخول: <b>{fmt_price(signal['entry_low'])} - {fmt_price(signal['entry_high'])}</b>\n"
-        f"🛑 وقف رئيسي: <b>{fmt_price(signal['stop_loss'])}</b>\n"
-        f"🛡️ وقف أوسع: <b>{fmt_price(details.get('stop_loss_far'))}</b>\n"
-        f"🥇 TP1: <b>{fmt_price(tps[0])}</b>\n"
-        f"🥈 TP2: <b>{fmt_price(tps[1])}</b>\n"
-        f"🥉 TP3: <b>{fmt_price(tps[2])}</b>\n\n"
-        f"📊 RSI: <b>{fmt_price(signal.get('rsi'))}</b>\n"
-        f"📐 ATR: <b>{fmt_price(signal.get('atr'))}</b>\n"
-        f"⚠️ مخاطرة المسافة: <b>{fmt_price(risk.get('risk_pct') or details.get('risk_pct'))}%</b>\n"
-        f"{extra_block}"
-        f"🧠 السبب:\n{sanitize_html(signal.get('reason'))}\n\n"
-        f"🔒 <b>Anti-Chase: فعال</b>\n"
-        f"✅ <b>Closed Confirmation: مؤكد</b>\n"
-        f"📌 Signal Only — لا يتم تنفيذ أي أمر تلقائيًا."
-    )
-
-
-# ---------------- Active position ----------------
-def active_for_symbol(symbol):
-    base = symbol_base(symbol)
-    for p in load_positions():
-        if symbol_base(p["symbol_raw"]) == base:
-            return p
-    return None
-
-
-def monitor_tracked_positions():
-    positions = load_positions()
-    now = time.time()
-
-    for p in positions:
-        if now - float(p["created_ts"]) > POSITION_TTL_SECONDS:
-            delete_position(p["signal_id"])
-            continue
-
-        price = get_current_price(p["resolved"])
-        if price is None:
-            continue
-
-        action = engine.evaluate_open_position(price, p)
-        direction = p["direction"]
-
-        if action == "STOP_HIT":
-            send_telegram(
-                f"🛑 <b>STOP HIT</b>\n"
-                f"{sanitize_html(p['symbol_raw'])} | {direction}\n"
-                f"السعر: <b>{fmt_price(price)}</b>\n"
-                f"الوقف: <b>{fmt_price(p['stop_loss'])}</b>"
-            )
-            delete_position(p["signal_id"])
-
-        elif action == "TP1_REACHED" and p.get("last_action") != "TP1_REACHED":
-            update_position_state(p["signal_id"], p["entry_price"], "TP1_REACHED")
-            send_telegram(
-                f"🥇 <b>TP1 REACHED</b>\n"
-                f"{sanitize_html(p['symbol_raw'])} | {direction}\n"
-                f"السعر: <b>{fmt_price(price)}</b>\n"
-                f"🔒 تم نقل الوقف إلى نقطة الدخول: <b>{fmt_price(p['entry_price'])}</b>"
-            )
-
-        elif action == "TP2_REACHED" and p.get("last_action") != "TP2_REACHED":
-            update_position_state(p["signal_id"], p["stop_loss"], "TP2_REACHED")
-            send_telegram(
-                f"🥈 <b>TP2 REACHED</b>\n"
-                f"{sanitize_html(p['symbol_raw'])} | {direction}\n"
-                f"السعر: <b>{fmt_price(price)}</b>"
-            )
-
-        elif action == "TP3_REACHED":
-            send_telegram(
-                f"🏆 <b>TP3 REACHED — POSITION COMPLETE</b>\n"
-                f"{sanitize_html(p['symbol_raw'])} | {direction}\n"
-                f"السعر: <b>{fmt_price(price)}</b>"
-            )
-            delete_position(p["signal_id"])
-
-
-# ---------------- Analysis ----------------
-def analyze_symbol(symbol, manual=False):
-    raw = str(symbol or "").strip()
-    resolved = normalize_symbol(raw)
-    if not resolved:
         return None
 
-    existing = active_for_symbol(resolved)
-    if existing and not manual:
-        return None
 
+def _is_duplicate_active_position(resolved):
+    return _find_active_position(resolved) is not None
+
+
+def ex_call(fn, *args, **kwargs):
+    with exchange_lock:
+        return fn(*args, **kwargs)
+
+
+def _prioritize_universe(symbols):
+    seen = set()
+    ordered = []
+    for p in PRIORITY_SYMBOLS:
+        if p in symbols and p not in seen:
+            ordered.append(p)
+            seen.add(p)
+    for s in symbols:
+        if s not in seen:
+            ordered.append(s)
+            seen.add(s)
+    return ordered
+
+
+def get_full_market_universe():
+    global _all_markets_cache, _markets_cache_time
     try:
-        d1 = fetch_ohlcv(raw, "1D", 100)
-        h4 = fetch_ohlcv(raw, "4h", 120)
-        h1 = fetch_ohlcv(raw, "1h", 160)
-        m15 = fetch_ohlcv(raw, "15m", 180)
-        w1 = fetch_ohlcv(raw, "1W", 100)
-        mn1 = fetch_ohlcv(raw, "1M", 60)
+        with cache_lock:
+            cached = list(_all_markets_cache)
+            age = time.time() - _markets_cache_time
+        if cached and age <= 1800:
+            return cached
+        markets = ex_call(bingx.load_markets, True)
+        crypto = []
+        for symbol, market in markets.items():
+            if not market.get("swap") or not market.get("active", True):
+                continue
+            if market.get("quote") == "USDT" and market.get("settle") == "USDT":
+                crypto.append(symbol)
+        merged = sorted(set(crypto + US_STOCKS_AND_ETFS + FOREX_AND_METALS))
+        ordered = _prioritize_universe(merged) or [
+            "BTC/USDT:USDT",
+            "ETH/USDT:USDT",
+            "SOXS",
+            "XAUUSD=X",
+        ]
+        with cache_lock:
+            _all_markets_cache = ordered
+            _markets_cache_time = time.time()
+        return ordered
+    except Exception as exc:
+        logger.error("Market universe error: %s", exc)
+        return ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOXS", "XAUUSD=X"]
 
-        tf_map = {"1D": d1, "4H": h4, "1H": h1, "15M": m15, "1W": w1}
-        missing = [k for k, v in tf_map.items() if v is None]
-        if missing:
-            if manual:
-                send_telegram(
-                    f"⚠️ <b>{sanitize_html(raw)}</b>\n"
-                    f"البيانات غير متوفرة أو غير كافية على الفواصل: <b>{', '.join(missing)}</b>."
-                )
+
+def clean_symbol_input(raw):
+    s = str(raw).strip().upper().replace(" ", "")
+    return s if len(s) >= 2 else None
+
+
+def _yf_interval(timeframe):
+    return {
+        "1m": ("10y", "1mo"),
+        "1w": ("10y", "1wk"),
+        "1d": ("1y", "1d"),
+        "15m": ("1mo", "15m"),
+    }.get(timeframe)
+
+
+def _fetch_yfinance_ohlcv(ticker, timeframe):
+    try:
+        cfg = _yf_interval(timeframe)
+        if not cfg:
             return None
+        period, interval = cfg
+        df = yf.download(
+            ticker,
+            period=period,
+            interval=interval,
+            progress=False,
+            auto_adjust=False,
+            threads=False,
+        )
+        if df is None or df.empty:
+            return None
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df = df.dropna().tail(180)
+        bars = []
+        for idx, row in df.iterrows():
+            try:
+                ts = int(pd.Timestamp(idx).timestamp() * 1000)
+                vol = float(row.get("Volume", 1000) or 1000)
+                if vol <= 0:
+                    vol = 1000.0
+                bars.append(
+                    [
+                        ts,
+                        float(row["Open"]),
+                        float(row["High"]),
+                        float(row["Low"]),
+                        float(row["Close"]),
+                        vol,
+                    ]
+                )
+            except Exception:
+                continue
+        return bars if len(bars) >= 5 else None
+    except Exception as exc:
+        logger.debug("yfinance fetch failed for %s %s: %s", ticker, timeframe, exc)
+        return None
 
-        asset_type = asset_type_for(resolved)
-        btc_bullish = btc_bearish = None
-        if asset_type == "crypto" and symbol_base(resolved) != "BTC":
-            btc_bullish, btc_bearish, _ = get_btc_regime()
 
-        result = engine.analyze_multi_timeframe(
-            ohlcv_1d=d1,
-            ohlcv_4h=h4,
-            ohlcv_1h=h1,
+def fetch_ohlcv(symbol_raw, timeframe, limit=120):
+    try:
+        sym = clean_symbol_input(symbol_raw)
+        if not sym:
+            return None, None, "unknown"
+        aliases = {
+            "XAU": "XAUUSD=X",
+            "XAUUSD": "XAUUSD=X",
+            "GOLD": "XAUUSD=X",
+            "EURUSD": "EURUSD=X",
+            "GBPUSD": "GBPUSD=X",
+            "USDJPY": "USDJPY=X",
+            "AUDUSD": "AUDUSD=X",
+        }
+        if sym in aliases or sym.endswith("=X"):
+            ticker = aliases.get(sym, sym)
+            bars = _fetch_yfinance_ohlcv(ticker, timeframe)
+            if bars:
+                return ticker.replace("=X", ""), bars, "forex"
+        if sym in US_STOCKS_AND_ETFS:
+            bars = _fetch_yfinance_ohlcv(sym, timeframe)
+            if bars:
+                return sym, bars, "stock"
+
+        is_crypto_pair = ("/" in sym) or (":USDT" in sym)
+        base = sym.split(":")[0].split("/")[0]
+        if base.endswith("USDT") and len(base) > 4:
+            base = base[:-4]
+        min_bars = 4 if timeframe in ("1w", "1m") else 20
+        for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
+            try:
+                bars = ex_call(bingx.fetch_ohlcv, c_sym, timeframe=timeframe, limit=limit)
+                if bars and len(bars) >= min_bars:
+                    return c_sym, bars, "crypto"
+            except Exception as exc:
+                logger.debug("BingX OHLCV %s %s: %s", c_sym, timeframe, exc)
+            time.sleep(0.04)
+
+        if is_crypto_pair:
+            return None, None, "unknown"
+        bars = _fetch_yfinance_ohlcv(sym, timeframe)
+        if bars:
+            return sym, bars, "stock"
+    except Exception as exc:
+        logger.debug("Safe fetch_ohlcv warning for %s: %s", symbol_raw, exc)
+    return None, None, "unknown"
+
+
+def _sanitize_for_telegram(text):
+    s = str(text or "").replace("\x00", "")
+    allowed_tags = {"<b>", "</b>", "<code>", "</code>"}
+    tokens = re.split(r"(</?(?:b|code)>)", s)
+    out = []
+    for tok in tokens:
+        if tok in allowed_tags:
+            out.append(tok)
+        else:
+            out.append(tok.replace("<", "&lt;").replace(">", "&gt;"))
+    return "".join(out)
+
+
+def tg_send(message, chat_id=None):
+    target = chat_id or TELEGRAM_CHAT_ID
+    if not TELEGRAM_BOT_TOKEN or not target:
+        return False
+    clean_msg = _sanitize_for_telegram(message)
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        response = requests.post(
+            url,
+            json={
+                "chat_id": target,
+                "text": clean_msg,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
+        if response.ok:
+            return True
+
+        if response.status_code == 400:
+            plain_msg = (
+                clean_msg.replace("<b>", "")
+                .replace("</b>", "")
+                .replace("<code>", "")
+                .replace("</code>", "")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+            )
+            fallback = requests.post(
+                url,
+                json={
+                    "chat_id": target,
+                    "text": plain_msg,
+                    "disable_web_page_preview": True,
+                },
+                timeout=15,
+            )
+            if fallback.ok:
+                return True
+            logger.error(
+                "Telegram fallback failed: %s %s",
+                fallback.status_code,
+                fallback.text[:300],
+            )
+            return False
+
+        logger.error(
+            "Telegram send failed: %s %s",
+            response.status_code,
+            response.text[:300],
+        )
+        return False
+    except Exception as exc:
+        logger.error("Telegram send error: %s", exc)
+        return False
+
+
+def configure_webhook():
+    if not TELEGRAM_BOT_TOKEN:
+        logger.warning("Telegram token missing; webhook not configured.")
+        return
+    if not WEBHOOK_URL:
+        logger.warning(
+            "WEBHOOK_URL/RENDER_EXTERNAL_URL missing; keeping existing Telegram webhook state."
+        )
+        return
+    try:
+        url = f"{WEBHOOK_URL}/tg-webhook"
+        r = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook",
+            json={"url": url, "drop_pending_updates": False},
+            timeout=15,
+        )
+        logger.info("Telegram webhook setup: %s", r.text[:500])
+    except Exception as exc:
+        logger.error("Webhook setup error: %s", exc)
+
+
+def get_btc_bullish_status(force=False):
+    """Returns whether BTC is structurally bullish on 1W/1M (cached for 15 minutes)."""
+    now_ts = time.time()
+    with cache_lock:
+        if not force and (now_ts - _btc_regime_cache["ts"]) < 900:
+            return bool(_btc_regime_cache["bullish"])
+    try:
+        _, w1, _ = fetch_ohlcv("BTC/USDT:USDT", "1w", 80)
+        _, mn1, _ = fetch_ohlcv("BTC/USDT:USDT", "1m", 48)
+        if not w1 or len(w1) < 6:
+            return True
+        df_w = engine.prepare_dataframe(w1)
+        df_m = engine.prepare_dataframe(mn1)
+        m_l = engine._macro_long_structure(df_m, "1M")
+        w_l = engine._macro_long_structure(df_w, "1W", boost_without_monthly=len(df_m) < 5)
+        is_bull = bool(w_l["ok"] and (m_l["ok"] or len(df_m) < 5))
+        with cache_lock:
+            _btc_regime_cache["bullish"] = is_bull
+            _btc_regime_cache["ts"] = now_ts
+        return is_bull
+    except Exception:
+        return True
+
+
+def get_macro_long_regime(force=False):
+    """Evaluates Weekly (1W) & Monthly (1M) LONG readiness on BTC and ETH."""
+    leaders = ["BTC/USDT:USDT", "ETH/USDT:USDT"]
+    ready_count = 0
+    lines = []
+
+    for sym in leaders:
+        resolved, w1, _ = fetch_ohlcv(sym, "1w", 80)
+        _, mn1, _ = fetch_ohlcv(sym, "1m", 48)
+        if not resolved or not w1 or len(w1) < 6:
+            continue
+        df_w = engine.prepare_dataframe(w1)
+        df_m = engine.prepare_dataframe(mn1)
+        m_l = engine._macro_long_structure(df_m, "1M")
+        w_l = engine._macro_long_structure(df_w, "1W", boost_without_monthly=len(df_m) < 5)
+        base_name = resolved.split("/")[0]
+        if w_l["ok"] and (m_l["ok"] or len(df_m) < 5):
+            ready_count += 1
+            lines.append(f"🟢 {base_name} (1W/1M): جاهز للشراء LONG")
+        else:
+            lines.append(f"⚪ {base_name} (1W/1M): غير مكتمل للشراء حالياً")
+
+    title = "🟢 رادار الشراء طويل المدى (LONG ONLY — 1W/1M + 15m)"
+    summary = f"{title}\n" + "\n".join(lines) if lines else f"{title}\nبيانات القيادات غير كافية"
+    return {"summary": summary, "ready_count": ready_count}
+
+
+def decimals_for(price):
+    try:
+        price = float(price)
+        if price < 0.0001:
+            return 10
+        if price < 0.01:
+            return 8
+        if price < 0.1:
+            return 7
+        if price < 1:
+            return 6
+        if price < 100:
+            return 4
+        return 2
+    except Exception:
+        return 4
+
+
+def format_num(value, decimals):
+    try:
+        value = float(value)
+        return "N/A" if value <= 0 else f"{value:.{decimals}f}"
+    except Exception:
+        return "N/A"
+
+
+def _calc_rr(entry_low, entry_high, stop_loss, target):
+    try:
+        entry_mid = (float(entry_low) + float(entry_high)) / 2.0
+        sl = float(stop_loss)
+        tgt = float(target)
+        risk = abs(entry_mid - sl)
+        reward = abs(tgt - entry_mid)
+        if risk <= 0:
+            return "N/A"
+        return f"1 : {reward / risk:.2f}"
+    except Exception:
+        return "N/A"
+
+
+def monitor_tracked_positions(chat_id=None):
+    positions = get_active_positions(force_refresh=True)
+    if not positions:
+        return
+    for pos in positions:
+        try:
+            _, m15, _ = fetch_ohlcv(pos["symbol_raw"], "15m", 40)
+            _, daily, _ = fetch_ohlcv(pos["symbol_raw"], "1d", 40)
+            if m15:
+                current_price = float(m15[-1][4])
+            elif daily:
+                current_price = float(daily[-1][4])
+            else:
+                continue
+
+            tps = [pos["tp1"], pos["tp2"], pos["tp3"]]
+            res = engine.evaluate_open_position(
+                direction="LONG",
+                entry_price=pos["entry_price"],
+                stop_loss=pos["stop_loss"],
+                take_profits=tps,
+                current_price=current_price,
+                candles_15m=m15,
+            )
+            action = res.get("action", "HOLD")
+            if action == "HOLD" or action == pos.get("last_action"):
+                continue
+
+            d = decimals_for(current_price)
+            msg = (
+                "🟢 <b>متابعة صفقة شراء طويلة المدى (LONG — 1W/1M + 15m) — V138.0</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> (LONG)\n"
+                f"💵 <b>السعر الحالي:</b> <code>{format_num(current_price, d)}</code>\n"
+                f"📍 <b>الدخول المرجعي:</b> <code>{format_num(pos['entry_price'], d)}</code>\n"
+                f"🥇 <b>TP1:</b> <code>{format_num(pos['tp1'], d)}</code>\n"
+                f"🥈 <b>TP2 (الهدف الأساسي):</b> <code>{format_num(pos['tp2'], d)}</code>\n"
+                f"🥉 <b>TP3 (الهدف الممتد):</b> <code>{format_num(pos['tp3'], d)}</code>\n\n"
+                f"{res.get('message', '')}"
+            )
+            if tg_send(msg, chat_id):
+                _inc_stat("guard_alerts_sent", 1)
+            if action in ("STOP_HIT", "TP3_REACHED"):
+                db_query(
+                    "DELETE FROM tracked_positions WHERE signal_id = ?",
+                    (pos["signal_id"],),
+                )
+            else:
+                db_query(
+                    "UPDATE tracked_positions SET last_action = ?, updated_ts = ? WHERE signal_id = ?",
+                    (action, time.time(), pos["signal_id"]),
+                )
+            _invalidate_positions_cache()
+            time.sleep(0.1)
+        except Exception as exc:
+            logger.debug(
+                "Monitor position error for %s: %s", pos.get("resolved"), exc
+            )
+
+
+def analyze_symbol(
+    symbol_raw, chat_id=None, manual=False, direction_counts=None, btc_bullish=None
+):
+    try:
+        resolved, w1, asset_type = fetch_ohlcv(symbol_raw, "1w", 120)
+        if not resolved or not w1 or len(w1) < 6:
+            if manual:
+                tg_send(
+                    f"❌ الأصل {symbol_raw} غير متوفر أو بياناته الأسبوعية (1W) غير كافية.",
+                    chat_id,
+                )
+            return False, None
+
+        _, mn1, _ = fetch_ohlcv(symbol_raw, "1m", 60)
+        _, daily, _ = fetch_ohlcv(symbol_raw, "1d", 60)
+        _, m15, _ = fetch_ohlcv(symbol_raw, "15m", 100)
+
+        if manual:
+            active_pos = _find_active_position(resolved)
+            if active_pos:
+                d_pos = decimals_for(active_pos["entry_price"])
+                curr_p = (
+                    float(m15[-1][4])
+                    if m15
+                    else (float(daily[-1][4]) if daily else float(w1[-1][4]))
+                )
+                tg_send(
+                    f"📌 <b>صفقة شراء (LONG — 1W/1M + 15m) نشطة:</b> <code>{active_pos['resolved']}</code>\n"
+                    "━━━━━━━━━━━━━━━━━━\n"
+                    f"💵 <b>السعر الحالي:</b> <code>{format_num(curr_p, d_pos)}</code>\n"
+                    f"📍 <b>الدخول:</b> <code>{format_num(active_pos['entry_price'], d_pos)}</code>\n"
+                    f"🥇 <b>TP1:</b> <code>{format_num(active_pos['tp1'], d_pos)}</code>\n"
+                    f"🥈 <b>TP2:</b> <code>{format_num(active_pos['tp2'], d_pos)}</code>\n"
+                    f"🥉 <b>TP3:</b> <code>{format_num(active_pos['tp3'], d_pos)}</code>\n"
+                    f"🛑 <b>الوقف:</b> <code>{format_num(active_pos['stop_loss'], d_pos)}</code>\n"
+                    f"📊 <b>الحالة:</b> <code>{active_pos['last_action']}</code>",
+                    chat_id,
+                )
+                return True, None
+
+        if btc_bullish is None:
+            btc_bullish = get_btc_bullish_status(force=False)
+
+        _inc_stat("scanned_pairs", 1)
+        direction, price, signal = engine.analyze_market_structure(
+            daily,
+            ohlcv_4h=None,
+            ohlcv_1h=None,
+            asset_type=asset_type,
             ohlcv_15m=m15,
             ohlcv_1w=w1,
             ohlcv_1m=mn1,
             btc_bullish=btc_bullish,
-            btc_bearish=btc_bearish,
-            asset_type=asset_type,
         )
 
-        if result.get("direction") != "LONG":
-            if manual:
-                send_telegram(
-                    f"⚪ <b>{sanitize_html(raw)}</b>\n"
-                    f"{sanitize_html(result.get('reason', 'لا توجد صفقة شراء LONG مؤكدة الآن.'))}\n\n"
-                    f"🔒 تم تفعيل منع مطاردة السعر.\n"
-                    f"النظام يعمل LONG فقط وينتظر منطقة دخول + تأكيد."
-                )
-            return result
+        market_tag = {
+            "crypto": "🪙 Crypto",
+            "stock": "📈 Stocks / ETFs",
+            "forex": "💱 Forex / Metals",
+        }.get(asset_type, "📊 Market")
+        details = (signal or {}).get("details", {}) or {}
+        sig_score = int((signal or {}).get("score", 0))
 
-        key = f"{symbol_base(resolved)}:LONG"
-        with cache_lock:
-            last = _signal_cooldown.get(key, 0.0)
-            if time.time() - last < SIGNAL_COOLDOWN_SECONDS and not manual:
-                return None
-            _signal_cooldown[key] = time.time()
+        if direction == "LONG":
+            if not manual:
+                if _is_duplicate_active_position(resolved):
+                    return False, signal
+                if (
+                    direction_counts is not None
+                    and direction_counts.get("LONG", 0) >= MAX_SAME_DIRECTION_PER_SCAN
+                ):
+                    return False, signal
 
-        save_tracked_position(raw, result)
-        send_telegram(signal_message(raw, result))
-        return result
+            key = resolved.split("/")[0]
+            now_ts = time.time()
+            with cache_lock:
+                last_sent = _sent_signals_cache.get(key, 0)
+                if not manual and (now_ts - last_sent) < SIGNAL_COOLDOWN_SECONDS:
+                    return False, signal
 
-    except Exception:
-        logger.exception("analyze_symbol failed: %s", raw)
+            d = decimals_for(price)
+            tps = list(signal.get("take_profits", []))
+            while len(tps) < 3:
+                tps.append(0)
+            rr_tp1 = _calc_rr(
+                signal.get("entry_low"),
+                signal.get("entry_high"),
+                signal.get("stop_loss"),
+                tps[0],
+            )
+            rr_tp2 = _calc_rr(
+                signal.get("entry_low"),
+                signal.get("entry_high"),
+                signal.get("stop_loss"),
+                tps[1],
+            )
+            zone_status = details.get("zone_status", "")
+            caution_line = (
+                "⚡ <b>تنبيه حذر السوق (BTC Caution):</b> قلل حجم العقد والرافعة والتزم بالوقف.\n\n"
+                if (asset_type == "crypto" and not btc_bullish)
+                else ""
+            )
+
+            msg = (
+                "🟢 <b>MY EXPERT LONG-ONLY BOT V138.0 (1W / 1M + 15m)</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"🏷️ <b>السوق:</b> {market_tag}\n"
+                "🕰️ <b>الفريمات:</b> <b>أسبوعي (1W) + شهري (1M)</b> + يومي (1D) + توقيت <b>15m</b>\n"
+                "🟢 <b>شراء طويل المدى LONG فقط (بدون دخول بعد انتهاء الموجة)</b>\n\n"
+                f"💎 <b>الأصل:</b> <code>{resolved}</code>\n"
+                f"💵 <b>السعر الحالي:</b> <code>{format_num(price, d)}</code>\n"
+                f"⭐ <b>التقييم:</b> <code>{sig_score}/100</code> ({details.get('quality','A')})\n\n"
+                f"📍 <b>منطقة التمركز / الدخول:</b> <code>{format_num(signal.get('entry_low'),d)} — {format_num(signal.get('entry_high'),d)}</code>\n"
+                f"🧭 <b>حالة الدخول:</b> <code>{zone_status}</code>\n\n"
+                "🎯 <b>الأهداف طويلة المدى:</b>\n"
+                f"🥇 TP1 (تأمين/نقل الوقف): <code>{format_num(tps[0],d)}</code> | R:R <code>{rr_tp1}</code>\n"
+                f"🥈 TP2 (الهدف الأساسي): <code>{format_num(tps[1],d)}</code> | R:R <code>{rr_tp2}</code>\n"
+                f"🥉 TP3 (هدف ممتد): <code>{format_num(tps[2],d)}</code>\n\n"
+                f"🛑 <b>وقف الخسارة الهيكلي:</b> <code>{format_num(signal.get('stop_loss'),d)}</code>\n"
+                f"📉 <b>الدعم الأسبوعي/الشهري:</b> <code>{format_num(details.get('key_support', 0), d)}</code> — <code>{format_num(details.get('deep_support', 0), d)}</code>\n"
+                f"🚧 <b>المقاومة الأسبوعية/الشهرية:</b> <code>{format_num(details.get('resistance_low', 0), d)}</code> — <code>{format_num(details.get('resistance_high', 0), d)}</code>\n"
+                f"📈 <b>RSI (1W):</b> <code>{float(signal.get('rsi',50)):.1f}</code> | 📊 <b>ADX (1W):</b> <code>{float(details.get('adx',25)):.1f}</code>\n"
+                f"⚖️ <b>نسبة المخاطرة للوقف:</b> <code>{float(details.get('risk_pct',0)):.2f}%</code>\n\n"
+                f"🗓️ <b>الشهري (1M):</b> <code>{details.get('1m_summary', 'N/A')}</code>\n"
+                f"📅 <b>الأسبوعي (1W):</b> <code>{details.get('1w_summary', 'N/A')}</code>\n"
+                f"🕒 <b>اليومي (1D):</b> <code>{details.get('1d_summary', 'N/A')}</code>\n"
+                f"⏱️ <b>توقيت 15m:</b> <code>{details.get('15m_summary', 'N/A')}</code>\n\n"
+                f"{caution_line}"
+                "⚠️ <b>إشارة شراء طويلة المدى فقط — التزم بحجم عقد مناسب لمدى الفريمات الكبيرة.</b>"
+            )
+            sent = tg_send(msg, chat_id)
+            if sent:
+                _inc_stat("signals_sent", 1)
+                with cache_lock:
+                    _sent_signals_cache[key] = now_ts
+                save_tracked_position(signal, symbol_raw, resolved)
+                if not manual and direction_counts is not None:
+                    direction_counts["LONG"] = direction_counts.get("LONG", 0) + 1
+            return sent, signal
+
         if manual:
-            send_telegram(
-                f"❌ حصل خطأ أثناء تحليل <b>{sanitize_html(raw)}</b>.\n"
-                f"راجع Render Logs."
+            reason = (
+                signal.get("reason", "شروط الشراء الأسبوعية/الشهرية غير مكتملة")
+                if signal
+                else "الشروط غير مكتملة"
             )
-        return None
+            l_d = ((details.get("diagnostics") or {}).get("LONG") or {})
+            diag_text = (
+                f"• جاهزية الشراء LONG: {details.get('best_candidate', 'N/A')}\n"
+                f"• 1M: {l_d.get('1m','N/A')}\n"
+                f"• 1W: {l_d.get('1w','N/A')}\n"
+                f"• 1D: {l_d.get('1d','N/A')}\n"
+                f"• 15m: {l_d.get('15m','N/A')}"
+            )
+            tg_send(
+                f"📊 <b>تحليل شراء طويل المدى (LONG — 1W/1M + 15m):</b> <code>{symbol_raw}</code>\n"
+                f"🏷️ <b>السوق:</b> {market_tag}\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "⚪ <b>لا توجد فرصة شراء (LONG) مكتملة حاليًا.</b>\n"
+                f"🔎 <b>السبب:</b> {reason}\n\n"
+                f"📋 <b>تفاصيل فحص الشراء (LONG):</b>\n<code>{diag_text}</code>",
+                chat_id,
+            )
+        return False, signal
+    except Exception as exc:
+        _inc_stat("errors", 1)
+        logger.exception("Analyze %s error: %s", symbol_raw, exc)
+        if manual:
+            tg_send(f"❌ حدث خطأ مؤقت أثناء تحليل <code>{symbol_raw}</code>.", chat_id)
+        return False, None
 
 
-# ---------------- Universe ----------------
-def crypto_universe():
-    markets = load_markets_cached()
-    if not markets:
-        return PRIORITY_SYMBOLS[:]
-
-    out = []
-    for sym, m in markets.items():
-        try:
-            if not m.get("active", True):
-                continue
-            if m.get("swap") is not True:
-                continue
-            if str(m.get("quote", "")).upper() != "USDT":
-                continue
-            if str(m.get("settle", "")).upper() != "USDT":
-                continue
-            out.append(sym)
-        except Exception:
-            continue
-
-    seen = set()
-    final = []
-    for s in PRIORITY_SYMBOLS + out:
-        if s in seen:
-            continue
-        seen.add(s)
-        final.append(s)
-
-    return final[:300]
-
-
-def full_universe():
-    top_gainers = [s for _, s in get_top_gainers(limit=15)]
-    merged = []
-    seen = set()
-    for s in top_gainers + crypto_universe() + US_STOCKS_AND_ETFS + FOREX_AND_METALS:
-        if s not in seen:
-            merged.append(s)
-            seen.add(s)
-    return merged
-
-
-def run_gainers_scan(chat_id=None):
+def run_full_scan(chat_id=None):
     if not scan_lock.acquire(blocking=False):
         if chat_id:
-            send_telegram("⏳ يوجد فحص قيد التشغيل حاليًا.", chat_id)
+            tg_send("⏳ يوجد فحص شراء طويل المدى قيد التشغيل حاليًا.", chat_id)
         return
     try:
-        top = get_top_gainers(limit=15)
-        if not top:
-            if chat_id:
-                send_telegram("⚠️ تعذر جلب قائمة الأعلى ربحاً حالياً.", chat_id)
-            return
-        preview = "\n".join([f"• <code>{sanitize_html(s.split(':')[0])}</code>: <b>+{p:.1f}%</b>" for p, s in top[:8]])
+        monitor_tracked_positions(chat_id=chat_id)
+        btc_bullish = get_btc_bullish_status(force=True)
+        macro_info = get_macro_long_regime(force=True)
         if chat_id:
-            send_telegram(f"🔥 <b>فحص الأعلى ربحاً (LONG ONLY):</b>\n{preview}", chat_id)
+            tg_send(
+                "🟢 جارٍ فحص فرص الشراء (LONG ONLY) على 1W/1M + توقيت 15m (V138.0)...\n"
+                f"{macro_info.get('summary', '')}",
+                chat_id,
+            )
+        symbols = get_full_market_universe()
         found = 0
-        for _, sym in top:
-            if found >= MAX_SAME_DIRECTION_PER_SCAN:
-                break
-            res = analyze_symbol(sym, manual=False)
-            if res and res.get("direction") == "LONG":
-                found += 1
-            time.sleep(SYMBOL_PAUSE_SECONDS)
+        direction_counts = {"LONG": 0}
+        for sym in symbols:
+            try:
+                ok, _ = analyze_symbol(
+                    sym,
+                    chat_id=None,
+                    manual=False,
+                    direction_counts=direction_counts,
+                    btc_bullish=btc_bullish,
+                )
+                if ok:
+                    found += 1
+            except Exception as exc:
+                _inc_stat("errors", 1)
+                logger.debug("Scan skip %s: %s", sym, exc)
+            time.sleep(0.12)
+
+        with stats_lock:
+            stats_snap = dict(scan_stats)
+        logger.info(
+            "LONG-only scan complete: total=%s, found=%s, stats=%s",
+            len(symbols),
+            found,
+            stats_snap,
+        )
         if chat_id:
-            send_telegram(f"✅ انتهى فحص الرابحين. فرص الشراء المؤكدة: <b>{found}</b>", chat_id)
-    finally:
-        scan_lock.release()
-
-
-def run_full_scan():
-    if not scan_lock.acquire(blocking=False):
-        logger.info("scan already running")
-        return
-
-    try:
-        monitor_tracked_positions()
-
-        long_count = 0
-        symbols = full_universe()
-        for symbol in symbols:
-            if long_count >= MAX_SAME_DIRECTION_PER_SCAN:
-                break
-
-            result = analyze_symbol(symbol, manual=False)
-            if not result:
-                time.sleep(SYMBOL_PAUSE_SECONDS)
-                continue
-
-            if result.get("direction") == "LONG":
-                long_count += 1
-
-            time.sleep(SYMBOL_PAUSE_SECONDS)
-
-        logger.info("scan complete | LONG=%s", long_count)
-
-    except Exception:
-        logger.exception("full scan failed")
-    finally:
-        scan_lock.release()
-
-
-# ---------------- Telegram commands ----------------
-HELP = """
-<b>MY EXPERT CRYPTO BOT (LONG ONLY)</b>
-
-/scan — فحص واسع لفرص الشراء LONG
-/gainers — فحص الأعلى ربحاً لفرص LONG
-/positions — الصفقات المتابعة
-/clearpos — حذف الصفقات المتابعة
-/regime — حالة BTC
-/health — حالة الخدمة
-/start — المساعدة
-
-أرسل رمزًا مباشرة مثل:
-BTC
-DOTUSDT
-XAUUSD=X
-NVDA
-
-النظام يعمل LONG فقط.
-لا يطارد الحركة التي انتهت.
-لا ينفذ أوامر تلقائيًا.
-"""
-
-
-def handle_message(message):
-    chat_id = str(message.get("chat", {}).get("id", ""))
-    if not allowed_chat(chat_id):
-        return
-
-    text = str(message.get("text", "")).strip()
-    if not text:
-        return
-
-    low = text.lower()
-
-    if low in ("/start", "/help", "help"):
-        send_telegram(HELP, chat_id)
-        return
-
-    if low in ("/health", "health"):
-        send_telegram(
-            "🟢 <b>BOT ONLINE (LONG ONLY)</b>\n"
-            "Zone + Momentum Breakout | Anti-Chase\n"
-            "Signal-only",
-            chat_id,
-        )
-        return
-
-    if low in ("/positions", "positions"):
-        ps = load_positions()
-        if not ps:
-            send_telegram("⚪ لا توجد صفقات قيد المتابعة.", chat_id)
-            return
-        lines = ["📋 <b>Tracked Positions (LONG)</b>"]
-        for p in ps:
-            lines.append(
-                f"{sanitize_html(p['symbol_raw'])} | {p['direction']} | "
-                f"Entry {fmt_price(p['entry_price'])} | "
-                f"SL {fmt_price(p['stop_loss'])} | "
-                f"TP1 {fmt_price(p['tp1'])} | TP2 {fmt_price(p['tp2'])} | TP3 {fmt_price(p['tp3'])}"
+            tg_send(
+                f"✅ انتهى فحص الشراء (LONG ONLY).\n\n🔎 الأصول المفحوصة: {len(symbols)}\n🟢 فرص LONG: {found}",
+                chat_id,
             )
-        send_telegram("\n".join(lines), chat_id)
-        return
-
-    if low in ("/clearpos", "clearpos"):
-        with db_lock:
-            con = db()
-            con.execute("DELETE FROM tracked_positions")
-            con.commit()
-            con.close()
-        send_telegram("🗑️ تم حذف الصفقات المتابعة.", chat_id)
-        return
-
-    if low in ("/regime", "regime"):
-        _, _, summary = get_btc_regime(force=True)
-        send_telegram(summary or "⚪ BTC NEUTRAL / UNKNOWN", chat_id)
-        return
-
-    if low in ("/gainers", "gainers"):
-        threading.Thread(target=run_gainers_scan, args=(chat_id,), daemon=True).start()
-        return
-
-    if low in ("/scan", "scan"):
-        send_telegram(
-            "🔎 <b>بدأ الفحص الواسع (LONG ONLY)...</b>\n"
-            "1M/1W → 1D → 4H → 1H → 15M + Momentum Breakout\n"
-            "سيتم إرسال صفقات الشراء المؤكدة فقط.",
-            chat_id,
-        )
-        threading.Thread(target=run_full_scan, daemon=True).start()
-        return
-
-    symbol = text.replace("$", "").strip()
-    if symbol:
-        send_telegram(
-            f"🔍 جارٍ تحليل <b>{sanitize_html(symbol)}</b> (LONG ONLY)...\n"
-            f"انتظر تأكيد الفريمات والزخم.",
-            chat_id,
-        )
-        threading.Thread(target=analyze_symbol, args=(symbol, True), daemon=True).start()
+    except Exception as exc:
+        _inc_stat("errors", 1)
+        logger.exception("Full scan error: %s", exc)
+        if chat_id:
+            tg_send("❌ حدث خطأ أثناء الفحص طويل المدى.", chat_id)
+    finally:
+        scan_lock.release()
 
 
-# ---------------- Webhook ----------------
-@app.route("/", methods=["GET"])
-def home():
-    return "MY EXPERT CRYPTO BOT ONLINE (LONG ONLY)", 200
-
-
-@app.route("/health", methods=["GET"])
-def health():
-    return jsonify({
-        "status": "ok",
-        "version": "V138.1+V132.0-LONG-ONLY",
-        "signal_only": True,
-        "directions": ["LONG"],
-    })
-
-
-@app.route("/tg-webhook", methods=["POST"])
-def tg_webhook():
-    try:
-        update = request.get_json(silent=True) or {}
-        uid = update.get("update_id")
-        with _seen_lock:
-            if uid is not None and uid in _seen_updates:
-                return jsonify({"ok": True})
-            if uid is not None:
-                _seen_updates.append(uid)
-        message = update.get("message") or update.get("edited_message")
-        if message:
-            threading.Thread(target=handle_message, args=(message,), daemon=True).start()
-        return jsonify({"ok": True})
-    except Exception:
-        logger.exception("webhook error")
-        return jsonify({"ok": False}), 500
-
-
-# ---------------- Scheduler ----------------
-def scheduler_loop():
-    time.sleep(15)
+def background_auto_scheduler():
+    time.sleep(25)
     while True:
         try:
-            run_full_scan()
-        except Exception:
-            logger.exception("scheduler scan failed")
+            if TELEGRAM_CHAT_ID:
+                logger.info("LONG-only scheduler starting cycle")
+                run_full_scan()
+                logger.info("LONG-only scheduler finished cycle")
+            else:
+                logger.warning("LONG-only scheduler skipped: TELEGRAM_CHAT_ID is empty")
+        except Exception as exc:
+            logger.exception("Scheduler error: %s", exc)
         time.sleep(SCAN_INTERVAL_SECONDS)
 
 
-def configure_webhook():
-    if not BOT_TOKEN:
-        logger.error("TELEGRAM_BOT_TOKEN missing")
-        return
+HELP_TEXT = (
+    "🟢 MY EXPERT LONG-ONLY BOT V138.0\n━━━━━━━━━━━━━━━━━━\n\n"
+    "📈 الاتجاه: شراء (LONG) فقط على 1W + 1M مع توقيت 1D و 15m\n"
+    "🧭 الأسواق: Crypto + Stocks/ETFs + Forex/Metals\n"
+    "📌 أرسل BTC أو ETH أو SOXS أو XAUUSD أو أي رمز مدعوم\n"
+    "🔍 أرسل /scan لفحص فرص الشراء (LONG) ومتابعة الصفقات.\n"
+    "🌐 أرسل /regime لملخص جاهزية الشراء للقيادات.\n"
+    "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
+    "⚠️ إشارات شراء طويلة المدى فقط — راعِ حجم العقد."
+)
 
-    if not WEBHOOK_URL:
-        logger.info("WEBHOOK_URL/RENDER_EXTERNAL_URL not set; webhook setup skipped.")
-        return
 
-    url = WEBHOOK_URL.rstrip("/") + "/tg-webhook"
+def handle_update(data):
     try:
-        requests.get(telegram_url("deleteWebhook"), params={"drop_pending_updates": False}, timeout=15)
-        r = requests.post(telegram_url("setWebhook"), json={"url": url}, timeout=20)
-        logger.info("setWebhook: %s", r.text[:500])
+        message = data.get("message") or data.get("edited_message")
+        if not message:
+            return
+        chat_id = message.get("chat", {}).get("id")
+        text = (message.get("text") or "").strip()
+        if not chat_id or not text:
+            return
+        if ALLOWED_CHAT_IDS and str(chat_id) not in ALLOWED_CHAT_IDS:
+            return
+        parts = text.split()
+        cmd = parts[0].split("@")[0].lower()
+        if cmd in ("/start", "/help"):
+            tg_send(HELP_TEXT, chat_id)
+        elif cmd == "/regime":
+            info = get_macro_long_regime(force=True)
+            tg_send(
+                f"🟢 جاهزية الشراء طويل المدى (LONG — 1W/1M + 15m)\n━━━━━━━━━━━━━━━━━━\n{info['summary']}",
+                chat_id,
+            )
+        elif cmd in ("/scan", "/gainers"):
+            threading.Thread(
+                target=run_full_scan, args=(chat_id,), daemon=True
+            ).start()
+        elif cmd == "/positions":
+            pos_list = get_active_positions()
+            if not pos_list:
+                tg_send("📭 لا توجد صفقات شراء طويلة المدى نشطة حالياً.", chat_id)
+            else:
+                lines = ["🟢 صفقات الشراء طويلة المدى النشطة (LONG — 1W/1M):\n"]
+                for p in pos_list:
+                    d = decimals_for(p["entry_price"])
+                    lines.append(
+                        f"• {p['resolved']} (LONG) | دخول: {format_num(p['entry_price'], d)} | "
+                        f"TP1: {format_num(p['tp1'], d)} | TP2: {format_num(p['tp2'], d)} | "
+                        f"حالة: {p['last_action']}"
+                    )
+                tg_send("\n".join(lines), chat_id)
+        elif cmd == "/clearpos":
+            clear_tracked_positions()
+            tg_send("🧹 تم مسح قائمة الصفقات المتابعة.", chat_id)
+        else:
+            analyze_symbol(parts[0], chat_id=chat_id, manual=True)
     except Exception:
-        logger.exception("webhook configuration failed")
+        logger.exception("handle_update error")
 
 
-_bootstrapped = False
-_boot_lock = threading.Lock()
+@app.route("/")
+def index():
+    with stats_lock:
+        stats_snap = dict(scan_stats)
+    return jsonify(
+        {
+            "status": "running",
+            "version": "V138.0-LONG-Only-1W-1M-15m",
+            "stats": stats_snap,
+        }
+    )
+
+
+@app.route("/health")
+def health():
+    return "OK", 200
+
+
+@app.route("/tg-webhook", methods=["POST"])
+def telegram_webhook():
+    data = request.get_json(silent=True) or {}
+    uid = data.get("update_id")
+    with _seen_lock:
+        if uid is not None and uid in _seen_updates:
+            return "OK", 200
+        if uid is not None:
+            _seen_updates.append(uid)
+    threading.Thread(target=handle_update, args=(data,), daemon=True).start()
+    return "OK", 200
 
 
 def bootstrap():
-    global _bootstrapped
-    with _boot_lock:
-        if _bootstrapped:
-            return
-        _bootstrapped = True
-    init_db()
+    db_init()
+    logger.info("Bot V138.0 bootstrapped: LONG Only on Weekly & Monthly + 15m.")
     threading.Thread(target=configure_webhook, daemon=True).start()
-    threading.Thread(target=scheduler_loop, daemon=True).start()
-    logger.info("MY EXPERT CRYPTO BOT STARTED | LONG ONLY | Signal-only")
+    threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
 
 bootstrap()
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port)
+    app.run(
+        host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True
+    )
