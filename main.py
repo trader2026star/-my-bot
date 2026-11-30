@@ -1,7 +1,7 @@
 # ============================================================
-# main.py — MY EXPERT CRYPTO BOT V138.1
+# main.py — MY EXPERT CRYPTO BOT V138.1 (LONG ONLY)
 # Telegram + Flask + BingX + yfinance
-# LONG + SHORT | Signal-only | Anti-Chase V138.1
+# LONG Only | Signal-only | Anti-Chase V138.1
 # ============================================================
 
 import os
@@ -58,6 +58,7 @@ engine = StrategyEngine(
     capital=CAPITAL,
     risk_per_trade=RISK_PER_TRADE,
     min_score=MIN_SCORE,
+    allowed_directions=("LONG",),
 )
 
 # ---------------- Exchange ----------------
@@ -206,7 +207,7 @@ def save_tracked_position(symbol_raw, signal):
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             signal["signal_id"], symbol_raw, resolved,
-            signal["direction"], entry,
+            "LONG", entry,
             entry_low, entry_high,
             float(signal["stop_loss"]), float(tps[0]), float(tps[1]), float(tps[2]),
             "OPEN", now, now,
@@ -493,8 +494,8 @@ def fmt_price(x):
 
 
 def signal_message(symbol, signal):
-    d = signal["direction"]
-    icon = "🟢" if d == "LONG" else "🔴"
+    d = "LONG"
+    icon = "🟢"
     details = signal.get("details") or {}
     risk = details.get("risk") or {}
     tps = list(signal.get("take_profits") or [])
@@ -502,7 +503,7 @@ def signal_message(symbol, signal):
         tps.append(0.0)
 
     return (
-        f"{icon} <b>MY EXPERT CRYPTO BOT V138.1</b>\n"
+        f"{icon} <b>MY EXPERT CRYPTO BOT V138.1 (LONG ONLY)</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🪙 <b>{sanitize_html(symbol)}</b>\n"
         f"📌 الاتجاه: <b>{d}</b>\n"
@@ -627,17 +628,17 @@ def analyze_symbol(symbol, manual=False):
             asset_type=asset_type,
         )
 
-        if result.get("direction") not in ("LONG", "SHORT"):
+        if result.get("direction") != "LONG":
             if manual:
                 send_telegram(
                     f"⚪ <b>{sanitize_html(raw)}</b>\n"
-                    f"{sanitize_html(result.get('reason', 'لا توجد صفقة مؤكدة الآن.'))}\n\n"
+                    f"{sanitize_html(result.get('reason', 'لا توجد صفقة شراء LONG مؤكدة الآن.'))}\n\n"
                     f"🔒 تم تفعيل منع مطاردة السعر.\n"
-                    f"النظام ينتظر منطقة دخول + تأكيد 15M."
+                    f"النظام يعمل LONG فقط وينتظر منطقة دخول + تأكيد 15M."
                 )
             return result
 
-        key = f"{symbol_base(resolved)}:{result['direction']}"
+        key = f"{symbol_base(resolved)}:LONG"
         with cache_lock:
             last = _signal_cooldown.get(key, 0.0)
             if time.time() - last < SIGNAL_COOLDOWN_SECONDS and not manual:
@@ -703,11 +704,9 @@ def run_full_scan():
         monitor_tracked_positions()
 
         long_count = 0
-        short_count = 0
-
         symbols = full_universe()
         for symbol in symbols:
-            if long_count >= MAX_SAME_DIRECTION_PER_SCAN and short_count >= MAX_SAME_DIRECTION_PER_SCAN:
+            if long_count >= MAX_SAME_DIRECTION_PER_SCAN:
                 break
 
             result = analyze_symbol(symbol, manual=False)
@@ -717,12 +716,10 @@ def run_full_scan():
 
             if result.get("direction") == "LONG":
                 long_count += 1
-            elif result.get("direction") == "SHORT":
-                short_count += 1
 
             time.sleep(SYMBOL_PAUSE_SECONDS)
 
-        logger.info("scan complete | LONG=%s SHORT=%s", long_count, short_count)
+        logger.info("scan complete | LONG=%s", long_count)
 
     except Exception:
         logger.exception("full scan failed")
@@ -732,9 +729,9 @@ def run_full_scan():
 
 # ---------------- Telegram commands ----------------
 HELP = """
-<b>MY EXPERT CRYPTO BOT V138.1</b>
+<b>MY EXPERT CRYPTO BOT V138.1 (LONG ONLY)</b>
 
-/scan — فحص واسع للعملات والأسهم والفوركس
+/scan — فحص واسع لفرص الشراء LONG
 /positions — الصفقات المتابعة
 /clearpos — حذف الصفقات المتابعة
 /regime — حالة BTC
@@ -748,7 +745,7 @@ SOL
 XAUUSD=X
 NVDA
 
-النظام يعمل LONG + SHORT.
+النظام يعمل LONG فقط.
 لا يطارد الحركة التي انتهت.
 لا ينفذ أوامر تلقائيًا.
 """
@@ -771,8 +768,8 @@ def handle_message(message):
 
     if low in ("/health", "health"):
         send_telegram(
-            "🟢 <b>V138.1 ONLINE</b>\n"
-            "LONG + SHORT | Anti-Chase | 1D/4H/1H/15M\n"
+            "🟢 <b>V138.1 ONLINE (LONG ONLY)</b>\n"
+            "LONG Only | Anti-Chase | 1D/4H/1H/15M\n"
             "Signal-only",
             chat_id,
         )
@@ -783,7 +780,7 @@ def handle_message(message):
         if not ps:
             send_telegram("⚪ لا توجد صفقات قيد المتابعة.", chat_id)
             return
-        lines = ["📋 <b>Tracked Positions</b>"]
+        lines = ["📋 <b>Tracked Positions (LONG)</b>"]
         for p in ps:
             lines.append(
                 f"{p['symbol_raw']} | {p['direction']} | "
@@ -816,9 +813,9 @@ def handle_message(message):
 
     if low in ("/scan", "scan"):
         send_telegram(
-            "🔎 <b>بدأ الفحص الواسع V138.1...</b>\n"
+            "🔎 <b>بدأ الفحص الواسع V138.1 (LONG ONLY)...</b>\n"
             "1M/1W → 1D → 4H → 1H → 15M\n"
-            "سيتم إرسال الصفقات المؤكدة فقط.",
+            "سيتم إرسال صفقات الشراء المؤكدة فقط.",
             chat_id,
         )
         threading.Thread(target=run_full_scan, daemon=True).start()
@@ -827,7 +824,7 @@ def handle_message(message):
     symbol = text.replace("$", "").strip()
     if symbol:
         send_telegram(
-            f"🔍 جارٍ تحليل <b>{sanitize_html(symbol)}</b>...\n"
+            f"🔍 جارٍ تحليل <b>{sanitize_html(symbol)}</b> (LONG ONLY)...\n"
             f"انتظر تأكيد 1D + 4H + 1H + 15M.",
             chat_id,
         )
@@ -837,16 +834,16 @@ def handle_message(message):
 # ---------------- Webhook ----------------
 @app.route("/", methods=["GET"])
 def home():
-    return "MY EXPERT CRYPTO BOT V138.1 ONLINE", 200
+    return "MY EXPERT CRYPTO BOT V138.1 ONLINE (LONG ONLY)", 200
 
 
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({
         "status": "ok",
-        "version": "V138.1",
+        "version": "V138.1-LONG-ONLY",
         "signal_only": True,
-        "directions": ["LONG", "SHORT"],
+        "directions": ["LONG"],
     })
 
 
@@ -905,7 +902,7 @@ def bootstrap():
     init_db()
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=scheduler_loop, daemon=True).start()
-    logger.info("MY EXPERT CRYPTO BOT V138.1 STARTED | LONG + SHORT | Signal-only")
+    logger.info("MY EXPERT CRYPTO BOT V138.1 STARTED | LONG ONLY | Signal-only")
 
 
 bootstrap()
