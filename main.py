@@ -1,5 +1,5 @@
 # ============================================================
-# main.py — MY EXPERT CRYPTO BOT V138.0
+# main.py — MY EXPERT CRYPTO BOT V138.1
 # Telegram + Flask + BingX + yfinance
 # LONG + SHORT | Signal-only | Anti-Chase V138
 # ============================================================
@@ -53,6 +53,26 @@ SCAN_INTERVAL_SECONDS = int(os.getenv("SCAN_INTERVAL_SECONDS", str(2 * 3600)))
 
 API_MIN_INTERVAL_SECONDS = float(os.getenv("API_MIN_INTERVAL_SECONDS", "0.35"))
 SYMBOL_PAUSE_SECONDS = float(os.getenv("SYMBOL_PAUSE_SECONDS", "0.08"))
+
+# V138.1 — BingX transient-error resilience
+RETRYABLE_BINGX_CODES = {"100410", "100415", "109429", "109400"}
+MAX_API_RETRIES = 3
+RETRY_DELAYS = (1.5, 3.0, 6.0)
+
+OHLCV_CACHE = {}
+OHLCV_CACHE_LOCK = threading.Lock()
+FAILED_FETCH_UNTIL = {}
+FAILED_FETCH_LOCK = threading.Lock()
+
+OHLCV_TTL_SECONDS = {
+    "15m": 45,
+    "1h": 180,
+    "4h": 600,
+    "1D": 1800,
+    "1W": 7200,
+    "1M": 43200,
+}
+FAILED_FETCH_COOLDOWN = 90
 
 engine = StrategyEngine(
     capital=CAPITAL,
@@ -272,16 +292,43 @@ def is_yf_symbol(symbol):
 
 
 # ---------------- Market / API ----------------
-def ex_call(fn, *args, **kwargs):
-    global last_api_call
-    with exchange_lock:
-        wait = API_MIN_INTERVAL_SECONDS - (time.time() - last_api_call)
-        if wait > 0:
-            time.sleep(wait)
-        result = fn(*args, **kwargs)
-        last_api_call = time.time()
-        return result
+def _bingx_error_code(exc):
+    text = str(exc)
+    m = re.search(r'"code"\s*:\s*(\d+)', text)
+    if m:
+        return m.group(1)
+    m = re.search(r'\b(100410|100415|109429|109400)\b', text)
+    return m.group(1) if m else None
 
+
+def ex_call(fn, *args, **kwargs):
+    """Rate-limited exchange call with bounded retry for transient BingX errors."""
+    global LAST_API_CALL
+
+    for attempt in range(MAX_API_RETRIES):
+        with API_LOCK:
+            wait = API_MIN_INTERVAL_SECONDS - (time.time() - LAST_API_CALL)
+            if wait > 0:
+                time.sleep(wait)
+
+            try:
+                result = fn(*args, **kwargs)
+                LAST_API_CALL = time.time()
+                return result
+            except Exception as exc:
+                LAST_API_CALL = time.time()
+                code = _bingx_error_code(exc)
+
+        if code in RETRYABLE_BINGX_CODES and attempt < MAX_API_RETRIES - 1:
+            delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
+            logging.warning(
+                "Transient exchange error code=%s; retry %d/%d in %.1fs",
+                code, attempt + 1, MAX_API_RETRIES - 1, delay
+            )
+            time.sleep(delay)
+            continue
+
+        raise
 
 def load_markets(force=False):
     global MARKETS_CACHE, MARKETS_CACHE_TS
@@ -352,34 +399,115 @@ def _yf_fetch(symbol, timeframe, limit=200):
     return df.tail(limit)
 
 
-def fetch_ohlcv(symbol, timeframe, limit=200):
-    """
-    Unified timeframe API.
-    IMPORTANT: internal '1M' means monthly.
-    """
-    if is_yf_symbol(symbol):
-        return _yf_fetch(symbol, timeframe, limit)
+def _cache_key(resolved, timeframe):
+    return (resolved, timeframe)
 
+
+def _get_cached_ohlcv(resolved, timeframe, limit):
+    now = time.time()
+    with OHLCV_CACHE_LOCK:
+        item = OHLCV_CACHE.get(_cache_key(resolved, timeframe))
+        if not item:
+            return None
+        ts, df = item
+        if now - ts > OHLCV_TTL_SECONDS.get(timeframe, 120):
+            return None
+        return df.tail(limit).copy()
+
+
+def _get_stale_cached_ohlcv(resolved, timeframe, limit):
+    with OHLCV_CACHE_LOCK:
+        item = OHLCV_CACHE.get(_cache_key(resolved, timeframe))
+        if not item:
+            return None
+        return item[1].tail(limit).copy()
+
+
+def _store_ohlcv_cache(resolved, timeframe, df):
+    if df is not None and not df.empty:
+        with OHLCV_CACHE_LOCK:
+            OHLCV_CACHE[_cache_key(resolved, timeframe)] = (time.time(), df.copy())
+
+
+def _fetch_blocked(resolved, timeframe):
+    with FAILED_FETCH_LOCK:
+        return FAILED_FETCH_UNTIL.get(_cache_key(resolved, timeframe), 0) > time.time()
+
+
+def _mark_fetch_failed(resolved, timeframe):
+    with FAILED_FETCH_LOCK:
+        FAILED_FETCH_UNTIL[_cache_key(resolved, timeframe)] = time.time() + FAILED_FETCH_COOLDOWN
+
+
+def _clear_fetch_failure(resolved, timeframe):
+    with FAILED_FETCH_LOCK:
+        FAILED_FETCH_UNTIL.pop(_cache_key(resolved, timeframe), None)
+
+
+def fetch_ohlcv(symbol, timeframe, limit=150):
     resolved = normalize_symbol(symbol)
-    markets = load_markets()
-    if resolved not in markets:
+
+    if asset_type_for(symbol) != "crypto":
+        try:
+            df = _yf_fetch(resolved, timeframe, limit)
+            if df is not None and not df.empty:
+                return df.tail(limit).copy()
+        except Exception as exc:
+            logging.warning("yfinance fetch %s %s failed: %s", symbol, timeframe, exc)
         return None
 
-    tf = CCXT_TIMEFRAMES.get(timeframe)
-    if not tf:
+    # CCXT: 1M = monthly; 1m = one minute.
+    ccxt_tf = CCXT_TIMEFRAMES.get(timeframe, timeframe)
+
+    cached = _get_cached_ohlcv(resolved, timeframe, limit)
+    if cached is not None and not cached.empty:
+        return cached
+
+    if _fetch_blocked(resolved, timeframe):
+        stale = _get_stale_cached_ohlcv(resolved, timeframe, limit)
+        if stale is not None and not stale.empty:
+            logging.warning("Using stale cache for %s %s during failure cooldown",
+                            resolved, timeframe)
+            return stale
         return None
 
     try:
-        raw = ex_call(exchange.fetch_ohlcv, resolved, tf, None, limit)
+        raw = ex_call(exchange.fetch_ohlcv, resolved, ccxt_tf, None, limit)
         if not raw:
-            return None
-        return pd.DataFrame(
-            raw, columns=["timestamp", "open", "high", "low", "close", "volume"]
-        )
-    except Exception as e:
-        logger.warning("fetch_ohlcv %s %s failed: %s", resolved, timeframe, e)
-        return None
+            raise ValueError("empty OHLCV response")
 
+        df = pd.DataFrame(
+            raw,
+            columns=["timestamp", "open", "high", "low", "close", "volume"]
+        )
+        df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+        for col in ["open", "high", "low", "close", "volume"]:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+
+        if df.empty:
+            raise ValueError("OHLCV empty after normalization")
+
+        _store_ohlcv_cache(resolved, timeframe, df)
+        _clear_fetch_failure(resolved, timeframe)
+        return df.tail(limit).copy()
+
+    except Exception as exc:
+        code = _bingx_error_code(exc)
+        logging.warning(
+            "fetch_ohlcv %s %s failed%s: %s",
+            resolved, timeframe,
+            f" code={code}" if code else "",
+            exc
+        )
+        _mark_fetch_failed(resolved, timeframe)
+
+        stale = _get_stale_cached_ohlcv(resolved, timeframe, limit)
+        if stale is not None and not stale.empty:
+            logging.warning("Falling back to stale cache for %s %s",
+                            resolved, timeframe)
+            return stale
+        return None
 
 def get_current_price(symbol):
     if is_yf_symbol(symbol):
@@ -827,7 +955,7 @@ def home():
 def health():
     return jsonify({
         "status": "ok",
-        "version": "V138.0",
+        "version": "V138.1",
         "signal_only": True,
         "directions": ["LONG", "SHORT"],
     })
