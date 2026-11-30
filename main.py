@@ -315,18 +315,42 @@ def _fetch_yfinance_ohlcv(ticker, timeframe):
         if not cfg:
             return None
         period, interval = cfg
-        df = yf.download(
-            ticker,
-            period=period,
-            interval=interval,
-            progress=False,
-            auto_adjust=False,
-            threads=False,
+
+        session = requests.Session()
+        session.headers.update(
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                )
+            }
         )
+
+        df = None
+        try:
+            df = yf.download(
+                ticker,
+                period=period,
+                interval=interval,
+                progress=False,
+                auto_adjust=False,
+                threads=False,
+                session=session,
+            )
+        except Exception:
+            df = None
+
+        if df is None or df.empty:
+            t_obj = yf.Ticker(ticker, session=session)
+            df = t_obj.history(period=period, interval=interval, auto_adjust=False)
+
         if df is None or df.empty:
             return None
+
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
+
         df = df.dropna().tail(180)
         bars = []
         for idx, row in df.iterrows():
@@ -347,7 +371,7 @@ def _fetch_yfinance_ohlcv(ticker, timeframe):
                 )
             except Exception:
                 continue
-        return bars if len(bars) >= 5 else None
+        return bars if len(bars) >= 4 else None
     except Exception as exc:
         logger.debug("yfinance fetch failed for %s %s: %s", ticker, timeframe, exc)
         return None
@@ -358,20 +382,26 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=120):
         sym = clean_symbol_input(symbol_raw)
         if not sym:
             return None, None, "unknown"
-        aliases = {
-            "XAU": "XAUUSD=X",
-            "XAUUSD": "XAUUSD=X",
-            "GOLD": "XAUUSD=X",
+
+        if sym in ("XAU", "XAUUSD", "GOLD"):
+            for g_ticker in ("XAUUSD=X", "GC=F"):
+                bars = _fetch_yfinance_ohlcv(g_ticker, timeframe)
+                if bars:
+                    return "XAUUSD", bars, "forex"
+            return None, None, "unknown"
+
+        forex_aliases = {
             "EURUSD": "EURUSD=X",
             "GBPUSD": "GBPUSD=X",
             "USDJPY": "USDJPY=X",
             "AUDUSD": "AUDUSD=X",
         }
-        if sym in aliases or sym.endswith("=X"):
-            ticker = aliases.get(sym, sym)
+        if sym in forex_aliases or sym.endswith("=X"):
+            ticker = forex_aliases.get(sym, sym)
             bars = _fetch_yfinance_ohlcv(ticker, timeframe)
             if bars:
                 return ticker.replace("=X", ""), bars, "forex"
+
         if sym in US_STOCKS_AND_ETFS:
             bars = _fetch_yfinance_ohlcv(sym, timeframe)
             if bars:
@@ -614,7 +644,7 @@ def monitor_tracked_positions(chat_id=None):
 
             d = decimals_for(current_price)
             msg = (
-                "🟢 <b>متابعة صفقة شراء طويلة المدى (LONG — 1W/1M + 15m) — V138.0</b>\n"
+                "🟢 <b>متابعة صفقة شراء طويلة المدى (LONG — 1W/1M + 15m) — V138.1</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> (LONG)\n"
                 f"💵 <b>السعر الحالي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -748,7 +778,7 @@ def analyze_symbol(
             )
 
             msg = (
-                "🟢 <b>MY EXPERT LONG-ONLY BOT V138.0 (1W / 1M + 15m)</b>\n"
+                "🟢 <b>MY EXPERT LONG-ONLY BOT V138.1 (1W / 1M + 15m)</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"🏷️ <b>السوق:</b> {market_tag}\n"
                 "🕰️ <b>الفريمات:</b> <b>أسبوعي (1W) + شهري (1M)</b> + يومي (1D) + توقيت <b>15m</b>\n"
@@ -827,7 +857,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if chat_id:
             tg_send(
-                "🟢 جارٍ فحص فرص الشراء (LONG ONLY) على 1W/1M + توقيت 15m (V138.0)...\n"
+                "🟢 جارٍ فحص فرص الشراء (LONG ONLY) على 1W/1M + توقيت 15m (V138.1)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -888,7 +918,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "🟢 MY EXPERT LONG-ONLY BOT V138.0\n━━━━━━━━━━━━━━━━━━\n\n"
+    "🟢 MY EXPERT LONG-ONLY BOT V138.1\n━━━━━━━━━━━━━━━━━━\n\n"
     "📈 الاتجاه: شراء (LONG) فقط على 1W + 1M مع توقيت 1D و 15m\n"
     "🧭 الأسواق: Crypto + Stocks/ETFs + Forex/Metals\n"
     "📌 أرسل BTC أو ETH أو SOXS أو XAUUSD أو أي رمز مدعوم\n"
@@ -954,7 +984,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "version": "V138.0-LONG-Only-1W-1M-15m",
+            "version": "V138.1-LONG-Only-1W-1M-15m",
             "stats": stats_snap,
         }
     )
@@ -980,7 +1010,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot V138.0 bootstrapped: LONG Only on Weekly & Monthly + 15m.")
+    logger.info("Bot V138.1 bootstrapped: LONG Only on Weekly & Monthly + 15m.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
