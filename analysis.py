@@ -1,9 +1,8 @@
 # ============================================================
-# analysis.py — StrategyEngine V137.2 (LONG Only — 1W / 1M)
+# analysis.py — StrategyEngine V137.3 (LONG Only — 1W / 1M)
 # Long-only position engine on Monthly (1M) + Weekly (1W) closed
-# candles with Daily (1D) timing, balanced RSI scoring,
-# volume expansion, ADX trend filter, BTC regime check, and
-# focused entry zone.
+# candles with Daily (1D) timing, anti-chase filter, confirmed
+# pullback logic, ADX trend filter, and BTC regime check.
 # ============================================================
 
 import logging
@@ -189,14 +188,18 @@ class StrategyEngine:
             return {"ok": False, "score": 0, "rsi": 50.0, "adx": 20.0, "reason": f"{label} closed data insufficient"}
 
         close = float(closed_df["close"].iloc[-1])
+        op = float(closed_df["open"].iloc[-1])
         fast_p = 8 if label == "1W" else 4
         slow_p = 20 if label == "1W" else 10
         ema_fast = float(self.calculate_ema(closed_df["close"], fast_p).iloc[-1])
         ema_slow = float(self.calculate_ema(closed_df["close"], slow_p).iloc[-1])
-        rsi = float(self.calculate_rsi(closed_df["close"]).iloc[-1])
+        rsi_series = self.calculate_rsi(closed_df["close"])
+        rsi = float(rsi_series.iloc[-1])
+        rsi_prev = float(rsi_series.iloc[-2]) if len(rsi_series) > 1 else rsi
         adx = float(self.calculate_adx(closed_df).iloc[-1])
         _, _, macd_hist = self.calculate_macd(closed_df["close"])
         hist = float(macd_hist.iloc[-1]) if not macd_hist.empty else 0.0
+        hist_prev = float(macd_hist.iloc[-2]) if len(macd_hist) > 1 else hist
 
         highs, lows = self._swings(closed_df, left=2, right=1 if len(closed_df) < 15 else 2)
         struct_ok = False
@@ -227,18 +230,29 @@ class StrategyEngine:
             score += 11 * mult
             reasons.append(struct_tag)
 
-        # Balanced RSI scoring: 45-66 ideal, 35-45 healthy pullback on macro, >68 late chase penalty
+        # Anti-chase check: penalize sharp overextension above fast EMA
+        overextended = (close - ema_fast) > (ema_fast * (0.28 if label == "1W" else 0.35))
+        if overextended:
+            score -= 8
+            reasons.append("Extended")
+
+        rebound_confirmed = (close >= op) or (rsi > rsi_prev) or (hist > hist_prev)
+
         if 45.0 <= rsi <= 66.0:
             score += 6 * mult
             reasons.append(f"RSI({rsi:.1f}) Ideal")
         elif 35.0 <= rsi < 45.0:
-            score += 4 * mult
-            reasons.append(f"RSI({rsi:.1f}) Pullback")
+            if rebound_confirmed:
+                score += 4 * mult
+                reasons.append(f"RSI({rsi:.1f}) Rebound OK")
+            else:
+                score += 1 * mult
+                reasons.append(f"RSI({rsi:.1f}) Weak Rebound")
         elif 66.0 < rsi <= 68.0:
             score += 2 * mult
             reasons.append(f"RSI({rsi:.1f})")
         elif rsi > 68.0:
-            score -= 8
+            score -= 10
             reasons.append(f"RSI({rsi:.1f}) Late")
         else:
             reasons.append(f"RSI({rsi:.1f})")
@@ -262,6 +276,7 @@ class StrategyEngine:
             and (struct_ok or (ema_fast >= ema_slow * 0.97 and hist >= 0))
             and (rsi >= min_rsi_floor)
             and (rsi <= 68.0)
+            and (not overextended)
             and (adx_ok if label == "1W" else True)
         )
         return {
@@ -275,7 +290,7 @@ class StrategyEngine:
         }
 
     def _daily_long_timing(self, df_daily):
-        """Uses confirmed closed Daily (1D) candles for LONG timing & RSI 45-66 discipline."""
+        """Uses confirmed closed Daily (1D) candles for LONG timing & anti-chase discipline."""
         closed_d = self._closed_slice(df_daily, min_remaining=30)
         if closed_d is None or len(closed_d) < 30:
             return {"ok": False, "score": 0, "reason": "1D closed data insufficient"}
@@ -288,7 +303,7 @@ class StrategyEngine:
         score = 0
         reasons = []
         bull_d = close >= op * 0.995
-        not_chasing = (close - ema20) <= max(2.2 * atr_d, close * 0.07) and rsi_d <= 66.0
+        not_chasing = (close - ema20) <= max(2.0 * atr_d, close * 0.065) and rsi_d <= 66.0
         if bull_d:
             score += 9
             reasons.append("1D closed bullish")
@@ -302,7 +317,7 @@ class StrategyEngine:
             score += 6
             reasons.append("1D timing OK")
         else:
-            score -= 12
+            score -= 14
             reasons.append(f"1D extended/RSI({rsi_d:.1f})")
         ok = not_chasing and (bull_d or close >= ema20 * 0.97)
         return {"ok": ok, "score": score, "rsi": rsi_d, "atr": atr_d, "reason": "، ".join(reasons)}
@@ -424,7 +439,7 @@ class StrategyEngine:
                                  asset_type="crypto", ohlcv_15m=None,
                                  ohlcv_1w=None, ohlcv_1m=None, btc_bullish=True):
         """LONG-only analysis on Monthly (1M) + Weekly (1W) closed candles with Daily (1D) timing,
-        balanced RSI scoring, volume expansion, ADX filter, and BTC regime check."""
+        anti-chase filter, confirmed pullback logic, ADX trend filter, and BTC regime check."""
         neutral = self._make_neutral()
         try:
             daily = self.prepare_dataframe(ohlcv_daily)
@@ -453,17 +468,20 @@ class StrategyEngine:
             d_info = self._daily_long_timing(daily) if len(daily) >= 31 else {"ok": True, "score": 8, "reason": "1D N/A"}
 
             vol_bonus = 6 if vol_expanded else 0
-            btc_penalty = -12 if (asset_type == "crypto" and not btc_bullish) else 0
-            effective_min_score = self.min_score + (6 if (asset_type == "crypto" and not btc_bullish) else 0)
+            btc_penalty = -14 if (asset_type == "crypto" and not btc_bullish) else 0
+            effective_min_score = self.min_score + (7 if (asset_type == "crypto" and not btc_bullish) else 0)
 
             if has_monthly:
                 macro_ok = (m_info["ok"] and w_info["ok"]) or (m_info["score"] >= 18 and w_info["ok"] and w_info["score"] >= 26)
             else:
                 macro_ok = w_info["ok"] and w_info["score"] >= 34
 
+            if asset_type == "crypto" and not btc_bullish:
+                macro_ok = macro_ok and (vol_expanded or w_info["adx"] >= 26.0)
+
             total_score = int(round(min(100, max(0, m_info["score"] + w_info["score"] + d_info["score"] + vol_bonus + btc_penalty))))
             vol_tag = "Vol+ (Confirmed)" if vol_expanded else "Vol Normal"
-            btc_tag = "BTC Bullish" if btc_bullish else "BTC Caution"
+            btc_tag = "BTC Bullish" if btc_bullish else "BTC Caution (Reduce Size)"
 
             diag_long = {
                 "score": total_score,
@@ -476,7 +494,7 @@ class StrategyEngine:
                 plan = self._build_long_plan(ref_price, atr_w, levels)
                 if plan and (plan["stop_loss"] < plan["entry_low"] <= plan["entry_high"] < plan["tp1"]):
                     quality = "A+" if total_score >= 88 else "A" if total_score >= 80 else "B+"
-                    reason = f"LONG ONLY [1W/1M Closed] | V137.2 | 1W: {w_info['reason']} | Vol: {vol_tag}"
+                    reason = f"LONG ONLY [1W/1M Closed] | V137.3 | 1W: {w_info['reason']} | {btc_tag}"
                     decimals = 10 if ref_price < 0.0001 else 8 if ref_price < 0.01 else 7 if ref_price < 0.1 else 6 if ref_price < 1 else 4 if ref_price < 100 else 2
 
                     signal = build_signal(
@@ -491,7 +509,7 @@ class StrategyEngine:
                         reason,
                         {
                             "quality": quality,
-                            "trade_style": "LONG_ONLY_1W_1M_V137_2",
+                            "trade_style": "LONG_ONLY_1W_1M_V137_3",
                             "regime": "BULLISH_MACRO",
                             "adx": round(w_info["adx"], 1),
                             "tp2_rr": plan["tp2_rr"],
@@ -509,7 +527,7 @@ class StrategyEngine:
                     )
                     return "LONG", ref_price, signal
 
-            extra_note = "" if macro_ok else " (الهيكل الشهري/الأسبوعي لم يكتمل بالكامل)"
+            extra_note = "" if macro_ok else " (الهيكل الشهري/الأسبوعي أو تأكيد الزخم لم يكتمل بالكامل)"
             return "NEUTRAL", 0.0, self._make_neutral(
                 f"لا توجد فرصة شراء (LONG) أسبوعية/شهرية مكتملة حالياً ({total_score}/{effective_min_score}){extra_note}",
                 total_score,
