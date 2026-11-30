@@ -390,7 +390,6 @@ class StrategyEngine:
     def _micro_15m_timing(self, df_15m):
         """Micro-timing on 15m: prevents buying wave exhaustion/peaks and checks rebound/momentum."""
         if df_15m is None or len(df_15m) < 25:
-            # Fail-open if 15m data is unavailable for a non-crypto ticker, but note it
             return {
                 "ok": True,
                 "score": 0,
@@ -413,7 +412,6 @@ class StrategyEngine:
         rsi_15m = float(rsi_s.iloc[-1])
         rsi_prev = float(rsi_s.iloc[-2]) if len(rsi_s) > 1 else rsi_15m
 
-        # Detect wave exhaustion: sharp spike above EMA20 + overbought RSI or upper wick rejection
         recent_high_24 = float(closed_15m["high"].tail(24).max())
         near_local_peak = (recent_high_24 > 0) and (close >= recent_high_24 * 0.996)
         wave_exhausted = (
@@ -422,7 +420,6 @@ class StrategyEngine:
             or (near_local_peak and rsi_15m >= 68.0)
         )
 
-        # Detect active downward flush / weak bounce (avoid catching falling knife)
         prev_close = float(closed_15m["close"].iloc[-2]) if len(closed_15m) > 1 else close
         candle_range = max(high_15m - low_15m, 1e-12)
         lower_wick = max(0.0, min(op, close) - low_15m)
@@ -787,7 +784,7 @@ class StrategyEngine:
                         else "B+"
                     )
                     reason = (
-                        f"LONG ONLY [1W/1M + 15m] | V138.0 | {plan['zone_status']} | {btc_tag}"
+                        f"LONG ONLY [1W/1M + 15m] | V138.1 | {plan['zone_status']} | {btc_tag}"
                     )
                     decimals = (
                         10
@@ -818,7 +815,7 @@ class StrategyEngine:
                         reason,
                         {
                             "quality": quality,
-                            "trade_style": "LONG_ONLY_1W_1M_15M_V138_0",
+                            "trade_style": "LONG_ONLY_1W_1M_15M_V138_1",
                             "regime": "BULLISH_MACRO",
                             "adx": round(w_info["adx"], 1),
                             "tp2_rr": plan["tp2_rr"],
