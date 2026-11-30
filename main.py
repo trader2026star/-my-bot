@@ -1,5 +1,5 @@
 # ============================================================
-# main.py — Bot V137.0 (LONG Only — Weekly & Monthly)
+# main.py — Bot V137.3 (LONG Only — Weekly & Monthly)
 # Long-only position engine on Weekly (1W) and Monthly (1M)
 # with Daily (1D) timing, BTC regime guard, TP1/TP2/TP3
 # tracking, and safe Telegram HTML/plain-text fallback sender.
@@ -527,7 +527,7 @@ def monitor_tracked_positions(chat_id=None):
 
             d = decimals_for(current_price)
             msg = (
-                "🟢 <b>متابعة صفقة شراء طويلة المدى (LONG — 1W/1M) — V137.0</b>\n"
+                "🟢 <b>متابعة صفقة شراء طويلة المدى (LONG — 1W/1M) — V137.3</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> (LONG)\n"
                 f"💵 <b>السعر الحالي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -620,14 +620,20 @@ def analyze_symbol(symbol_raw, chat_id=None, manual=False, direction_counts=None
 
             rr_tp1 = _calc_rr(signal.get("entry_low"), signal.get("entry_high"), signal.get("stop_loss"), tps[0])
             rr_tp2 = _calc_rr(signal.get("entry_low"), signal.get("entry_high"), signal.get("stop_loss"), tps[1])
+            caution_line = (
+                "⚡ <b>تنبيه حذر السوق (BTC Caution):</b> قلل حجم العقد والرافعة والتزم بالوقف.\n\n"
+                if (asset_type == "crypto" and not btc_bullish)
+                else ""
+            )
 
             msg = (
-                "🟢 <b>MY EXPERT LONG-ONLY BOT V137.0 (1W / 1M)</b>\n"
+                "🟢 <b>MY EXPERT LONG-ONLY BOT V137.3 (1W / 1M)</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"🏷️ <b>السوق:</b> {market_tag}\n"
                 "🕰️ <b>الفريمات:</b> <b>أسبوعي (1W) + شهري (1M)</b> مغلق + توقيت يومي (1D)\n"
                 "🟢 <b>شراء طويل المدى LONG فقط</b>\n\n"
                 f"💎 <b>الأصل:</b> <code>{resolved}</code>\n"
+                f"💵 <b>السعر الحالي:</b> <code>{format_num(price, d)}</code>\n"
                 f"⭐ <b>التقييم:</b> <code>{sig_score}/100</code> ({details.get('quality','A')})\n\n"
                 f"📍 <b>منطقة التمركز / الدخول:</b> <code>{format_num(signal.get('entry_low'),d)} — {format_num(signal.get('entry_high'),d)}</code>\n\n"
                 "🎯 <b>الأهداف طويلة المدى:</b>\n"
@@ -642,6 +648,7 @@ def analyze_symbol(symbol_raw, chat_id=None, manual=False, direction_counts=None
                 f"🗓️ <b>الشهري (1M):</b> <code>{details.get('1m_summary', 'N/A')}</code>\n"
                 f"📅 <b>الأسبوعي (1W):</b> <code>{details.get('1w_summary', 'N/A')}</code>\n"
                 f"🕒 <b>اليومي (1D):</b> <code>{details.get('1d_summary', 'N/A')}</code>\n\n"
+                f"{caution_line}"
                 "⚠️ <b>إشارة شراء طويلة المدى فقط — التزم بحجم عقد مناسب لمدى الفريمات الكبيرة.</b>"
             )
             sent = tg_send(msg, chat_id)
@@ -690,7 +697,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if chat_id:
             tg_send(
-                "🟢 <b>جارٍ فحص فرص الشراء (LONG ONLY) على الفريم الأسبوعي والشهري (1W / 1M — V137.0)...</b>\n"
+                "🟢 <b>جارٍ فحص فرص الشراء (LONG ONLY) على الفريم الأسبوعي والشهري (1W / 1M — V137.3)...</b>\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -740,7 +747,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "🟢 <b>MY EXPERT LONG-ONLY BOT V137.0</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+    "🟢 <b>MY EXPERT LONG-ONLY BOT V137.3</b>\n━━━━━━━━━━━━━━━━━━\n\n"
     "📈 <b>الاتجاه:</b> شراء (<b>LONG</b>) فقط على الفريم <b>الأسبوعي (1W) + الشهري (1M)</b>\n"
     "🧭 <b>الأسواق:</b> Crypto + Stocks/ETFs + Forex/Metals\n"
     "📌 أرسل BTC أو ETH أو SOXS أو XAUUSD أو أي رمز مدعوم\n"
@@ -796,7 +803,7 @@ def handle_update(data):
 
 @app.route("/")
 def index():
-    return jsonify({"status": "running", "version": "V137.0-LONG-Only-1W-1M", "stats": scan_stats})
+    return jsonify({"status": "running", "version": "V137.3-LONG-Only-1W-1M", "stats": scan_stats})
 
 
 @app.route("/health")
@@ -819,7 +826,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot V137.0 bootstrapped: LONG Only on Weekly & Monthly.")
+    logger.info("Bot V137.3 bootstrapped: LONG Only on Weekly & Monthly.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
