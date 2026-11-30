@@ -1,8 +1,9 @@
 # ============================================================
-# analysis.py — StrategyEngine V137.3 (LONG Only — 1W / 1M)
+# analysis.py — StrategyEngine V137.4 (LONG Only — 1W / 1M)
 # Long-only position engine on Monthly (1M) + Weekly (1W) closed
-# candles with Daily (1D) timing, anti-chase filter, confirmed
-# pullback logic, ADX trend filter, and BTC regime check.
+# candles with Daily (1D) timing, disciplined pullback entry zone,
+# anti-chase filter, confirmed rebound logic, ADX filter,
+# and BTC regime check.
 # ============================================================
 
 import logging
@@ -230,7 +231,6 @@ class StrategyEngine:
             score += 11 * mult
             reasons.append(struct_tag)
 
-        # Anti-chase check: penalize sharp overextension above fast EMA
         overextended = (close - ema_fast) > (ema_fast * (0.28 if label == "1W" else 0.35))
         if overextended:
             score -= 8
@@ -360,14 +360,18 @@ class StrategyEngine:
             }
 
     def _build_long_plan(self, entry_price, atr_w, levels):
-        """Builds focused entry zone, stop-loss (max 14% risk), and TP1/TP2/TP3 targets."""
+        """Builds a disciplined pullback/mid-zone entry range, stop-loss (max 14% risk), and TP1/TP2/TP3."""
         if entry_price <= 0 or atr_w <= 0:
             return None
         max_risk_pct = 14.0
         min_risk_pct = 2.5
 
-        entry_low = max(0.0, min(entry_price - min(0.20 * atr_w, entry_price * 0.055), entry_price * 0.945))
-        entry_high = max(entry_low * 1.005, min(entry_price + min(0.05 * atr_w, entry_price * 0.015), entry_price * 1.015))
+        # Target lower/mid pullback zone so entries avoid buying at local peaks
+        pullback_depth = min(0.32 * atr_w, entry_price * 0.075)
+        entry_low = max(0.0, entry_price - pullback_depth)
+        entry_high = max(entry_low * 1.005, min(entry_price - min(0.06 * atr_w, entry_price * 0.015), entry_price * 0.992))
+        if entry_high <= entry_low:
+            entry_high = entry_low * 1.01
         entry_mid = (entry_low + entry_high) / 2.0
 
         structural_sl = min(levels["key_support"], levels["deep_support"]) - 0.25 * atr_w
@@ -401,6 +405,12 @@ class StrategyEngine:
         if tp2_rr < MIN_TP2_RR:
             return None
 
+        zone_status = (
+            "داخل منطقة التمركز"
+            if entry_low <= entry_price <= entry_high
+            else "السعر أعلى من منطقة التمركز (انتظر تراجعاً للمنطقة)"
+        )
+
         return {
             "entry_low": entry_low,
             "entry_high": entry_high,
@@ -410,6 +420,7 @@ class StrategyEngine:
             "tp3": tp3,
             "risk_pct": round(risk / entry_mid * 100, 2),
             "tp2_rr": round(tp2_rr, 2),
+            "zone_status": zone_status,
         }
 
     def evaluate_open_position(self, direction, entry_price, stop_loss, take_profits,
@@ -439,7 +450,8 @@ class StrategyEngine:
                                  asset_type="crypto", ohlcv_15m=None,
                                  ohlcv_1w=None, ohlcv_1m=None, btc_bullish=True):
         """LONG-only analysis on Monthly (1M) + Weekly (1W) closed candles with Daily (1D) timing,
-        anti-chase filter, confirmed pullback logic, ADX trend filter, and BTC regime check."""
+        disciplined pullback entry zone, anti-chase filter, confirmed rebound logic, ADX filter,
+        and BTC regime check."""
         neutral = self._make_neutral()
         try:
             daily = self.prepare_dataframe(ohlcv_daily)
@@ -494,7 +506,7 @@ class StrategyEngine:
                 plan = self._build_long_plan(ref_price, atr_w, levels)
                 if plan and (plan["stop_loss"] < plan["entry_low"] <= plan["entry_high"] < plan["tp1"]):
                     quality = "A+" if total_score >= 88 else "A" if total_score >= 80 else "B+"
-                    reason = f"LONG ONLY [1W/1M Closed] | V137.3 | 1W: {w_info['reason']} | {btc_tag}"
+                    reason = f"LONG ONLY [1W/1M Closed] | V137.4 | {plan['zone_status']} | {btc_tag}"
                     decimals = 10 if ref_price < 0.0001 else 8 if ref_price < 0.01 else 7 if ref_price < 0.1 else 6 if ref_price < 1 else 4 if ref_price < 100 else 2
 
                     signal = build_signal(
@@ -509,7 +521,7 @@ class StrategyEngine:
                         reason,
                         {
                             "quality": quality,
-                            "trade_style": "LONG_ONLY_1W_1M_V137_3",
+                            "trade_style": "LONG_ONLY_1W_1M_V137_4",
                             "regime": "BULLISH_MACRO",
                             "adx": round(w_info["adx"], 1),
                             "tp2_rr": plan["tp2_rr"],
@@ -519,6 +531,7 @@ class StrategyEngine:
                             "resistance_high": round(levels["resistance_high"], decimals),
                             "timeframes": "1M + 1W + 1D Closed (LONG ONLY)",
                             "risk_pct": plan["risk_pct"],
+                            "zone_status": plan["zone_status"],
                             "asset_type": asset_type,
                             "1m_summary": m_info["reason"],
                             "1w_summary": f"{w_info['reason']}، {vol_tag}",
