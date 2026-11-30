@@ -1,5 +1,5 @@
 # ============================================================
-# analysis.py — MY EXPERT CRYPTO BOT V138.0
+# analysis.py — MY EXPERT CRYPTO BOT V138.1
 # LONG + SHORT | Anti-Chase | Pullback Confirmation
 # 1M/1W Macro -> 1D Bias -> 4H Setup -> 1H Zone -> 15M Entry
 # Signal-only: NEVER places exchange orders.
