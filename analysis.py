@@ -1,553 +1,751 @@
 # ============================================================
-# analysis.py — StrategyEngine V137.4 (LONG Only — 1W / 1M)
-# Long-only position engine on Monthly (1M) + Weekly (1W) closed
-# candles with Daily (1D) timing, disciplined pullback entry zone,
-# anti-chase filter, confirmed rebound logic, ADX filter,
-# and BTC regime check.
+# analysis.py — MY EXPERT CRYPTO BOT V138.0
+# LONG + SHORT | Anti-Chase | Pullback Confirmation
+# 1M/1W Macro -> 1D Bias -> 4H Setup -> 1H Zone -> 15M Entry
+# Signal-only: NEVER places exchange orders.
 # ============================================================
 
 import logging
+import math
 import uuid
 from datetime import datetime, timezone
+
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("StrategyEngine")
+logger = logging.getLogger("MY_EXPERT_CRYPTO_BOT.V138")
 
-SIGNAL_EXPIRY_SECONDS = 86400 * 7
-MIN_SCORE_DEFAULT = 75
-MIN_TP2_RR = 1.30
-
-
-def _now_iso():
-    return datetime.now(timezone.utc).isoformat()
+SIGNAL_EXPIRY_SECONDS = 86400 * 3
+MIN_SCORE_DEFAULT = 80
+MIN_TP2_RR = 1.50
 
 
-def _new_signal_id():
-    return uuid.uuid4().hex[:16]
+def _utc_now():
+    return datetime.now(timezone.utc)
 
 
-def build_signal(direction, entry_low, entry_high, stop_loss, take_profits,
-                 score, rsi, atr, reason, details=None):
+def build_signal(
+    direction,
+    entry_low,
+    entry_high,
+    stop_loss,
+    take_profits,
+    score,
+    rsi=None,
+    atr=None,
+    reason="",
+    details=None,
+):
+    now = _utc_now()
     return {
-        "signal_id": _new_signal_id(),
-        "created_at": _now_iso(),
-        "expires_at_seconds": SIGNAL_EXPIRY_SECONDS,
+        "signal_id": str(uuid.uuid4())[:12],
+        "created_at": now.isoformat(),
+        "expiry": (now.timestamp() + SIGNAL_EXPIRY_SECONDS),
         "direction": direction,
         "entry_low": float(entry_low),
         "entry_high": float(entry_high),
         "stop_loss": float(stop_loss),
-        "take_profits": [float(tp) for tp in take_profits],
-        "score": int(score),
-        "rsi": float(rsi),
-        "atr": float(atr),
-        "reason": str(reason),
+        "take_profits": [float(x) for x in take_profits],
+        "score": int(round(score)),
+        "rsi": None if rsi is None else float(rsi),
+        "atr": None if atr is None else float(atr),
+        "reason": reason,
         "details": details or {},
     }
 
 
 class StrategyEngine:
-    """Long-only position engine on Monthly (1M) and Weekly (1W)
-    with Daily (1D) timing and TP1/TP2/TP3 targets."""
+    """
+    V138:
+      - Both LONG and SHORT.
+      - Uses closed candles only.
+      - Separates macro, setup, zone and entry confirmation.
+      - Strong anti-chase protection.
+      - Requires price to be at/near the actual entry zone.
+      - Supports crypto, stocks/ETFs and FX/metals.
+    """
 
-    def __init__(self, capital=10000.0, risk_per_trade=0.01,
-                 min_score=MIN_SCORE_DEFAULT):
-        self.capital = max(1.0, float(capital))
-        self.risk_per_trade = min(0.02, max(0.005, float(risk_per_trade)))
+    def __init__(self, capital=10000, risk_per_trade=0.01, min_score=MIN_SCORE_DEFAULT, **kwargs):
+        self.total_capital = max(1.0, float(capital))
+        self.risk_per_trade = min(max(float(risk_per_trade), 0.001), 0.02)
         self.min_score = int(min_score)
 
-    def calculate_rsi(self, series, period=14):
-        s = pd.to_numeric(series, errors="coerce")
-        delta = s.diff()
-        gain = delta.clip(lower=0)
-        loss = -delta.clip(upper=0)
-        avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
-        avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
-        rs = avg_gain / avg_loss.replace(0, 1e-10)
-        return (100 - (100 / (1 + rs))).replace([np.inf, -np.inf], np.nan).fillna(50)
+    # ---------------- Indicators ----------------
 
-    def calculate_atr(self, df, period=14):
+    @staticmethod
+    def _rsi(close, period=14):
+        c = pd.to_numeric(close, errors="coerce")
+        d = c.diff()
+        up = d.clip(lower=0)
+        down = -d.clip(upper=0)
+        avg_up = up.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+        avg_down = down.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+        rs = avg_up / avg_down.replace(0, np.nan)
+        rsi = 100 - (100 / (1 + rs))
+        return rsi.fillna(50)
+
+    @staticmethod
+    def _atr(df, period=14):
         h = pd.to_numeric(df["high"], errors="coerce")
         l = pd.to_numeric(df["low"], errors="coerce")
         c = pd.to_numeric(df["close"], errors="coerce")
-        tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
-        return tr.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean().replace([np.inf, -np.inf], np.nan).fillna(0)
+        prev = c.shift(1)
+        tr = pd.concat([(h - l), (h - prev).abs(), (l - prev).abs()], axis=1).max(axis=1)
+        return tr.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
 
-    def calculate_ema(self, series, period):
-        s = pd.to_numeric(series, errors="coerce")
-        eff_period = min(period, max(2, len(s)))
-        return s.ewm(span=eff_period, adjust=False, min_periods=1).mean()
+    @staticmethod
+    def _ema(close, period):
+        return pd.to_numeric(close, errors="coerce").ewm(span=period, adjust=False).mean()
 
-    def calculate_adx(self, df, period=14):
+    @staticmethod
+    def _adx(df, period=14):
+        h = pd.to_numeric(df["high"], errors="coerce")
+        l = pd.to_numeric(df["low"], errors="coerce")
+        c = pd.to_numeric(df["close"], errors="coerce")
+        up = h.diff()
+        dn = -l.diff()
+        plus_dm = up.where((up > dn) & (up > 0), 0.0)
+        minus_dm = dn.where((dn > up) & (dn > 0), 0.0)
+        prev = c.shift(1)
+        tr = pd.concat([(h - l), (h - prev).abs(), (l - prev).abs()], axis=1).max(axis=1)
+        atr = tr.ewm(alpha=1 / period, adjust=False).mean()
+        plus_di = 100 * plus_dm.ewm(alpha=1 / period, adjust=False).mean() / atr.replace(0, np.nan)
+        minus_di = 100 * minus_dm.ewm(alpha=1 / period, adjust=False).mean() / atr.replace(0, np.nan)
+        dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan))
+        return dx.ewm(alpha=1 / period, adjust=False).mean().fillna(0)
+
+    @staticmethod
+    def _macd(close):
+        c = pd.to_numeric(close, errors="coerce")
+        fast = c.ewm(span=12, adjust=False).mean()
+        slow = c.ewm(span=26, adjust=False).mean()
+        line = fast - slow
+        signal = line.ewm(span=9, adjust=False).mean()
+        return line, signal
+
+    @staticmethod
+    def prepare_dataframe(data):
+        if data is None:
+            return None
+        if isinstance(data, pd.DataFrame):
+            df = data.copy()
+        else:
+            try:
+                if len(data) == 0:
+                    return None
+                df = pd.DataFrame(data)
+            except Exception:
+                return None
+
+        if df.empty:
+            return None
+
+        rename = {}
+        for c in df.columns:
+            lc = str(c).lower()
+            if lc in ("timestamp", "time", "datetime", "date"):
+                rename[c] = "timestamp"
+            elif lc in ("open",):
+                rename[c] = "open"
+            elif lc in ("high",):
+                rename[c] = "high"
+            elif lc in ("low",):
+                rename[c] = "low"
+            elif lc in ("close",):
+                rename[c] = "close"
+            elif lc in ("volume",):
+                rename[c] = "volume"
+        df = df.rename(columns=rename)
+
+        needed = ["open", "high", "low", "close"]
+        if not all(x in df.columns for x in needed):
+            return None
+
+        for c in needed + (["volume"] if "volume" in df.columns else []):
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+
+        df = df.dropna(subset=needed).copy()
+        if "volume" not in df.columns:
+            df["volume"] = np.nan
+
+        if "timestamp" in df.columns:
+            try:
+                df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+                df = df.dropna(subset=["timestamp"]).set_index("timestamp")
+            except Exception:
+                pass
+
         try:
-            if df is None or len(df) < 8:
-                return pd.Series([25.0] * (len(df) if df is not None else 1), index=df.index if df is not None else None)
-            eff = min(period, max(3, len(df) - 2))
-            h = pd.to_numeric(df["high"], errors="coerce")
-            l = pd.to_numeric(df["low"], errors="coerce")
-            c = pd.to_numeric(df["close"], errors="coerce")
-            plus_dm_raw = h.diff()
-            minus_dm_raw = -l.diff()
-            plus_dm = pd.Series(
-                np.where((plus_dm_raw > minus_dm_raw) & (plus_dm_raw > 0), plus_dm_raw, 0.0),
-                index=df.index,
-            )
-            minus_dm = pd.Series(
-                np.where((minus_dm_raw > plus_dm_raw) & (minus_dm_raw > 0), minus_dm_raw, 0.0),
-                index=df.index,
-            )
-            tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
-            atr = tr.ewm(alpha=1.0 / eff, min_periods=1, adjust=False).mean()
-            plus_di = 100 * plus_dm.ewm(alpha=1.0 / eff, min_periods=1, adjust=False).mean() / atr.replace(0, 1e-10)
-            minus_di = 100 * minus_dm.ewm(alpha=1.0 / eff, min_periods=1, adjust=False).mean() / atr.replace(0, 1e-10)
-            dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, 1e-10)
-            adx = dx.ewm(alpha=1.0 / eff, min_periods=1, adjust=False).mean()
-            return adx.replace([np.inf, -np.inf], np.nan).fillna(25.0)
+            df = df.sort_index()
         except Exception:
-            return pd.Series([25.0] * len(df), index=df.index)
+            pass
+        return df
 
-    def calculate_macd(self, series, fast=12, slow=26, signal=9):
-        s = pd.to_numeric(series, errors="coerce")
-        f_p = min(fast, max(2, len(s) // 2))
-        s_p = min(slow, max(f_p + 2, len(s)))
-        sig_p = min(signal, max(2, f_p))
-        exp1 = s.ewm(span=f_p, adjust=False).mean()
-        exp2 = s.ewm(span=s_p, adjust=False).mean()
-        macd_line = exp1 - exp2
-        signal_line = macd_line.ewm(span=sig_p, adjust=False).mean()
-        hist = macd_line - signal_line
-        return macd_line, signal_line, hist
+    @staticmethod
+    def _closed(df, minimum=30):
+        df = StrategyEngine.prepare_dataframe(df)
+        if df is None or len(df) < minimum:
+            return None
+        # Always remove the currently-forming candle.
+        return df.iloc[:-1].copy()
 
-    def prepare_dataframe(self, candles):
-        if candles is None or len(candles) == 0:
-            return pd.DataFrame()
+    @staticmethod
+    def _last(df, col, default=None):
         try:
-            df = pd.DataFrame(candles, columns=["timestamp", "open", "high", "low", "close", "volume"])
-            for col in df.columns:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
-            df = df.dropna().drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            return df
-        except Exception as exc:
-            logger.error("prepare_dataframe error: %s", exc)
-            return pd.DataFrame()
-
-    def _closed_slice(self, df, min_remaining=6):
-        """Returns dataframe excluding the live unclosed candle when enough bars exist."""
-        if df is None or df.empty:
-            return pd.DataFrame()
-        if len(df) > min_remaining:
-            return df.iloc[:-1].reset_index(drop=True)
-        return df.reset_index(drop=True)
-
-    def _check_volume_ok(self, df_w, df_daily, price, asset_type):
-        """Checks basic volume/dollar liquidity AND volume confirmation on closed weekly candle."""
-        try:
-            if asset_type != "crypto":
-                return True, True
-            if df_w is None or len(df_w) < 4:
-                return False, False
-            vol_series = pd.to_numeric(df_w["volume"], errors="coerce").dropna()
-            if len(vol_series) < 3:
-                return False, False
-            avg_vol_w = float(vol_series.tail(6).mean())
-            if avg_vol_w <= 0:
-                return False, False
-            est_weekly_usd = avg_vol_w * float(price)
-            if est_weekly_usd < 250000:
-                return False, False
-
-            if df_daily is not None and len(df_daily) >= 10:
-                avg_vol_d = float(pd.to_numeric(df_daily["volume"], errors="coerce").tail(14).mean())
-                if avg_vol_d * float(price) < 50000:
-                    return False, False
-
-            last_vol = float(vol_series.iloc[-1])
-            prev_avg = float(vol_series.iloc[:-1].tail(8).mean()) if len(vol_series) > 1 else avg_vol_w
-            vol_expanded = (prev_avg > 0) and (last_vol >= prev_avg * 1.10)
-            return True, vol_expanded
+            x = df[col].iloc[-1]
+            return float(x)
         except Exception:
-            return True, False
+            return default
 
-    def _swings(self, df, left=2, right=2):
-        if df is None or len(df) < left + right + 3:
-            return [], []
+    @staticmethod
+    def _swing_points(df, lookback=3):
         highs, lows = [], []
-        h = df["high"].to_numpy(dtype=float)
-        l = df["low"].to_numpy(dtype=float)
-        last_confirmed = len(df) - right - 1
-        for i in range(left, last_confirmed + 1):
-            if h[i] >= np.max(h[i-left:i+right+1]) and h[i] >= np.max(h[i-left:i]):
-                highs.append((i, h[i]))
-            if l[i] <= np.min(l[i-left:i+right+1]) and l[i] <= np.min(l[i-left:i]):
-                lows.append((i, l[i]))
+        if df is None or len(df) < lookback * 2 + 3:
+            return highs, lows
+        h = df["high"].values
+        l = df["low"].values
+        for i in range(lookback, len(df) - lookback):
+            if h[i] >= max(h[i-lookback:i]) and h[i] >= max(h[i+1:i+lookback+1]):
+                highs.append((i, float(h[i])))
+            if l[i] <= min(l[i-lookback:i]) and l[i] <= min(l[i+1:i+lookback+1]):
+                lows.append((i, float(l[i])))
         return highs, lows
 
-    def _macro_long_structure(self, df, label, boost_without_monthly=False):
-        """Evaluates bullish structure & trend on confirmed closed Weekly (1W) or Monthly (1M) candles."""
-        closed_df = self._closed_slice(df, min_remaining=6)
-        if closed_df is None or len(closed_df) < 6:
-            return {"ok": False, "score": 0, "rsi": 50.0, "adx": 20.0, "reason": f"{label} closed data insufficient"}
+    @staticmethod
+    def _volume_ratio(df, n=20):
+        if df is None or "volume" not in df.columns:
+            return 1.0
+        v = pd.to_numeric(df["volume"], errors="coerce")
+        if v.isna().all() or float(v.iloc[-1]) <= 0:
+            return 1.0
+        base = v.iloc[-n-1:-1].replace(0, np.nan).mean()
+        if not np.isfinite(base) or base <= 0:
+            return 1.0
+        return float(v.iloc[-1] / base)
 
-        close = float(closed_df["close"].iloc[-1])
-        op = float(closed_df["open"].iloc[-1])
-        fast_p = 8 if label == "1W" else 4
-        slow_p = 20 if label == "1W" else 10
-        ema_fast = float(self.calculate_ema(closed_df["close"], fast_p).iloc[-1])
-        ema_slow = float(self.calculate_ema(closed_df["close"], slow_p).iloc[-1])
-        rsi_series = self.calculate_rsi(closed_df["close"])
-        rsi = float(rsi_series.iloc[-1])
-        rsi_prev = float(rsi_series.iloc[-2]) if len(rsi_series) > 1 else rsi
-        adx = float(self.calculate_adx(closed_df).iloc[-1])
-        _, _, macd_hist = self.calculate_macd(closed_df["close"])
-        hist = float(macd_hist.iloc[-1]) if not macd_hist.empty else 0.0
-        hist_prev = float(macd_hist.iloc[-2]) if len(macd_hist) > 1 else hist
+    # ---------------- Structure ----------------
 
-        highs, lows = self._swings(closed_df, left=2, right=1 if len(closed_df) < 15 else 2)
-        struct_ok = False
-        struct_tag = ""
-        if len(highs) >= 2 and len(lows) >= 2:
-            prev_h, last_h = highs[-2][1], highs[-1][1]
-            prev_l, last_l = lows[-2][1], lows[-1][1]
-            if last_h >= prev_h * 0.99 and last_l >= prev_l * 0.985:
-                struct_ok = True
-                struct_tag = "HH/HL (Closed)"
-            elif close > prev_h:
-                struct_ok = True
-                struct_tag = "Bullish BOS (Closed)"
+    def _trend_score(self, df, direction):
+        close = self._last(df, "close")
+        ema20 = self._last(self._ema(df["close"], 20))
+        ema50 = self._last(self._ema(df["close"], 50))
+        rsi = self._last(self._rsi(df["close"]))
+        adx = self._last(self._adx(df))
+        macd, sig = self._macd(df["close"])
+        macd_v = self._last(macd)
+        sig_v = self._last(sig)
 
-        mult = 1.35 if (label == "1W" and boost_without_monthly) else 1.0
         score = 0
         reasons = []
-        if close >= ema_fast * 0.97:
-            score += 11 * mult
-            reasons.append(f"{label} closed > EMA{fast_p}")
-        if ema_fast >= ema_slow * 0.97:
-            score += 9 * mult
-            reasons.append(f"EMA{fast_p}>=EMA{slow_p}")
-        if hist >= 0:
-            score += 7 * mult
-            reasons.append("MACD+")
-        if struct_ok:
-            score += 11 * mult
-            reasons.append(struct_tag)
 
-        overextended = (close - ema_fast) > (ema_fast * (0.28 if label == "1W" else 0.35))
-        if overextended:
-            score -= 8
-            reasons.append("Extended")
-
-        rebound_confirmed = (close >= op) or (rsi > rsi_prev) or (hist > hist_prev)
-
-        if 45.0 <= rsi <= 66.0:
-            score += 6 * mult
-            reasons.append(f"RSI({rsi:.1f}) Ideal")
-        elif 35.0 <= rsi < 45.0:
-            if rebound_confirmed:
-                score += 4 * mult
-                reasons.append(f"RSI({rsi:.1f}) Rebound OK")
-            else:
-                score += 1 * mult
-                reasons.append(f"RSI({rsi:.1f}) Weak Rebound")
-        elif 66.0 < rsi <= 68.0:
-            score += 2 * mult
-            reasons.append(f"RSI({rsi:.1f})")
-        elif rsi > 68.0:
-            score -= 10
-            reasons.append(f"RSI({rsi:.1f}) Late")
+        if direction == "LONG":
+            if close > ema20:
+                score += 8
+            if ema20 > ema50:
+                score += 8
+            if macd_v > sig_v:
+                score += 5
+            if 48 <= rsi <= 68:
+                score += 5
+            elif rsi > 72:
+                score -= 8
+            if adx >= 18:
+                score += 4
+            if close > float(df["close"].iloc[-5:-1].max()):
+                score += 5
+                reasons.append("recent bullish BOS")
         else:
-            reasons.append(f"RSI({rsi:.1f})")
+            if close < ema20:
+                score += 8
+            if ema20 < ema50:
+                score += 8
+            if macd_v < sig_v:
+                score += 5
+            if 32 <= rsi <= 55:
+                score += 5
+            elif rsi < 28:
+                score -= 8
+            if adx >= 18:
+                score += 4
+            if close < float(df["close"].iloc[-5:-1].min()):
+                score += 5
+                reasons.append("recent bearish BOS")
 
-        adx_ok = True
-        if label == "1W":
-            if adx >= 22.0:
-                score += 5 * mult
-                reasons.append(f"ADX({adx:.1f}) Strong")
-            elif adx >= 20.0:
-                score += 2 * mult
-                reasons.append(f"ADX({adx:.1f}) OK")
-            else:
-                adx_ok = False
-                score -= 6
-                reasons.append(f"ADX({adx:.1f}) Weak")
+        return score, {"close": close, "ema20": ema20, "ema50": ema50, "rsi": rsi, "adx": adx,
+                       "macd": macd_v, "macd_signal": sig_v, "reasons": reasons}
 
-        min_rsi_floor = 34.0 if label == "1M" else 36.0
-        ok = (
-            (close >= ema_fast * 0.96)
-            and (struct_ok or (ema_fast >= ema_slow * 0.97 and hist >= 0))
-            and (rsi >= min_rsi_floor)
-            and (rsi <= 68.0)
-            and (not overextended)
-            and (adx_ok if label == "1W" else True)
-        )
+    def _daily_bias(self, d1, direction):
+        d = self._closed(d1, 40)
+        if d is None:
+            return False, 0, {}
+        score, x = self._trend_score(d, direction)
+        if direction == "LONG":
+            ok = x["close"] >= x["ema50"] and x["rsi"] < 73
+        else:
+            ok = x["close"] <= x["ema50"] and x["rsi"] > 27
+        return ok, score, x
+
+    def _macro_score(self, w1, m1, direction):
+        score = 0
+        info = {}
+        w = self._closed(w1, 45)
+        m = self._closed(m1, 24) if m1 is not None else None
+
+        if w is None:
+            return 0, False, info
+
+        ws, wi = self._trend_score(w, direction)
+        score += min(30, max(0, ws))
+        info["weekly"] = wi
+
+        if m is not None:
+            ms, mi = self._trend_score(m, direction)
+            score += min(20, max(0, ms))
+            info["monthly"] = mi
+
+        # Macro must agree, but monthly is allowed to be neutral.
+        if direction == "LONG":
+            ok = wi["close"] >= wi["ema50"] and wi["rsi"] < 75
+            if m is not None:
+                ok = ok and mi["close"] >= mi["ema50"] * 0.97
+        else:
+            ok = wi["close"] <= wi["ema50"] and wi["rsi"] > 25
+            if m is not None:
+                ok = ok and mi["close"] <= mi["ema50"] * 1.03
+
+        return score, ok, info
+
+    # ---------------- Liquidity / zone / confirmation ----------------
+
+    def _liquidity_sweep(self, df, direction):
+        d = self._closed(df, 35)
+        if d is None or len(d) < 10:
+            return False, 0.0, {}
+        last = d.iloc[-1]
+        prev = d.iloc[-7:-1]
+        if direction == "LONG":
+            prior_low = float(prev["low"].min())
+            sweep = float(last["low"]) < prior_low and float(last["close"]) > prior_low
+            return sweep, prior_low, {"prior_level": prior_low, "last_low": float(last["low"]), "last_close": float(last["close"])}
+        prior_high = float(prev["high"].max())
+        sweep = float(last["high"]) > prior_high and float(last["close"]) < prior_high
+        return sweep, prior_high, {"prior_level": prior_high, "last_high": float(last["high"]), "last_close": float(last["close"])}
+
+    def _find_zone(self, df, direction):
+        d = self._closed(df, 40)
+        if d is None:
+            return None
+        atr = self._last(self._atr(d), 14)
+        if not atr or atr <= 0:
+            return None
+
+        # Prefer a recent impulse origin, otherwise use a recent swing range.
+        recent = d.iloc[-12:]
+        if direction == "LONG":
+            lows = recent["low"].astype(float)
+            zone_low = float(lows.min())
+            idx = int(lows.idxmin() is not None)  # deterministic no-op
+            zone_high = zone_low + max(0.65 * atr, float(d["close"].iloc[-1]) * 0.004)
+            # Pull the zone upward toward the most recent local body when sensible.
+            for i in range(len(recent) - 2, -1, -1):
+                row = recent.iloc[i]
+                if row["close"] < row["open"]:
+                    zone_low = min(zone_low, float(row["low"]))
+                    zone_high = max(zone_high, float(max(row["open"], row["close"])))
+                    break
+        else:
+            highs = recent["high"].astype(float)
+            zone_high = float(highs.max())
+            zone_low = zone_high - max(0.65 * atr, float(d["close"].iloc[-1]) * 0.004)
+            for i in range(len(recent) - 2, -1, -1):
+                row = recent.iloc[i]
+                if row["close"] > row["open"]:
+                    zone_high = max(zone_high, float(row["high"]))
+                    zone_low = min(zone_low, float(min(row["open"], row["close"])))
+                    break
+
+        if zone_low >= zone_high:
+            return None
         return {
-            "ok": ok,
-            "score": round(score, 2),
-            "rsi": rsi,
-            "adx": adx,
-            "ema_fast": ema_fast,
-            "ema_slow": ema_slow,
-            "reason": "، ".join(reasons),
+            "low": float(zone_low),
+            "high": float(zone_high),
+            "atr": float(atr),
         }
 
-    def _daily_long_timing(self, df_daily):
-        """Uses confirmed closed Daily (1D) candles for LONG timing & anti-chase discipline."""
-        closed_d = self._closed_slice(df_daily, min_remaining=30)
-        if closed_d is None or len(closed_d) < 30:
-            return {"ok": False, "score": 0, "reason": "1D closed data insufficient"}
-        close = float(closed_d["close"].iloc[-1])
-        op = float(closed_d["open"].iloc[-1])
-        ema20 = float(self.calculate_ema(closed_d["close"], 20).iloc[-1])
-        atr_d = float(self.calculate_atr(closed_d).iloc[-1])
-        rsi_d = float(self.calculate_rsi(closed_d["close"]).iloc[-1])
+    def _fvg(self, df, direction):
+        d = self._closed(df, 12)
+        if d is None or len(d) < 5:
+            return None
+        for i in range(len(d) - 1, 1, -1):
+            a = d.iloc[i - 2]
+            c = d.iloc[i]
+            if direction == "LONG" and float(c["low"]) > float(a["high"]):
+                return {"low": float(a["high"]), "high": float(c["low"])}
+            if direction == "SHORT" and float(c["high"]) < float(a["low"]):
+                return {"low": float(c["high"]), "high": float(a["low"])}
+        return None
+
+    def _entry_confirmation(self, h1, m15, direction):
+        h = self._closed(h1, 45)
+        q = self._closed(m15, 45)
+        if h is None or q is None:
+            return False, 0, {}, "missing lower timeframe"
 
         score = 0
         reasons = []
-        bull_d = close >= op * 0.995
-        not_chasing = (close - ema20) <= max(2.0 * atr_d, close * 0.065) and rsi_d <= 66.0
-        if bull_d:
-            score += 9
-            reasons.append("1D closed bullish")
-        if close >= ema20 * 0.97:
+
+        hs, hi = self._trend_score(h, direction)
+        qs, qi = self._trend_score(q, direction)
+        score += min(12, max(0, hs))
+        score += min(18, max(0, qs))
+
+        sweep, level, sweep_info = self._liquidity_sweep(q, direction)
+        if sweep:
+            score += 15
+            reasons.append("liquidity sweep")
+
+        # MSS/BOS using the last few closed candles.
+        if direction == "LONG":
+            prior_high = float(q["high"].iloc[-7:-1].max())
+            mss = float(q["close"].iloc[-1]) > prior_high
+        else:
+            prior_low = float(q["low"].iloc[-7:-1].min())
+            mss = float(q["close"].iloc[-1]) < prior_low
+
+        if mss:
+            score += 18
+            reasons.append("15m MSS/BOS")
+
+        vr = self._volume_ratio(q)
+        if vr >= 1.15:
+            score += 8
+            reasons.append("volume expansion")
+        elif vr >= 0.95:
+            score += 3
+
+        fvg = self._fvg(h, direction)
+        if fvg:
             score += 7
-            reasons.append("1D near/above EMA20")
-        if 45.0 <= rsi_d <= 66.0:
-            score += 5
-            reasons.append(f"1D RSI({rsi_d:.1f}) 45-66")
-        if not_chasing:
-            score += 6
-            reasons.append("1D timing OK")
+            reasons.append("1H FVG")
+
+        # Avoid an entry if the final candle is a huge chase candle.
+        atr15 = self._last(self._atr(q), 14)
+        body = abs(float(q["close"].iloc[-1]) - float(q["open"].iloc[-1]))
+        impulse = bool(atr15 and body > 1.8 * atr15)
+
+        if impulse:
+            score -= 15
+            reasons.append("oversized entry candle")
+
+        return score >= 28, score, {
+            "h1": hi,
+            "m15": qi,
+            "sweep": sweep_info,
+            "sweep_level": level,
+            "mss": mss,
+            "volume_ratio": vr,
+            "fvg": fvg,
+            "impulse": impulse,
+        }, ", ".join(reasons)
+
+    def _anti_chase(self, d1, h4, h1, direction):
+        d = self._closed(d1, 40)
+        h4c = self._closed(h4, 40)
+        h1c = self._closed(h1, 45)
+        if d is None or h4c is None or h1c is None:
+            return False, 0, {"reason": "missing anti-chase data"}
+
+        price = float(h1c["close"].iloc[-1])
+        atr1 = self._last(self._atr(h1c), 14)
+        ema20_1 = self._last(self._ema(h1c["close"], 20))
+        ema20_d = self._last(self._ema(d["close"], 20))
+
+        if not atr1 or not ema20_1 or not ema20_d:
+            return False, 0, {"reason": "invalid ATR/EMA"}
+
+        dist_atr = abs(price - ema20_1) / atr1
+        daily_dist = abs(float(d["close"].iloc[-1]) - ema20_d) / max(1e-12, float(self._atr(d).iloc[-1]))
+
+        highs, lows = self._swing_points(h1c, 3)
+        last_swing_high = highs[-1][1] if highs else max(h1c["high"].iloc[-10:-1])
+        last_swing_low = lows[-1][1] if lows else min(h1c["low"].iloc[-10:-1])
+
+        if direction == "LONG":
+            room_to_high = (last_swing_high - price) / atr1
+            extended = dist_atr > 2.25 or daily_dist > 2.75 or room_to_high < 0.65
         else:
-            score -= 14
-            reasons.append(f"1D extended/RSI({rsi_d:.1f})")
-        ok = not_chasing and (bull_d or close >= ema20 * 0.97)
-        return {"ok": ok, "score": score, "rsi": rsi_d, "atr": atr_d, "reason": "، ".join(reasons)}
+            room_to_low = (price - last_swing_low) / atr1
+            extended = dist_atr > 2.25 or daily_dist > 2.75 or room_to_low < 0.65
 
-    def _long_levels(self, df_w, df_m, price, atr_w):
-        """Computes ordered long-term support/resistance levels around current price."""
-        try:
-            w_closed = self._closed_slice(df_w, min_remaining=4)
-            m_closed = self._closed_slice(df_m, min_remaining=3)
-            w_lows = w_closed["low"].tail(20).to_numpy(dtype=float) if (w_closed is not None and len(w_closed) >= 4) else np.array([price * 0.94])
-            w_highs = w_closed["high"].tail(20).to_numpy(dtype=float) if (w_closed is not None and len(w_closed) >= 4) else np.array([price * 1.06])
-            m_lows = m_closed["low"].tail(12).to_numpy(dtype=float) if (m_closed is not None and len(m_closed) >= 3) else w_lows
-            m_highs = m_closed["high"].tail(12).to_numpy(dtype=float) if (m_closed is not None and len(m_closed) >= 3) else w_highs
+        # Last 6 H1 candles: reject a one-way vertical move.
+        move = (price - float(h1c["close"].iloc[-7])) / max(1e-12, float(h1c["close"].iloc[-7]))
+        if direction == "LONG" and move > 0.08:
+            extended = True
+        if direction == "SHORT" and move < -0.08:
+            extended = True
 
-            below_all = sorted([v for v in np.concatenate([w_lows, m_lows]) if v < price * 0.992], reverse=True)
-            above_all = sorted([v for v in np.concatenate([w_highs, m_highs]) if v > price * 1.008])
-
-            key_sup = float(below_all[0]) if len(below_all) > 0 else float(price * 0.94)
-            deep_sup = float(below_all[1]) if len(below_all) > 1 else float(min(key_sup * 0.96, price * 0.90))
-            if deep_sup > key_sup:
-                key_sup, deep_sup = deep_sup, key_sup
-
-            res_low = float(above_all[0]) if len(above_all) > 0 else float(price * 1.06)
-            res_high = float(above_all[1]) if len(above_all) > 1 else float(max(res_low * 1.06, price * 1.12))
-            if res_low > res_high:
-                res_low, res_high = res_high, res_low
-
-            return {
-                "key_support": key_sup,
-                "deep_support": deep_sup,
-                "resistance_low": res_low,
-                "resistance_high": res_high,
-            }
-        except Exception:
-            return {
-                "key_support": max(0.0, price * 0.94),
-                "deep_support": max(0.0, price * 0.90),
-                "resistance_low": price * 1.06,
-                "resistance_high": price * 1.12,
-            }
-
-    def _build_long_plan(self, entry_price, atr_w, levels):
-        """Builds a disciplined pullback/mid-zone entry range, stop-loss (max 14% risk), and TP1/TP2/TP3."""
-        if entry_price <= 0 or atr_w <= 0:
-            return None
-        max_risk_pct = 14.0
-        min_risk_pct = 2.5
-
-        # Target lower/mid pullback zone so entries avoid buying at local peaks
-        pullback_depth = min(0.32 * atr_w, entry_price * 0.075)
-        entry_low = max(0.0, entry_price - pullback_depth)
-        entry_high = max(entry_low * 1.005, min(entry_price - min(0.06 * atr_w, entry_price * 0.015), entry_price * 0.992))
-        if entry_high <= entry_low:
-            entry_high = entry_low * 1.01
-        entry_mid = (entry_low + entry_high) / 2.0
-
-        structural_sl = min(levels["key_support"], levels["deep_support"]) - 0.25 * atr_w
-        atr_sl = entry_mid - 1.65 * atr_w
-        sl_floor = entry_mid * (1.0 - max_risk_pct / 100.0)
-        stop = max(min(structural_sl, atr_sl), sl_floor)
-        if stop >= entry_low:
-            stop = entry_low * 0.96
-
-        risk = entry_mid - stop
-        if risk <= 0 or (risk / entry_mid * 100) > max_risk_pct:
-            return None
-        if (risk / entry_mid * 100) < min_risk_pct:
-            stop = entry_mid * (1.0 - min_risk_pct / 100.0)
-            risk = entry_mid - stop
-
-        tp1_cand = entry_mid + 1.10 * risk
-        if levels["resistance_low"] > entry_mid * 1.03 and levels["resistance_low"] < entry_mid + 1.45 * risk:
-            tp1 = max(tp1_cand, levels["resistance_low"])
-        else:
-            tp1 = tp1_cand
-
-        tp2_cand = entry_mid + 2.00 * risk
-        if levels["resistance_high"] > tp1 * 1.04 and levels["resistance_high"] < entry_mid + 2.75 * risk:
-            tp2 = levels["resistance_high"]
-        else:
-            tp2 = tp2_cand
-
-        tp3 = max(tp2 + 0.85 * risk, entry_mid + 3.00 * risk)
-        tp2_rr = abs(tp2 - entry_mid) / max(risk, 1e-12)
-        if tp2_rr < MIN_TP2_RR:
-            return None
-
-        zone_status = (
-            "داخل منطقة التمركز"
-            if entry_low <= entry_price <= entry_high
-            else "السعر أعلى من منطقة التمركز (انتظر تراجعاً للمنطقة)"
-        )
-
-        return {
-            "entry_low": entry_low,
-            "entry_high": entry_high,
-            "stop_loss": stop,
-            "tp1": tp1,
-            "tp2": tp2,
-            "tp3": tp3,
-            "risk_pct": round(risk / entry_mid * 100, 2),
-            "tp2_rr": round(tp2_rr, 2),
-            "zone_status": zone_status,
+        return (not extended), (0 if extended else 12), {
+            "price": price,
+            "dist_atr": dist_atr,
+            "daily_dist_atr": daily_dist,
+            "last_swing_high": last_swing_high,
+            "last_swing_low": last_swing_low,
+            "move_6h": move,
+            "extended": extended,
         }
 
-    def evaluate_open_position(self, direction, entry_price, stop_loss, take_profits,
-                               current_price, candles_15m=None):
-        try:
-            entry = float(entry_price)
-            sl = float(stop_loss)
-            curr = float(current_price)
-            tps = [float(x) for x in (take_profits or [])]
-            tp1 = tps[0] if len(tps) > 0 else None
-            tp2 = tps[1] if len(tps) > 1 else None
+    def _plan(self, h1, direction, zone, current_price):
+        d = self._closed(h1, 45)
+        if d is None or zone is None:
+            return None
+        atr = self._last(self._atr(d), 14)
+        if not atr:
+            return None
 
-            if curr <= sl:
-                return {"action": "STOP_HIT", "message": "🛑 تم كسر وقف الخسارة؛ إغلاق صفقة الشراء والتركيز على الفرصة التالية."}
-            if tp2 is not None and curr >= tp2:
-                return {"action": "TP2_REACHED", "message": "🎯 تم الوصول للهدف الثاني (TP2)؛ أقفل الجزء الأساسي واحجز ربحك."}
-            if tp1 is not None and curr >= tp1:
-                return {"action": "TP1_REACHED", "message": "🥇 تم الوصول للهدف الأول (TP1)؛ انقل الوقف للدخول (Break-Even) وتابع نحو TP2."}
-            return {"action": "HOLD", "message": "⏳ صفقة الشراء طويلة المدى (1W/1M) قيد المتابعة نحو TP1 ثم TP2."}
-        except Exception:
-            return {"action": "HOLD", "message": "⏳ الصفقة قيد المتابعة."}
+        if direction == "LONG":
+            entry_low = zone["low"]
+            entry_high = zone["high"]
+            # Signal only if price is actually in/very close to the zone.
+            tolerance = max(0.35 * atr, current_price * 0.006)
+            in_zone = entry_low - tolerance <= current_price <= entry_high + tolerance
+            structural = min(entry_low, float(d["low"].iloc[-8:].min()))
+            stop = structural - 0.25 * atr
+            risk = current_price - stop
+            if risk <= 0:
+                return None
+            # Do not use an absurdly tight stop.
+            stop = min(stop, current_price - max(0.018 * current_price, 0.9 * atr))
+            risk = current_price - stop
+            tp1 = current_price + 1.0 * risk
+            tp2 = current_price + 2.0 * risk
+            tp3 = current_price + 3.0 * risk
+            far_stop = min(stop, structural - 0.65 * atr)
+        else:
+            entry_low = zone["low"]
+            entry_high = zone["high"]
+            tolerance = max(0.35 * atr, current_price * 0.006)
+            in_zone = entry_low - tolerance <= current_price <= entry_high + tolerance
+            structural = max(entry_high, float(d["high"].iloc[-8:].max()))
+            stop = structural + 0.25 * atr
+            risk = stop - current_price
+            if risk <= 0:
+                return None
+            stop = max(stop, current_price + max(0.018 * current_price, 0.9 * atr))
+            risk = stop - current_price
+            tp1 = current_price - 1.0 * risk
+            tp2 = current_price - 2.0 * risk
+            tp3 = current_price - 3.0 * risk
+            far_stop = max(stop, structural + 0.65 * atr)
 
-    def _make_neutral(self, reason="لا توجد فرصة شراء (LONG) أسبوعية/شهرية مكتملة حالياً", score=0, rsi=50, atr=0, details=None):
-        return build_signal("NEUTRAL", 0, 0, 0, [], score, rsi, atr, reason, details or {})
+        risk_pct = risk / current_price
+        if risk_pct > 0.10 or risk_pct < 0.012:
+            return None
 
-    def analyze_market_structure(self, ohlcv_daily, ohlcv_4h=None, ohlcv_1h=None,
-                                 asset_type="crypto", ohlcv_15m=None,
-                                 ohlcv_1w=None, ohlcv_1m=None, btc_bullish=True):
-        """LONG-only analysis on Monthly (1M) + Weekly (1W) closed candles with Daily (1D) timing,
-        disciplined pullback entry zone, anti-chase filter, confirmed rebound logic, ADX filter,
-        and BTC regime check."""
-        neutral = self._make_neutral()
-        try:
-            daily = self.prepare_dataframe(ohlcv_daily)
-            w1 = self.prepare_dataframe(ohlcv_1w)
-            mn1 = self.prepare_dataframe(ohlcv_1m)
+        return {
+            "entry_low": min(entry_low, entry_high),
+            "entry_high": max(entry_low, entry_high),
+            "stop": float(stop),
+            "far_stop": float(far_stop),
+            "tp1": float(tp1),
+            "tp2": float(tp2),
+            "tp3": float(tp3),
+            "risk_pct": float(risk_pct * 100),
+            "in_zone": bool(in_zone),
+            "rr2": 2.0,
+        }
 
-            if len(w1) < 9:
-                return "NEUTRAL", 0.0, self._make_neutral("بيانات الفريم الأسبوعي (1W) المغلقة غير كافية")
+    # ---------------- Public compatibility API ----------------
 
-            w1_closed = self._closed_slice(w1, min_remaining=6)
-            mn1_closed = self._closed_slice(mn1, min_remaining=6) if len(mn1) > 0 else pd.DataFrame()
-            has_monthly = len(mn1_closed) >= 6
+    def calculate_risk_management(self, entry_price, stop_loss, direction="LONG", **kwargs):
+        entry = float(entry_price)
+        sl = float(stop_loss)
+        risk = abs(entry - sl)
+        if risk <= 0:
+            return {"risk_amount": 0.0, "risk_pct": 0.0, "position_size": 0.0}
+        risk_amount = self.total_capital * self.risk_per_trade
+        size = risk_amount / risk
+        return {
+            "risk_amount": float(risk_amount),
+            "risk_pct": float(risk / entry * 100),
+            "position_size": float(size),
+            "direction": direction,
+        }
 
-            ref_price = float(daily["close"].iloc[-1]) if len(daily) > 0 else float(w1["close"].iloc[-1])
-            atr_w = float(self.calculate_atr(w1_closed).iloc[-1])
-            if ref_price <= 0 or atr_w <= 0:
-                return "NEUTRAL", 0.0, self._make_neutral("بيانات السعر أو التذبذب الأسبوعي غير صالحة")
+    def analyze_multi_timeframe(
+        self,
+        ohlcv_1d=None,
+        ohlcv_4h=None,
+        ohlcv_1h=None,
+        ohlcv_15m=None,
+        ohlcv_1w=None,
+        ohlcv_1m=None,
+        btc_bullish=None,
+        btc_bearish=None,
+        asset_type="crypto",
+        **kwargs,
+    ):
+        return self.analyze_market_structure(
+            ohlcv_1d=ohlcv_1d,
+            ohlcv_4h=ohlcv_4h,
+            ohlcv_1h=ohlcv_1h,
+            ohlcv_15m=ohlcv_15m,
+            ohlcv_1w=ohlcv_1w,
+            ohlcv_1m=ohlcv_1m,
+            btc_bullish=btc_bullish,
+            btc_bearish=btc_bearish,
+            asset_type=asset_type,
+        )
 
-            liq_ok, vol_expanded = self._check_volume_ok(w1_closed, daily, ref_price, asset_type)
-            if not liq_ok:
-                return "NEUTRAL", 0.0, self._make_neutral("السيولة أو حجم التداول غير كافٍ")
+    def _neutral(self, reason, details=None):
+        return {
+            "direction": "NONE",
+            "score": 0,
+            "reason": reason,
+            "details": details or {},
+        }
 
-            levels = self._long_levels(w1, mn1, ref_price, atr_w)
-            m_info = self._macro_long_structure(mn1, "1M", boost_without_monthly=False)
-            w_info = self._macro_long_structure(w1, "1W", boost_without_monthly=not has_monthly)
-            d_info = self._daily_long_timing(daily) if len(daily) >= 31 else {"ok": True, "score": 8, "reason": "1D N/A"}
+    def analyze_market_structure(
+        self,
+        ohlcv_1d=None,
+        ohlcv_4h=None,
+        ohlcv_1h=None,
+        asset_type="crypto",
+        ohlcv_15m=None,
+        ohlcv_1w=None,
+        ohlcv_1m=None,
+        btc_bullish=None,
+        btc_bearish=None,
+        **kwargs,
+    ):
+        # Lower timeframes are mandatory for a fresh signal.
+        if any(x is None for x in [ohlcv_1d, ohlcv_4h, ohlcv_1h, ohlcv_15m]):
+            return self._neutral("WAIT: missing 1D/4H/1H/15M data")
 
-            vol_bonus = 6 if vol_expanded else 0
-            btc_penalty = -14 if (asset_type == "crypto" and not btc_bullish) else 0
-            effective_min_score = self.min_score + (7 if (asset_type == "crypto" and not btc_bullish) else 0)
+        candidates = []
 
-            if has_monthly:
-                macro_ok = (m_info["ok"] and w_info["ok"]) or (m_info["score"] >= 18 and w_info["ok"] and w_info["score"] >= 26)
+        for direction in ("LONG", "SHORT"):
+            macro_score, macro_ok, macro = self._macro_score(ohlcv_1w, ohlcv_1m, direction)
+            day_ok, day_score, day = self._daily_bias(ohlcv_1d, direction)
+            anti_ok, anti_score, anti = self._anti_chase(ohlcv_1d, ohlcv_4h, ohlcv_1h, direction)
+
+            if not macro_ok or not day_ok or not anti_ok:
+                continue
+
+            # BTC is a context filter, never an automatic bullish default.
+            btc_bonus = 0
+            if str(asset_type).lower() in ("crypto", "cryptocurrency"):
+                if direction == "LONG" and btc_bullish is True:
+                    btc_bonus = 7
+                elif direction == "SHORT" and btc_bearish is True:
+                    btc_bonus = 7
+                elif (direction == "LONG" and btc_bearish is True) or (direction == "SHORT" and btc_bullish is True):
+                    btc_bonus = -8
+
+            zone = self._find_zone(ohlcv_1h, direction)
+            if not zone:
+                continue
+
+            try:
+                current = float(self._closed(ohlcv_1h, 45)["close"].iloc[-1])
+            except Exception:
+                continue
+
+            plan = self._plan(ohlcv_1h, direction, zone, current)
+            if not plan or not plan["in_zone"]:
+                continue
+
+            confirm_ok, confirm_score, confirm, confirm_reason = self._entry_confirmation(
+                ohlcv_1h, ohlcv_15m, direction
+            )
+            if not confirm_ok:
+                continue
+
+            score = macro_score + day_score + anti_score + confirm_score + btc_bonus
+            score = max(0, min(100, int(round(score))))
+
+            # A signal needs actual entry confirmation, not just aligned trends.
+            if score < self.min_score:
+                continue
+
+            if direction == "LONG":
+                rsi = confirm["m15"]["rsi"]
             else:
-                macro_ok = w_info["ok"] and w_info["score"] >= 34
+                rsi = confirm["m15"]["rsi"]
 
-            if asset_type == "crypto" and not btc_bullish:
-                macro_ok = macro_ok and (vol_expanded or w_info["adx"] >= 26.0)
+            risk = self.calculate_risk_management(current, plan["stop"], direction)
 
-            total_score = int(round(min(100, max(0, m_info["score"] + w_info["score"] + d_info["score"] + vol_bonus + btc_penalty))))
-            vol_tag = "Vol+ (Confirmed)" if vol_expanded else "Vol Normal"
-            btc_tag = "BTC Bullish" if btc_bullish else "BTC Caution (Reduce Size)"
-
-            diag_long = {
-                "score": total_score,
-                "1m": m_info["reason"],
-                "1w": f"{w_info['reason']}، {vol_tag}",
-                "1d": f"{d_info['reason']}، {btc_tag}",
+            details = {
+                "asset_type": asset_type,
+                "macro": macro,
+                "daily": day,
+                "anti_chase": anti,
+                "confirmation": confirm,
+                "zone": zone,
+                "risk": risk,
+                "stop_loss_far": plan["far_stop"],
+                "entry_confirmed": True,
+                "state": "CONFIRMED",
+                "timeframes": "1M/1W → 1D → 4H → 1H → 15M",
+                "warning": "Signal is based on closed candles; not a profit guarantee.",
             }
 
-            if macro_ok and total_score >= effective_min_score:
-                plan = self._build_long_plan(ref_price, atr_w, levels)
-                if plan and (plan["stop_loss"] < plan["entry_low"] <= plan["entry_high"] < plan["tp1"]):
-                    quality = "A+" if total_score >= 88 else "A" if total_score >= 80 else "B+"
-                    reason = f"LONG ONLY [1W/1M Closed] | V137.4 | {plan['zone_status']} | {btc_tag}"
-                    decimals = 10 if ref_price < 0.0001 else 8 if ref_price < 0.01 else 7 if ref_price < 0.1 else 6 if ref_price < 1 else 4 if ref_price < 100 else 2
-
-                    signal = build_signal(
-                        "LONG",
-                        round(plan["entry_low"], decimals),
-                        round(plan["entry_high"], decimals),
-                        round(plan["stop_loss"], decimals),
-                        [round(plan["tp1"], decimals), round(plan["tp2"], decimals), round(plan["tp3"], decimals)],
-                        total_score,
-                        w_info["rsi"],
-                        atr_w,
-                        reason,
-                        {
-                            "quality": quality,
-                            "trade_style": "LONG_ONLY_1W_1M_V137_4",
-                            "regime": "BULLISH_MACRO",
-                            "adx": round(w_info["adx"], 1),
-                            "tp2_rr": plan["tp2_rr"],
-                            "key_support": round(levels["key_support"], decimals),
-                            "deep_support": round(levels["deep_support"], decimals),
-                            "resistance_low": round(levels["resistance_low"], decimals),
-                            "resistance_high": round(levels["resistance_high"], decimals),
-                            "timeframes": "1M + 1W + 1D Closed (LONG ONLY)",
-                            "risk_pct": plan["risk_pct"],
-                            "zone_status": plan["zone_status"],
-                            "asset_type": asset_type,
-                            "1m_summary": m_info["reason"],
-                            "1w_summary": f"{w_info['reason']}، {vol_tag}",
-                            "1d_summary": f"{d_info['reason']}، {btc_tag}",
-                        },
-                    )
-                    return "LONG", ref_price, signal
-
-            extra_note = "" if macro_ok else " (الهيكل الشهري/الأسبوعي أو تأكيد الزخم لم يكتمل بالكامل)"
-            return "NEUTRAL", 0.0, self._make_neutral(
-                f"لا توجد فرصة شراء (LONG) أسبوعية/شهرية مكتملة حالياً ({total_score}/{effective_min_score}){extra_note}",
-                total_score,
-                float(self.calculate_rsi(w1_closed["close"]).iloc[-1]),
-                atr_w,
-                {"diagnostics": {"LONG": diag_long}, "best_candidate": f"LONG ({total_score}/{effective_min_score})"},
+            candidates.append(
+                (
+                    score,
+                    build_signal(
+                        direction=direction,
+                        entry_low=plan["entry_low"],
+                        entry_high=plan["entry_high"],
+                        stop_loss=plan["stop"],
+                        take_profits=[plan["tp1"], plan["tp2"], plan["tp3"]],
+                        score=score,
+                        rsi=rsi,
+                        atr=zone["atr"],
+                        reason=(
+                            f"{direction}: macro + daily bias + pullback zone + "
+                            f"15M confirmation ({confirm_reason})"
+                        ),
+                        details=details,
+                    ),
+                )
             )
-        except Exception as exc:
-            logger.exception("Analysis error: %s", exc)
-            return "NEUTRAL", 0.0, neutral
+
+        if not candidates:
+            return self._neutral(
+                "NO TRADE: no fresh confirmed setup; anti-chase/zone/entry filters active"
+            )
+
+        # If both directions somehow qualify, use the higher score.
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        return candidates[0][1]
+
+    def evaluate_open_position(self, current_price, position):
+        try:
+            p = float(current_price)
+            direction = str(position.get("direction", "LONG")).upper()
+            sl = float(position["stop_loss"])
+            tp1, tp2, tp3 = [float(x) for x in position["take_profits"][:3]]
+            entry = float(position.get("entry_price", (position.get("entry_low", 0) + position.get("entry_high", 0)) / 2))
+        except Exception:
+            return "HOLD"
+
+        if direction == "LONG":
+            if p <= sl:
+                return "STOP_HIT"
+            if p >= tp3:
+                return "TP3_REACHED"
+            if p >= tp2:
+                return "TP2_REACHED"
+            if p >= tp1:
+                return "TP1_REACHED"
+        else:
+            if p >= sl:
+                return "STOP_HIT"
+            if p <= tp3:
+                return "TP3_REACHED"
+            if p <= tp2:
+                return "TP2_REACHED"
+            if p <= tp1:
+                return "TP1_REACHED"
+
+        return "HOLD"
