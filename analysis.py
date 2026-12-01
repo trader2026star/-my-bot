@@ -1,7 +1,7 @@
 # ============================================================
 # analysis.py — Unified StrategyEngine (V138.1 + V132.0 LONG ONLY)
 # LONG Only | Structure Pullback + Momentum Breakout
-# Anti-Chase | 15M Confirmation | Fib/PoC | R:R | Clear Rejections
+# Distinct Stop & Far-Stop | RSI & Risk Guard | Clear Rejections
 # Signal-only: NEVER places exchange orders.
 # ============================================================
 
@@ -18,6 +18,8 @@ logger = logging.getLogger("MY_EXPERT_CRYPTO_BOT.ENGINE")
 SIGNAL_EXPIRY_SECONDS = 86400 * 3
 MIN_SCORE_DEFAULT = 80
 MIN_TP2_RR = 1.35
+MAX_ZONE_RISK_PCT = 0.045
+MIN_LONG_RSI = 30.0
 
 
 def _utc_now():
@@ -78,7 +80,7 @@ def build_signal(
 class StrategyEngine:
     """
     Unified LONG-ONLY engine combining V138.1 multi-timeframe zone/anti-chase
-    confirmation with V132.0 closed-candle momentum breakout and volume/PoC/R:R metrics.
+    confirmation with V132.0 closed-candle momentum breakout and distinct stop levels.
     """
 
     def __init__(
@@ -171,6 +173,14 @@ class StrategyEngine:
 
     def calculate_macd(self, series, fast=12, slow=26, signal=9):
         return self._macd(series, fast, slow, signal)
+
+    @staticmethod
+    def _compute_far_stop_long(stop_loss, atr, price):
+        extra = max(0.65 * float(atr), float(price) * 0.012)
+        far = float(stop_loss) - extra
+        if far >= float(stop_loss):
+            far = float(stop_loss) * 0.985
+        return max(0.0, far)
 
     @staticmethod
     def prepare_dataframe(data):
@@ -377,9 +387,9 @@ class StrategyEngine:
             score += 8
         if hist_v > 0:
             score += 5
-        if 48 <= rsi <= 68:
+        if 45 <= rsi <= 68:
             score += 5
-        elif rsi > 72:
+        elif rsi > 72 or rsi < MIN_LONG_RSI:
             score -= 8
         if adx >= 18:
             score += 4
@@ -402,7 +412,7 @@ class StrategyEngine:
         if d is None:
             return False, 0, {}
         score, x = self._trend_score(d, "LONG")
-        ok = (x["close"] >= x["ema50"] * 0.992) and (x["rsi"] < 74)
+        ok = (x["close"] >= x["ema50"] * 0.992) and (MIN_LONG_RSI <= x["rsi"] <= 74)
         return ok, score, x
 
     def _macro_score(self, w1, m1, direction="LONG"):
@@ -490,6 +500,9 @@ class StrategyEngine:
 
         hs, hi = self._trend_score(h, "LONG")
         qs, qi = self._trend_score(q, "LONG")
+        if qi["rsi"] < MIN_LONG_RSI:
+            return False, 0, {"h1": hi, "m15": qi}, f"15M RSI {qi['rsi']:.1f} < {MIN_LONG_RSI:.0f}"
+
         score += min(12, max(0, hs))
         score += min(18, max(0, qs))
 
@@ -579,7 +592,7 @@ class StrategyEngine:
         if d is None or zone is None:
             return None
         atr = self._last_val(self._atr(d), 0.0)
-        if not atr:
+        if not atr or current_price <= 0:
             return None
 
         entry_low = zone["low"]
@@ -588,19 +601,21 @@ class StrategyEngine:
         in_zone = entry_low - tolerance <= current_price <= entry_high + tolerance
         structural = min(entry_low, float(d["low"].iloc[-8:].min()))
         stop = structural - 0.25 * atr
+        if stop >= current_price:
+            return None
+        stop = min(stop, current_price - max(0.015 * current_price, 0.85 * atr))
         risk = current_price - stop
         if risk <= 0:
             return None
-        stop = min(stop, current_price - max(0.018 * current_price, 0.9 * atr))
-        risk = current_price - stop
+
+        risk_pct = risk / current_price
+        if risk_pct > MAX_ZONE_RISK_PCT or risk_pct < 0.010:
+            return None
+
         tp1 = current_price + 1.0 * risk
         tp2 = current_price + 2.0 * risk
         tp3 = current_price + 3.0 * risk
-        far_stop = min(stop, structural - 0.65 * atr)
-
-        risk_pct = risk / current_price
-        if risk_pct > 0.10 or risk_pct < 0.012:
-            return None
+        far_stop = self._compute_far_stop_long(stop, atr, current_price)
 
         return {
             "entry_low": min(entry_low, entry_high),
@@ -637,8 +652,8 @@ class StrategyEngine:
                 return None, "H1 range too flat for breakout"
 
             adx_1h = float(self._adx(h1_prep).iloc[-2])
-            if adx_1h < 16.0:
-                return None, f"H1 ADX {adx_1h:.1f} < 16"
+            if adx_1h < 13.0:
+                return None, f"H1 ADX {adx_1h:.1f} < 13"
 
             ema20_1h = float(self._ema(h1_prep["close"], 20).iloc[-2])
             ema50_1h = float(self._ema(h1_prep["close"], 50).iloc[-2]) if len(h1_prep) >= 50 else ema20_1h
@@ -675,9 +690,10 @@ class StrategyEngine:
                 m15_o = float(m15_prep["open"].iloc[-2])
                 m15_h = float(m15_prep["high"].iloc[-2])
                 m15_l = float(m15_prep["low"].iloc[-2])
+                m15_now = float(m15_prep["close"].iloc[-1])
                 m15_rng = max(m15_h - m15_l, 1e-9)
                 m15_body_ratio = abs(m15_c - m15_o) / m15_rng
-                m15_ok = (m15_c > m15_o) and (m15_body_ratio >= 0.42) and (rsi_15m <= 76)
+                m15_ok = (m15_c > m15_o) and (m15_body_ratio >= 0.42) and (rsi_15m <= 76) and (m15_now >= m15_c * 0.995)
 
             is_breakout = (
                 h4_bull_ok
@@ -688,7 +704,7 @@ class StrategyEngine:
                 and (hist_1h > 0 and hist_1h >= prev_hist_1h * 0.85)
                 and bull_close_ok
                 and m15_ok
-                and (52 <= rsi_1h <= 75)
+                and (50 <= rsi_1h <= 75)
             )
             if not is_breakout:
                 return None, "no confirmed bullish 1H/15M breakout"
@@ -728,6 +744,7 @@ class StrategyEngine:
             dec = decimals_for_price(price)
             fib_poc = self.calculate_fib_and_poc(h1_prep, "LONG", lookback=36)
             risk_info = self.calculate_risk_management(price, stop_loss, "LONG")
+            far_stop = self._compute_far_stop_long(stop_loss, atr_1h, price)
             details = {
                 "asset_type": asset_type,
                 "setup_type": "BULLISH_MOMENTUM_BREAKOUT",
@@ -740,7 +757,7 @@ class StrategyEngine:
                 "fib_poc": fib_poc,
                 "risk": risk_info,
                 "risk_pct": round((risk / price) * 100, 2),
-                "stop_loss_far": round(min(stop_loss, price - 2.0 * atr_1h), dec),
+                "stop_loss_far": round(far_stop, dec),
                 "close_confirmed": True,
                 "entry_confirmed": True,
                 "timeframes": "1D + 4H + 1H + 15M",
@@ -869,7 +886,7 @@ class StrategyEngine:
             rejections.append("LONG(zone): no valid 1H zone")
             v138_passed = False
         elif current is None or not plan:
-            rejections.append("LONG(zone): plan invalid or risk_pct outside 1.2%-10%")
+            rejections.append(f"LONG(zone): plan invalid or risk_pct outside 1.0%-{MAX_ZONE_RISK_PCT*100:.1f}%")
             v138_passed = False
         elif not plan["in_zone"]:
             rejections.append(
