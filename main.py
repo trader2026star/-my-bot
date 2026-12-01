@@ -604,7 +604,7 @@ def active_for_symbol(symbol):
     return None
 
 
-def monitor_tracked_positions():
+def monitor_tracked_positions(chat_id=None):
     positions = load_positions()
     now = time.time()
 
@@ -625,7 +625,8 @@ def monitor_tracked_positions():
                 f"🛑 <b>STOP HIT</b>\n"
                 f"{sanitize_html(p['symbol_raw'])} | {direction}\n"
                 f"السعر: <b>{fmt_price(price)}</b>\n"
-                f"الوقف: <b>{fmt_price(p['stop_loss'])}</b>"
+                f"الوقف: <b>{fmt_price(p['stop_loss'])}</b>",
+                chat_id,
             )
             delete_position(p["signal_id"])
 
@@ -635,7 +636,8 @@ def monitor_tracked_positions():
                 f"🥇 <b>TP1 REACHED</b>\n"
                 f"{sanitize_html(p['symbol_raw'])} | {direction}\n"
                 f"السعر: <b>{fmt_price(price)}</b>\n"
-                f"🔒 تم نقل الوقف إلى نقطة الدخول: <b>{fmt_price(p['entry_price'])}</b>"
+                f"🔒 تم نقل الوقف إلى نقطة الدخول: <b>{fmt_price(p['entry_price'])}</b>",
+                chat_id,
             )
 
         elif action == "TP2_REACHED" and p.get("last_action") != "TP2_REACHED":
@@ -643,20 +645,22 @@ def monitor_tracked_positions():
             send_telegram(
                 f"🥈 <b>TP2 REACHED</b>\n"
                 f"{sanitize_html(p['symbol_raw'])} | {direction}\n"
-                f"السعر: <b>{fmt_price(price)}</b>"
+                f"السعر: <b>{fmt_price(price)}</b>",
+                chat_id,
             )
 
         elif action == "TP3_REACHED":
             send_telegram(
                 f"🏆 <b>TP3 REACHED — POSITION COMPLETE</b>\n"
                 f"{sanitize_html(p['symbol_raw'])} | {direction}\n"
-                f"السعر: <b>{fmt_price(price)}</b>"
+                f"السعر: <b>{fmt_price(price)}</b>",
+                chat_id,
             )
             delete_position(p["signal_id"])
 
 
 # ---------------- Analysis ----------------
-def analyze_symbol(symbol, manual=False):
+def analyze_symbol(symbol, manual=False, chat_id=None, strict_weekly=True):
     raw = str(symbol or "").strip()
     resolved = normalize_symbol(raw)
     if not resolved:
@@ -674,13 +678,17 @@ def analyze_symbol(symbol, manual=False):
         w1 = fetch_ohlcv(raw, "1W", 100)
         mn1 = fetch_ohlcv(raw, "1M", 60)
 
-        tf_map = {"1D": d1, "4H": h4, "1H": h1, "15M": m15, "1W": w1}
+        tf_map = {"1D": d1, "4H": h4, "1H": h1, "15M": m15}
+        if strict_weekly:
+            tf_map["1W"] = w1
+
         missing = [k for k, v in tf_map.items() if v is None]
         if missing:
             if manual:
                 send_telegram(
                     f"⚠️ <b>{sanitize_html(raw)}</b>\n"
-                    f"البيانات غير متوفرة أو غير كافية على الفواصل: <b>{', '.join(missing)}</b>."
+                    f"البيانات غير متوفرة أو غير كافية على الفواصل: <b>{', '.join(missing)}</b>.",
+                    chat_id,
                 )
             return None
 
@@ -707,7 +715,8 @@ def analyze_symbol(symbol, manual=False):
                     f"⚪ <b>{sanitize_html(raw)}</b>\n"
                     f"{sanitize_html(result.get('reason', 'لا توجد صفقة شراء LONG مؤكدة الآن.'))}\n\n"
                     f"🔒 تم تفعيل منع مطاردة السعر.\n"
-                    f"النظام يعمل LONG فقط وينتظر منطقة دخول + تأكيد."
+                    f"النظام يعمل LONG فقط وينتظر منطقة دخول + تأكيد.",
+                    chat_id,
                 )
             return result
 
@@ -719,7 +728,7 @@ def analyze_symbol(symbol, manual=False):
             _signal_cooldown[key] = time.time()
 
         save_tracked_position(raw, result)
-        send_telegram(signal_message(raw, result))
+        send_telegram(signal_message(raw, result), chat_id)
         return result
 
     except Exception:
@@ -727,7 +736,8 @@ def analyze_symbol(symbol, manual=False):
         if manual:
             send_telegram(
                 f"❌ حصل خطأ أثناء تحليل <b>{sanitize_html(raw)}</b>.\n"
-                f"راجع Render Logs."
+                f"راجع Render Logs.",
+                chat_id,
             )
         return None
 
@@ -793,7 +803,7 @@ def run_gainers_scan(chat_id=None):
         for _, sym in top:
             if found >= MAX_SAME_DIRECTION_PER_SCAN:
                 break
-            res = analyze_symbol(sym, manual=False)
+            res = analyze_symbol(sym, manual=False, chat_id=chat_id, strict_weekly=False)
             if res and res.get("direction") == "LONG":
                 found += 1
             time.sleep(SYMBOL_PAUSE_SECONDS)
@@ -817,7 +827,7 @@ def run_full_scan():
             if long_count >= MAX_SAME_DIRECTION_PER_SCAN:
                 break
 
-            result = analyze_symbol(symbol, manual=False)
+            result = analyze_symbol(symbol, manual=False, strict_weekly=False)
             if not result:
                 time.sleep(SYMBOL_PAUSE_SECONDS)
                 continue
@@ -934,7 +944,7 @@ def handle_message(message):
             f"انتظر تأكيد الفريمات والزخم.",
             chat_id,
         )
-        threading.Thread(target=analyze_symbol, args=(symbol, True), daemon=True).start()
+        threading.Thread(target=analyze_symbol, args=(symbol, True, chat_id, True), daemon=True).start()
 
 
 # ---------------- Webhook ----------------
