@@ -660,7 +660,7 @@ def monitor_tracked_positions(chat_id=None):
 
 
 # ---------------- Analysis ----------------
-def analyze_symbol(symbol, manual=False, chat_id=None, strict_weekly=True):
+def analyze_symbol(symbol, manual=False, chat_id=None):
     raw = str(symbol or "").strip()
     resolved = normalize_symbol(raw)
     if not resolved:
@@ -678,10 +678,7 @@ def analyze_symbol(symbol, manual=False, chat_id=None, strict_weekly=True):
         w1 = fetch_ohlcv(raw, "1W", 100)
         mn1 = fetch_ohlcv(raw, "1M", 60)
 
-        tf_map = {"1D": d1, "4H": h4, "1H": h1, "15M": m15}
-        if strict_weekly:
-            tf_map["1W"] = w1
-
+        tf_map = {"1D": d1, "4H": h4, "1H": h1, "15M": m15, "1W": w1}
         missing = [k for k, v in tf_map.items() if v is None]
         if missing:
             if manual:
@@ -803,7 +800,7 @@ def run_gainers_scan(chat_id=None):
         for _, sym in top:
             if found >= MAX_SAME_DIRECTION_PER_SCAN:
                 break
-            res = analyze_symbol(sym, manual=False, chat_id=chat_id, strict_weekly=False)
+            res = analyze_symbol(sym, manual=False, chat_id=chat_id)
             if res and res.get("direction") == "LONG":
                 found += 1
             time.sleep(SYMBOL_PAUSE_SECONDS)
@@ -827,7 +824,7 @@ def run_full_scan():
             if long_count >= MAX_SAME_DIRECTION_PER_SCAN:
                 break
 
-            result = analyze_symbol(symbol, manual=False, strict_weekly=False)
+            result = analyze_symbol(symbol, manual=False)
             if not result:
                 time.sleep(SYMBOL_PAUSE_SECONDS)
                 continue
@@ -944,7 +941,7 @@ def handle_message(message):
             f"انتظر تأكيد الفريمات والزخم.",
             chat_id,
         )
-        threading.Thread(target=analyze_symbol, args=(symbol, True, chat_id, True), daemon=True).start()
+        threading.Thread(target=analyze_symbol, args=(symbol, True, chat_id), daemon=True).start()
 
 
 # ---------------- Webhook ----------------
