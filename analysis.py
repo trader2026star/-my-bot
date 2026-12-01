@@ -709,7 +709,7 @@ class StrategyEngine:
                 "stop_loss_far": plan["far_stop"],
                 "entry_confirmed": True,
                 "state": "CONFIRMED",
-                "timeframes": "1M/1W → 1D → 4H → 1H → 15M",
+                "timeframes": "1M/1W -> 1D -> 4H -> 1H -> 15M",
                 "warning": "Signal is based on closed candles; not a profit guarantee.",
             }
 
