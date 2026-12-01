@@ -1,6 +1,6 @@
 # ============================================================
-# analysis.py — Unified StrategyEngine (V138.1 + V132.0 LONG ONLY)
-# LONG Only | Structure Pullback + Momentum Breakout
+# analysis.py — Unified StrategyEngine (V138.1 LONG_ZONE_PULLBACK ONLY)
+# LONG Only | Structure Pullback + 15M Confirmation (VVV Style)
 # Distinct Stop & Far-Stop | RSI & Risk Guard | Clear Rejections
 # Signal-only: NEVER places exchange orders.
 # ============================================================
@@ -20,6 +20,7 @@ MIN_SCORE_DEFAULT = 80
 MIN_TP2_RR = 1.35
 MAX_ZONE_RISK_PCT = 0.045
 MIN_LONG_RSI = 30.0
+ENABLE_BREAKOUT_PATH = False
 
 
 def _utc_now():
@@ -79,8 +80,8 @@ def build_signal(
 
 class StrategyEngine:
     """
-    Unified LONG-ONLY engine combining V138.1 multi-timeframe zone/anti-chase
-    confirmation with V132.0 closed-candle momentum breakout and distinct stop levels.
+    LONG-ONLY engine focused on V138.1 multi-timeframe zone pullback + 15M confirmation
+    (VVV setup style) with distinct stop & far-stop levels and RSI/risk guards.
     """
 
     def __init__(
@@ -630,154 +631,6 @@ class StrategyEngine:
             "rr2": 2.0,
         }
 
-    # ---------------- V132.0 Momentum Breakout Pathway (LONG ONLY) ----------------
-
-    def _momentum_breakout_long(self, daily_prep, h4_prep, h1_prep, m15_prep, asset_type):
-        try:
-            if len(h4_prep) < 35 or len(h1_prep) < 32:
-                return None, "insufficient H4/H1 bars for breakout"
-
-            price = float(h1_prep["close"].iloc[-1])
-            closed_1h = float(h1_prep["close"].iloc[-2])
-            open_1h = float(h1_prep["open"].iloc[-2])
-            atr_1h = float(self._atr(h1_prep).iloc[-2])
-            rsi_1h = float(self._rsi(h1_prep["close"]).iloc[-2])
-            rsi_15m = float(self._rsi(m15_prep["close"]).iloc[-2]) if (not m15_prep.empty and len(m15_prep) >= 16) else rsi_1h
-
-            if price <= 0 or closed_1h <= 0 or atr_1h <= 0:
-                return None, "invalid H1 price or ATR"
-
-            sub_flat = h1_prep.tail(12)
-            if ((float(sub_flat["high"].max()) - float(sub_flat["low"].min())) / atr_1h) < 1.85:
-                return None, "H1 range too flat for breakout"
-
-            adx_1h = float(self._adx(h1_prep).iloc[-2])
-            if adx_1h < 13.0:
-                return None, f"H1 ADX {adx_1h:.1f} < 13"
-
-            ema20_1h = float(self._ema(h1_prep["close"], 20).iloc[-2])
-            ema50_1h = float(self._ema(h1_prep["close"], 50).iloc[-2]) if len(h1_prep) >= 50 else ema20_1h
-            close_4h = float(h4_prep["close"].iloc[-1])
-            ema20_4h = float(self._ema(h4_prep["close"], 20).iloc[-1])
-            ema50_4h = float(self._ema(h4_prep["close"], 50).iloc[-1]) if len(h4_prep) >= 50 else ema20_4h
-
-            _, _, macd_h1 = self._macd(h1_prep["close"])
-            hist_1h = float(macd_h1.iloc[-2]) if len(macd_h1) >= 2 else 0.0
-            prev_hist_1h = float(macd_h1.iloc[-3]) if len(macd_h1) >= 3 else hist_1h
-
-            breakout_high_1h = float(h1_prep["high"].iloc[-14:-2].max()) if len(h1_prep) >= 14 else float(h1_prep["high"].iloc[-8:-2].max())
-            h4_bull_ok = (close_4h >= ema20_4h * 0.992) and (ema20_4h >= ema50_4h * 0.985)
-
-            c_prev4 = float(h1_prep["close"].iloc[-5]) if len(h1_prep) >= 5 else closed_1h
-            overextended = (
-                abs(closed_1h - open_1h) > 1.95 * atr_1h
-                or (price - c_prev4) > 2.9 * atr_1h
-                or (price - ema20_1h) > 2.3 * atr_1h
-            )
-            if overextended:
-                return None, "breakout candle/move overextended (anti-chase)"
-
-            vol_ratio = self._volume_ratio(h1_prep, n=20, closed_only=True)
-            vol_ok = vol_ratio >= 1.25
-
-            rng_1h = max(float(h1_prep["high"].iloc[-2]) - float(h1_prep["low"].iloc[-2]), 1e-9)
-            body_ratio = abs(closed_1h - open_1h) / rng_1h
-            bull_close_ok = (closed_1h > open_1h) and (body_ratio >= 0.45)
-
-            m15_ok = True
-            if not m15_prep.empty and len(m15_prep) >= 16:
-                m15_c = float(m15_prep["close"].iloc[-2])
-                m15_o = float(m15_prep["open"].iloc[-2])
-                m15_h = float(m15_prep["high"].iloc[-2])
-                m15_l = float(m15_prep["low"].iloc[-2])
-                m15_now = float(m15_prep["close"].iloc[-1])
-                m15_rng = max(m15_h - m15_l, 1e-9)
-                m15_body_ratio = abs(m15_c - m15_o) / m15_rng
-                m15_ok = (m15_c > m15_o) and (m15_body_ratio >= 0.42) and (rsi_15m <= 76) and (m15_now >= m15_c * 0.995)
-
-            is_breakout = (
-                h4_bull_ok
-                and (closed_1h > breakout_high_1h)
-                and (price >= breakout_high_1h * 0.995)
-                and (closed_1h > ema20_1h)
-                and (ema20_1h >= ema50_1h * 0.995)
-                and (hist_1h > 0 and hist_1h >= prev_hist_1h * 0.85)
-                and bull_close_ok
-                and m15_ok
-                and (50 <= rsi_1h <= 75)
-            )
-            if not is_breakout:
-                return None, "no confirmed bullish 1H/15M breakout"
-
-            levels = self._key_levels(h4_prep, h1_prep, price, atr_1h)
-            swing_sl = float(h1_prep["low"].iloc[-8:-1].min()) - 0.35 * atr_1h if len(h1_prep) >= 8 else price - 1.5 * atr_1h
-            atr_sl = price - 1.55 * atr_1h
-            stop_loss = max(min(swing_sl, atr_sl), price * 0.95)
-            risk = price - stop_loss
-            if risk <= 0 or (risk / price * 100) > 4.5:
-                return None, "breakout stop risk out of range"
-
-            entry_low = max(0.0, min(price - 0.25 * atr_1h, levels["key_support"] if levels["key_support"] < price else price - 0.25 * atr_1h))
-            entry_high = price + 0.08 * atr_1h
-            if entry_low >= entry_high:
-                entry_low = price - 0.20 * atr_1h
-
-            tp1 = max(price + 0.85 * risk, min(levels["resistance_low"], price + 1.15 * risk))
-            tp2 = max(price + 1.50 * risk, levels["resistance_high"] if levels["resistance_high"] > tp1 else price + 1.60 * risk)
-            tp3 = price + 2.25 * risk
-
-            rr_tp2 = (tp2 - price) / risk
-            if rr_tp2 < MIN_TP2_RR or not (stop_loss < price < tp1 < tp2):
-                return None, f"breakout R:R {rr_tp2:.2f} below {MIN_TP2_RR}"
-
-            score = (
-                80
-                + (7 if vol_ok else 0)
-                + (5 if body_ratio >= 0.62 else 0)
-                + (4 if close_4h > ema20_4h else 0)
-                + (4 if adx_1h >= 22 else 0)
-            )
-            score = min(98, int(round(score)))
-            if score < self.min_score:
-                return None, f"breakout score {score} < min_score {self.min_score}"
-
-            dec = decimals_for_price(price)
-            fib_poc = self.calculate_fib_and_poc(h1_prep, "LONG", lookback=36)
-            risk_info = self.calculate_risk_management(price, stop_loss, "LONG")
-            far_stop = self._compute_far_stop_long(stop_loss, atr_1h, price)
-            details = {
-                "asset_type": asset_type,
-                "setup_type": "BULLISH_MOMENTUM_BREAKOUT",
-                "quality": "A+" if score >= 88 else "A",
-                "vol_ratio": vol_ratio,
-                "rr_tp2": round(rr_tp2, 2),
-                "key_support": round(levels["key_support"], dec),
-                "resistance_low": round(levels["resistance_low"], dec),
-                "resistance_high": round(levels["resistance_high"], dec),
-                "fib_poc": fib_poc,
-                "risk": risk_info,
-                "risk_pct": round((risk / price) * 100, 2),
-                "stop_loss_far": round(far_stop, dec),
-                "close_confirmed": True,
-                "entry_confirmed": True,
-                "timeframes": "1D + 4H + 1H + 15M",
-            }
-            sig = build_signal(
-                direction="LONG",
-                entry_low=round(entry_low, dec),
-                entry_high=round(entry_high, dec),
-                stop_loss=round(stop_loss, dec),
-                take_profits=[round(tp1, dec), round(tp2, dec), round(tp3, dec)],
-                score=score,
-                rsi=rsi_1h,
-                atr=atr_1h,
-                reason=f"LONG Momentum Breakout: 1H/15M closed breakout (Vol {vol_ratio}x, R:R {rr_tp2:.2f})",
-                details=details,
-            )
-            return sig, "OK"
-        except Exception as exc:
-            return None, f"breakout check error: {exc}"
-
     # ---------------- Public API ----------------
 
     def calculate_risk_management(self, entry_price, stop_loss, direction="LONG", **kwargs):
@@ -848,7 +701,7 @@ class StrategyEngine:
 
         rejections = []
 
-        # Path 1: V138.1 Multi-Timeframe Zone + Anti-Chase + 15M Confirmation
+        # Path 1: V138.1 Multi-Timeframe Zone + Anti-Chase + 15M Confirmation (VVV Style)
         macro_score, macro_ok, macro = self._macro_score(ohlcv_1w, ohlcv_1m, "LONG")
         day_ok, day_score, day = self._daily_bias(ohlcv_1d, "LONG")
         anti_ok, anti_score, anti = self._anti_chase(ohlcv_1d, ohlcv_4h, ohlcv_1h, "LONG")
@@ -936,15 +789,8 @@ class StrategyEngine:
                 )
             rejections.append(f"LONG(zone): score {score} < min_score {self.min_score}")
 
-        # Path 2: V132.0 Closed-Candle Momentum Breakout (LONG ONLY)
-        d_prep = self.prepare_dataframe(ohlcv_1d)
-        h4_prep = self.prepare_dataframe(ohlcv_4h)
-        h1_prep = self.prepare_dataframe(ohlcv_1h)
-        m15_prep = self.prepare_dataframe(ohlcv_15m)
-        mom_sig, mom_reason = self._momentum_breakout_long(d_prep, h4_prep, h1_prep, m15_prep, asset_type)
-        if mom_sig is not None:
-            return mom_sig
-        rejections.append(f"LONG(breakout): {mom_reason}")
+        if not ENABLE_BREAKOUT_PATH:
+            rejections.append("LONG(breakout): disabled (LONG_ZONE_PULLBACK mode)")
 
         diag = " | ".join(rejections) if rejections else "no LONG setup passed"
         logger.info("[DIAG] %s", diag)
