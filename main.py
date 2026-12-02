@@ -81,13 +81,16 @@ _btc_regime_cache = {"bullish": True, "ts": 0.0}
 _ohlcv_cache = {}
 OHLCV_CACHE_TTL_SECONDS = 300
 
-SIGNAL_COOLDOWN_SECONDS = 43200  # 12 hours
+SIGNAL_COOLDOWN_SECONDS = 43200
 MAX_SAME_DIRECTION_PER_SCAN = 10
 MAX_STOCKS_PER_SCAN = 4
 MAX_CRYPTO_PER_SCAN = 6
 MAX_TRACKED_POSITIONS = 20
 POSITION_TTL_SECONDS = 86400 * 30
 SCAN_INTERVAL_SECONDS = 21600
+
+EXCLUDED_CRYPTO_PREFIXES = ("NCSK",)
+EXCLUDED_CRYPTO_SUFFIXES = ("2USD", "2CHF", "2EUR", "2GBP", "2JPY")
 
 US_STOCKS_AND_ETFS = [
     "SOXS",
@@ -154,6 +157,16 @@ PRIORITY_SYMBOLS = [
     "^GSPC",
     "^IXIC",
 ]
+
+
+def _is_excluded_crypto(symbol):
+    up = str(symbol or "").upper()
+    base = up.split(":")[0].split("/")[0]
+    if any(base.startswith(p) for p in EXCLUDED_CRYPTO_PREFIXES):
+        return True
+    if base.startswith("NC") and any(base.endswith(s) for s in EXCLUDED_CRYPTO_SUFFIXES):
+        return True
+    return False
 
 
 def _inc_stat(key, delta=1):
@@ -332,7 +345,8 @@ def get_full_market_universe():
             if not market.get("swap") or not market.get("active", True):
                 continue
             if market.get("quote") == "USDT" and market.get("settle") == "USDT":
-                crypto.append(symbol)
+                if not _is_excluded_crypto(symbol):
+                    crypto.append(symbol)
         merged = sorted(
             set(crypto + US_STOCKS_AND_ETFS + FOREX_AND_METALS + INDICES_TICKERS)
         )
@@ -834,6 +848,9 @@ def analyze_symbol(
     symbol_raw, chat_id=None, manual=False, direction_counts=None, btc_bullish=None
 ):
     try:
+        if not manual and _is_excluded_crypto(symbol_raw):
+            return False, None
+
         use_cache = not manual
         resolved, daily, asset_type = fetch_ohlcv(symbol_raw, "1d", 100, use_cache=use_cache)
         if not resolved or not daily or len(daily) < 8:
