@@ -1037,4 +1037,143 @@ def run_full_scan(chat_id=None):
             time.sleep(0.08)
 
         with stats_lock:
-            stats_snap = dict(
+            stats_snap = dict(scan_stats)
+        logger.info(
+            "PRE-MOVE scan complete: total=%s, found=%s, stats=%s",
+            len(symbols),
+            found,
+            stats_snap,
+        )
+        if chat_id:
+            tg_send(
+                f"✅ انتهى فحص MULTI-MARKET PRE-MOVE.\n\n🔎 الأصول المفحوصة: {len(symbols)}\n🔥 فرص جاهزة: {found}",
+                chat_id,
+            )
+    except Exception as exc:
+        _inc_stat("errors", 1)
+        logger.exception("Full scan error: %s", exc)
+        if chat_id:
+            tg_send("❌ حدث خطأ أثناء الفحص.", chat_id)
+    finally:
+        scan_lock.release()
+
+
+def background_auto_scheduler():
+    time.sleep(25)
+    while True:
+        try:
+            if TELEGRAM_CHAT_ID:
+                logger.info("PRE-MOVE scheduler starting cycle")
+                run_full_scan()
+                logger.info("PRE-MOVE scheduler finished cycle")
+            else:
+                logger.warning("PRE-MOVE scheduler skipped: TELEGRAM_CHAT_ID is empty")
+        except Exception as exc:
+            logger.exception("Scheduler error: %s", exc)
+        time.sleep(SCAN_INTERVAL_SECONDS)
+
+
+HELP_TEXT = (
+    "🔥 MULTI-MARKET PRE-MOVE SCANNER\n━━━━━━━━━━━━━━━━━━\n\n"
+    "🎯 الهدف: رصد التجميع / الانضغاط / الاختراق وإعادة الاختبار قبل الـ Pump\n"
+    "🧭 الأسواق: Crypto + Forex + Stocks/ETFs + Indices\n"
+    "📌 أرسل BTC أو ETH أو EURUSD أو SPY أو ^GSPC أو أي رمز مدعوم\n"
+    "🔍 أرسل /scan لفحص الأسواق ومتابعة الصفقات.\n"
+    "🌐 أرسل /regime لملخص حالة السوق للقيادات.\n"
+    "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
+    "📌 Signal Only — لا يتم تنفيذ أي أمر تلقائيًا."
+)
+
+
+def handle_update(data):
+    try:
+        message = data.get("message") or data.get("edited_message")
+        if not message:
+            return
+        chat_id = message.get("chat", {}).get("id")
+        text = (message.get("text") or "").strip()
+        if not chat_id or not text:
+            return
+        if ALLOWED_CHAT_IDS and str(chat_id) not in ALLOWED_CHAT_IDS:
+            return
+        parts = text.split()
+        cmd = parts[0].split("@")[0].lower()
+        if cmd in ("/start", "/help"):
+            tg_send(HELP_TEXT, chat_id)
+        elif cmd == "/regime":
+            info = get_macro_long_regime(force=True)
+            tg_send(
+                f"🔥 جاهزية السوق (PRE-MOVE)\n━━━━━━━━━━━━━━━━━━\n{info['summary']}",
+                chat_id,
+            )
+        elif cmd in ("/scan", "/gainers"):
+            threading.Thread(
+                target=run_full_scan, args=(chat_id,), daemon=True
+            ).start()
+        elif cmd == "/positions":
+            pos_list = get_active_positions()
+            if not pos_list:
+                tg_send("📭 لا توجد صفقات نشطة حالياً.", chat_id)
+            else:
+                lines = ["🔥 الصفقات النشطة (PRE-MOVE):\n"]
+                for p in pos_list:
+                    d = decimals_for(p["entry_price"])
+                    lines.append(
+                        f"• {p['resolved']} (LONG) | دخول: {format_num(p['entry_price'], d)} | "
+                        f"TP1: {format_num(p['tp1'], d)} | TP2: {format_num(p['tp2'], d)} | "
+                        f"حالة: {p['last_action']}"
+                    )
+                tg_send("\n".join(lines), chat_id)
+        elif cmd == "/clearpos":
+            clear_tracked_positions()
+            tg_send("🧹 تم مسح قائمة الصفقات المتابعة.", chat_id)
+        else:
+            analyze_symbol(parts[0], chat_id=chat_id, manual=True)
+    except Exception:
+        logger.exception("handle_update error")
+
+
+@app.route("/")
+def index():
+    with stats_lock:
+        stats_snap = dict(scan_stats)
+    return jsonify(
+        {
+            "status": "running",
+            "strategy": "MULTI_MARKET_PRE_MOVE",
+            "stats": stats_snap,
+        }
+    )
+
+
+@app.route("/health")
+def health():
+    return "OK", 200
+
+
+@app.route("/tg-webhook", methods=["POST"])
+def telegram_webhook():
+    data = request.get_json(silent=True) or {}
+    uid = data.get("update_id")
+    with _seen_lock:
+        if uid is not None and uid in _seen_updates:
+            return "OK", 200
+        if uid is not None:
+            _seen_updates.append(uid)
+    threading.Thread(target=handle_update, args=(data,), daemon=True).start()
+    return "OK", 200
+
+
+def bootstrap():
+    db_init()
+    logger.info("Bot bootstrapped with MULTI_MARKET_PRE_MOVE strategy.")
+    threading.Thread(target=configure_webhook, daemon=True).start()
+    threading.Thread(target=background_auto_scheduler, daemon=True).start()
+
+
+bootstrap()
+
+if __name__ == "__main__":
+    app.run(
+        host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True
+    )
