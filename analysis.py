@@ -8,7 +8,7 @@ logger = logging.getLogger("StrategyEngine")
 
 SIGNAL_EXPIRY_SECONDS = 86400 * 7
 MIN_SCORE_DEFAULT = 75
-MIN_TP2_RR = 1.25
+MIN_TP2_RR = 1.50
 
 
 def _now_iso():
@@ -49,11 +49,11 @@ def build_signal(
 
 
 class StrategyEngine:
-    """LONG_ZONE_PULLBACK engine:
-    - Macro & Daily bullish bias (1M / 1W / 1D)
-    - Anti-Chase pullback entry zone below or at current price
-    - 1H Bullish FVG + Bullish Order Block + 15m Liquidity Sweep + 15m CHoCH/BOS confirmation
-    - Main SL, Wide SL, TP1/TP2/TP3, RSI, ATR, PoC, and post-TP momentum guard
+    """MULTI-MARKET PRE-MOVE SCANNER engine:
+    - Detects pre-move setups (Accumulation -> Compression -> Breakout / Retest -> Confirmation)
+    - Multi-timeframe alignment (1D, 4H, 1H, 15M) + Liquidity Sweep/Reclaim + BOS/CHoCH
+    - Anti-Chase & Hard Rejection filters against vertical pumps, overbought extremes, and poor R:R
+    - Position sizing (Capital * Risk% / Stop Distance), SL/TP plan, and post-TP momentum guard
     """
 
     def __init__(self, capital=10000.0, risk_per_trade=0.01, min_score=MIN_SCORE_DEFAULT):
@@ -141,146 +141,6 @@ class StrategyEngine:
         except Exception:
             return pd.Series([25.0] * len(df), index=df.index)
 
-    def calculate_macd(self, series, fast=12, slow=26, signal=9):
-        s = pd.to_numeric(series, errors="coerce")
-        f_p = min(fast, max(2, len(s) // 2))
-        s_p = min(slow, max(f_p + 2, len(s)))
-        sig_p = min(signal, max(2, f_p))
-        exp1 = s.ewm(span=f_p, adjust=False).mean()
-        exp2 = s.ewm(span=s_p, adjust=False).mean()
-        macd_line = exp1 - exp2
-        signal_line = macd_line.ewm(span=sig_p, adjust=False).mean()
-        hist = macd_line - signal_line
-        return macd_line, signal_line, hist
-
-    def calculate_poc(self, df_1h, df_daily, fallback_price):
-        """Approximates Point of Control (PoC) from volume-weighted price buckets."""
-        try:
-            src = df_1h if (df_1h is not None and len(df_1h) >= 20) else df_daily
-            if src is None or len(src) < 10:
-                return float(fallback_price)
-            sub = src.tail(60).copy()
-            typical = (sub["high"] + sub["low"] + sub["close"]) / 3.0
-            vol = (
-                pd.to_numeric(sub["volume"], errors="coerce")
-                .fillna(1.0)
-                .clip(lower=1e-6)
-            )
-            bins = 24
-            min_p = float(typical.min())
-            max_p = float(typical.max())
-            if max_p <= min_p:
-                return float(fallback_price)
-            edges = np.linspace(min_p, max_p, bins + 1)
-            bucket_vol = np.zeros(bins, dtype=float)
-            for p_val, v_val in zip(
-                typical.to_numpy(dtype=float), vol.to_numpy(dtype=float)
-            ):
-                idx = int(np.searchsorted(edges, p_val, side="right")) - 1
-                idx = min(max(idx, 0), bins - 1)
-                bucket_vol[idx] += v_val
-            best_idx = int(np.argmax(bucket_vol))
-            poc = 0.5 * (edges[best_idx] + edges[best_idx + 1])
-            return float(poc) if poc > 0 else float(fallback_price)
-        except Exception:
-            return float(fallback_price)
-
-    def _detect_1h_fvg(self, df_1h, price):
-        """Detects recent, unmitigated bullish FVG (candle[i-2].high < candle[i].low) on 1H."""
-        closed_1h = self._closed_slice(df_1h, keep_min_bars=6)
-        if closed_1h is None or len(closed_1h) < 5:
-            return {"found": False, "low": None, "high": None, "near": False}
-        sub = closed_1h.tail(36).reset_index(drop=True)
-        highs = sub["high"].to_numpy(dtype=float)
-        lows = sub["low"].to_numpy(dtype=float)
-        for i in range(len(sub) - 1, 1, -1):
-            gap_low = highs[i - 2]
-            gap_high = lows[i]
-            if gap_high > gap_low and ((gap_high - gap_low) / max(price, 1e-12)) >= 0.0015:
-                subsequent_lows = lows[i + 1 :] if (i + 1) < len(sub) else np.array([])
-                mitigated = (
-                    len(subsequent_lows) > 0
-                    and float(np.min(subsequent_lows))
-                    <= gap_low + (gap_high - gap_low) * 0.25
-                )
-                if mitigated:
-                    continue
-                near_zone = (gap_low * 0.985) <= price <= (gap_high * 1.025)
-                return {
-                    "found": True,
-                    "low": float(gap_low),
-                    "high": float(gap_high),
-                    "near": bool(near_zone),
-                }
-        return {"found": False, "low": None, "high": None, "near": False}
-
-    def _detect_1h_order_block(self, df_1h, price):
-        """Detects a recent bullish Order Block (last bearish candle before a bullish impulse)."""
-        closed_1h = self._closed_slice(df_1h, keep_min_bars=6)
-        if closed_1h is None or len(closed_1h) < 6:
-            return {"found": False, "low": None, "high": None, "near": False}
-        sub = closed_1h.tail(36).reset_index(drop=True)
-        opens = sub["open"].to_numpy(dtype=float)
-        highs = sub["high"].to_numpy(dtype=float)
-        lows = sub["low"].to_numpy(dtype=float)
-        closes = sub["close"].to_numpy(dtype=float)
-
-        for i in range(len(sub) - 2, 0, -1):
-            is_bearish = closes[i] < opens[i]
-            if not is_bearish:
-                continue
-            impulse_window = closes[i + 1 : min(len(sub), i + 4)]
-            if len(impulse_window) == 0:
-                continue
-            broke_ob_high = float(np.max(impulse_window)) > highs[i]
-            if not broke_ob_high:
-                continue
-            later_lows = lows[i + 2 :] if (i + 2) < len(sub) else np.array([])
-            invalidated = len(later_lows) > 0 and float(np.min(later_lows)) < lows[i]
-            if invalidated:
-                continue
-            ob_low = float(lows[i])
-            ob_high = float(highs[i])
-            near_ob = (ob_low * 0.985) <= price <= (ob_high * 1.03)
-            return {
-                "found": True,
-                "low": ob_low,
-                "high": ob_high,
-                "near": bool(near_ob),
-            }
-        return {"found": False, "low": None, "high": None, "near": False}
-
-    def _detect_liquidity_sweep_15m(self, df_15m):
-        """Checks for bullish liquidity sweep (wick below recent swing low with closed reclaim) on 15m."""
-        closed_15m = self._closed_slice(df_15m, keep_min_bars=12)
-        if closed_15m is None or len(closed_15m) < 12:
-            return {"swept": False, "sweep_low": None}
-        lows = closed_15m["low"].to_numpy(dtype=float)
-        closes = closed_15m["close"].to_numpy(dtype=float)
-        recent_swing_low = float(np.min(lows[-10:-1]))
-        last_low = float(lows[-1])
-        last_close = float(closes[-1])
-        swept = (last_low < recent_swing_low) and (last_close > recent_swing_low)
-        return {"swept": bool(swept), "sweep_low": last_low if swept else None}
-
-    def _detect_15m_choch_bos(self, df_15m):
-        """Detects bullish CHoCH or BOS on closed 15m candles (close breaking recent swing high)."""
-        closed_15m = self._closed_slice(df_15m, keep_min_bars=14)
-        if closed_15m is None or len(closed_15m) < 14:
-            return {"confirmed": False, "tag": "NONE"}
-        highs, lows = self._swings(closed_15m.tail(36).reset_index(drop=True), left=2, right=2)
-        if len(highs) < 1:
-            return {"confirmed": False, "tag": "NONE"}
-        last_swing_high = float(highs[-1][1])
-        last_close = float(closed_15m["close"].iloc[-1])
-        prev_close = float(closed_15m["close"].iloc[-2]) if len(closed_15m) > 1 else last_close
-
-        if last_close > last_swing_high and prev_close <= last_swing_high:
-            if len(lows) >= 2 and lows[-1][1] > lows[-2][1]:
-                return {"confirmed": True, "tag": "15m BOS"}
-            return {"confirmed": True, "tag": "15m CHoCH"}
-        return {"confirmed": False, "tag": "NONE"}
-
     def prepare_dataframe(self, candles):
         if candles is None or len(candles) == 0:
             return pd.DataFrame()
@@ -308,38 +168,6 @@ class StrategyEngine:
             return df.iloc[:-1].reset_index(drop=True)
         return df.reset_index(drop=True)
 
-    def _check_volume_ok(self, df_w, df_daily, price, asset_type):
-        try:
-            if asset_type != "crypto":
-                return True, True
-            if df_w is None or len(df_w) < 3:
-                return False, False
-            vol_series = pd.to_numeric(df_w["volume"], errors="coerce").dropna()
-            if len(vol_series) < 2:
-                return False, False
-            avg_vol_w = float(vol_series.tail(6).mean())
-            if avg_vol_w <= 0:
-                return False, False
-            est_weekly_usd = avg_vol_w * float(price)
-            if est_weekly_usd < 500000:
-                return False, False
-            if df_daily is not None and len(df_daily) >= 10:
-                avg_vol_d = float(
-                    pd.to_numeric(df_daily["volume"], errors="coerce").tail(14).mean()
-                )
-                if avg_vol_d * float(price) < 100000:
-                    return False, False
-            last_vol = float(vol_series.iloc[-1])
-            prev_avg = (
-                float(vol_series.iloc[:-1].tail(8).mean())
-                if len(vol_series) > 1
-                else avg_vol_w
-            )
-            vol_expanded = (prev_avg > 0) and (last_vol >= prev_avg * 1.10)
-            return True, vol_expanded
-        except Exception:
-            return True, False
-
     def _swings(self, df, left=2, right=2):
         if df is None or len(df) < left + right + 3:
             return [], []
@@ -348,480 +176,382 @@ class StrategyEngine:
         l = df["low"].to_numpy(dtype=float)
         last_confirmed = len(df) - right - 1
         for i in range(left, last_confirmed + 1):
-            is_high = (h[i] > np.max(h[i - left : i])) and (
-                h[i] >= np.max(h[i + 1 : i + right + 1])
-            )
-            is_low = (l[i] < np.min(l[i - left : i])) and (
-                l[i] <= np.min(l[i + 1 : i + right + 1])
-            )
-            if is_high:
+            if h[i] > np.max(h[i - left : i]) and h[i] >= np.max(h[i + 1 : i + right + 1]):
                 highs.append((i, h[i]))
-            if is_low:
+            if l[i] < np.min(l[i - left : i]) and l[i] <= np.min(l[i + 1 : i + right + 1]):
                 lows.append((i, l[i]))
         return highs, lows
 
-    def _macro_long_structure(self, closed_df, label, boost_without_monthly=False):
-        min_bars = 4 if label == "1M" else 5
-        if closed_df is None or len(closed_df) < min_bars:
-            return {
-                "ok": False,
-                "score": 0,
-                "rsi": 50.0,
-                "adx": 20.0,
-                "reason": f"{label} closed data insufficient",
-            }
-        close = float(closed_df["close"].iloc[-1])
-        op = float(closed_df["open"].iloc[-1])
-        fast_p = 8 if label == "1W" else 4
-        slow_p = 20 if label == "1W" else 10
-        ema_fast = float(self.calculate_ema(closed_df["close"], fast_p).iloc[-1])
-        ema_slow = float(self.calculate_ema(closed_df["close"], slow_p).iloc[-1])
-        rsi_series = self.calculate_rsi(closed_df["close"])
-        rsi = float(rsi_series.iloc[-1])
-        rsi_prev = float(rsi_series.iloc[-2]) if len(rsi_series) > 1 else rsi
-        adx = float(self.calculate_adx(closed_df).iloc[-1])
-        _, _, macd_hist = self.calculate_macd(closed_df["close"])
-        hist = float(macd_hist.iloc[-1]) if not macd_hist.empty else 0.0
-        hist_prev = float(macd_hist.iloc[-2]) if len(macd_hist) > 1 else hist
-        highs, lows = self._swings(
-            closed_df, left=2, right=1 if len(closed_df) < 15 else 2
-        )
-
-        struct_ok = False
-        struct_tag = ""
-        if len(highs) >= 2 and len(lows) >= 2:
-            prev_h, last_h = highs[-2][1], highs[-1][1]
-            prev_l, last_l = lows[-2][1], lows[-1][1]
-            if last_h >= prev_h * 0.99 and last_l >= prev_l * 0.985:
-                struct_ok = True
-                struct_tag = "HH/HL (Closed)"
-            elif close > prev_h:
-                struct_ok = True
-                struct_tag = "Bullish BOS (Closed)"
-
-        mult = 1.35 if (label == "1W" and boost_without_monthly) else 1.0
-        score = 0
-        reasons = []
-
-        if close >= ema_fast * 0.97:
-            score += 11 * mult
-            reasons.append(f"{label} closed > EMA{fast_p}")
-        if ema_fast >= ema_slow * 0.97:
-            score += 9 * mult
-            reasons.append(f"EMA{fast_p}>=EMA{slow_p}")
-        if hist >= 0:
-            score += 7 * mult
-            reasons.append("MACD+")
-        if struct_ok:
-            score += 11 * mult
-            reasons.append(struct_tag)
-
-        overextended = (close - ema_fast) > (
-            ema_fast * (0.28 if label == "1W" else 0.35)
-        )
-        if overextended:
-            score -= 8
-            reasons.append("Extended")
-
-        rebound_confirmed = (close >= op) or (rsi > rsi_prev) or (hist > hist_prev)
-        if 45.0 <= rsi <= 66.0:
-            score += 6 * mult
-            reasons.append(f"RSI({rsi:.1f}) Ideal")
-        elif 35.0 <= rsi < 45.0:
-            if rebound_confirmed:
-                score += 4 * mult
-                reasons.append(f"RSI({rsi:.1f}) Rebound OK")
-            else:
-                score += 1 * mult
-                reasons.append(f"RSI({rsi:.1f}) Weak Rebound")
-        elif 66.0 < rsi <= 68.0:
-            score += 2 * mult
-            reasons.append(f"RSI({rsi:.1f})")
-        elif rsi > 68.0:
-            score -= 10
-            reasons.append(f"RSI({rsi:.1f}) Late")
-        else:
-            reasons.append(f"RSI({rsi:.1f})")
-
-        adx_ok = True
-        if label == "1W":
-            if adx >= 22.0:
-                score += 5 * mult
-                reasons.append(f"ADX({adx:.1f}) Strong")
-            elif adx >= 20.0:
-                score += 2 * mult
-                reasons.append(f"ADX({adx:.1f}) OK")
-            else:
-                adx_ok = False
-                score -= 6
-                reasons.append(f"ADX({adx:.1f}) Weak")
-
-        min_rsi_floor = 34.0 if label == "1M" else 36.0
-        ok = (
-            (close >= ema_fast * 0.96)
-            and (struct_ok or (ema_fast >= ema_slow * 0.97 and hist >= 0))
-            and (rsi >= min_rsi_floor)
-            and (rsi <= 68.0)
-            and (not overextended)
-            and (adx_ok if label == "1W" else True)
-        )
-
-        return {
-            "ok": ok,
-            "score": round(score, 2),
-            "rsi": rsi,
-            "adx": adx,
-            "ema_fast": ema_fast,
-            "ema_slow": ema_slow,
-            "reason": "، ".join(reasons),
-        }
-
-    def _daily_long_timing(self, df_daily):
-        closed_d = self._closed_slice(df_daily, keep_min_bars=15)
-        if closed_d is None or len(closed_d) < 15:
-            return {"ok": False, "score": 0, "reason": "1D closed data insufficient"}
-        close = float(closed_d["close"].iloc[-1])
-        op = float(closed_d["open"].iloc[-1])
-        ema20 = float(self.calculate_ema(closed_d["close"], 20).iloc[-1])
-        atr_d = float(self.calculate_atr(closed_d).iloc[-1])
-        rsi_d = float(self.calculate_rsi(closed_d["close"]).iloc[-1])
-
-        score = 0
-        reasons = []
-        bull_d = close >= op * 0.995
-        not_chasing = (close - ema20) <= max(2.0 * atr_d, close * 0.065) and rsi_d <= 66.0
-
-        if bull_d:
-            score += 9
-            reasons.append("1D closed bullish")
-        if close >= ema20 * 0.97:
-            score += 7
-            reasons.append("1D near/above EMA20")
-        if 45.0 <= rsi_d <= 66.0:
-            score += 5
-            reasons.append(f"1D RSI({rsi_d:.1f}) 45-66")
-        if not_chasing:
-            score += 6
-            reasons.append("1D timing OK")
-        else:
-            score -= 14
-            reasons.append(f"1D extended/RSI({rsi_d:.1f})")
-
-        ok = not_chasing and (bull_d or close >= ema20 * 0.97)
-        return {
-            "ok": ok,
-            "score": score,
-            "rsi": rsi_d,
-            "atr": atr_d,
-            "reason": "، ".join(reasons),
-        }
-
-    def _micro_15m_timing(self, df_15m, df_1h=None):
-        """Closed-candle 15m timing + CHoCH/BOS + liquidity sweep + 1H FVG & OB check."""
-        if df_15m is None or len(df_15m) < 25:
-            return {
-                "ok": True,
-                "score": 0,
-                "rsi": 50.0,
-                "atr_15m": 0.0,
-                "closed_confirmed": True,
-                "sweep_ok": False,
-                "struct_15m": {"confirmed": False, "tag": "NONE"},
-                "fvg_1h": {"found": False, "low": None, "high": None, "near": False},
-                "ob_1h": {"found": False, "low": None, "high": None, "near": False},
-                "reason": "15m N/A",
-            }
-        closed_15m = self._closed_slice(df_15m, keep_min_bars=20)
-        if len(closed_15m) < 20:
-            return {
-                "ok": True,
-                "score": 0,
-                "rsi": 50.0,
-                "atr_15m": 0.0,
-                "closed_confirmed": True,
-                "sweep_ok": False,
-                "struct_15m": {"confirmed": False, "tag": "NONE"},
-                "fvg_1h": {"found": False, "low": None, "high": None, "near": False},
-                "ob_1h": {"found": False, "low": None, "high": None, "near": False},
-                "reason": "15m short",
-            }
-
-        close = float(closed_15m["close"].iloc[-1])
-        op = float(closed_15m["open"].iloc[-1])
-        high_15m = float(closed_15m["high"].iloc[-1])
-        low_15m = float(closed_15m["low"].iloc[-1])
-
-        ema20 = float(self.calculate_ema(closed_15m["close"], 20).iloc[-1])
-        ema50 = float(self.calculate_ema(closed_15m["close"], 50).iloc[-1])
-        atr_15m = float(self.calculate_atr(closed_15m).iloc[-1])
-        rsi_s = self.calculate_rsi(closed_15m["close"])
-        rsi_15m = float(rsi_s.iloc[-1])
-        rsi_prev = float(rsi_s.iloc[-2]) if len(rsi_s) > 1 else rsi_15m
-
-        recent_high_24 = float(closed_15m["high"].tail(24).max())
-        near_local_peak = (recent_high_24 > 0) and (close >= recent_high_24 * 0.996)
-        wave_exhausted = (
-            rsi_15m >= 72.0
-            or ((close - ema20) > max(2.2 * atr_15m, close * 0.025) and rsi_15m >= 65.0)
-            or (near_local_peak and rsi_15m >= 68.0)
-        )
-
-        prev_close = float(closed_15m["close"].iloc[-2]) if len(closed_15m) > 1 else close
-        candle_range = max(high_15m - low_15m, 1e-12)
-        lower_wick = max(0.0, min(op, close) - low_15m)
-        has_lower_wick_rejection = lower_wick >= (candle_range * 0.35)
-        bullish_15m = (close >= op) or (close > prev_close and has_lower_wick_rejection)
-        rebound_turning_up = (rsi_15m > rsi_prev) or bullish_15m
-
-        sweep_info = self._detect_liquidity_sweep_15m(df_15m)
-        struct_15m = self._detect_15m_choch_bos(df_15m)
-        fvg_1h = self._detect_1h_fvg(df_1h, close)
-        ob_1h = self._detect_1h_order_block(df_1h, close)
-
-        score = 0
-        reasons = []
-
-        if wave_exhausted:
-            score -= 15
-            reasons.append(f"15m Wave Exhausted (RSI {rsi_15m:.1f})")
-        else:
-            score += 4
-            reasons.append(f"15m No Exhaustion (RSI {rsi_15m:.1f})")
-
-        if close >= ema50 * 0.99:
-            score += 3
-            reasons.append("15m>=EMA50")
-
-        if rebound_turning_up and not wave_exhausted:
-            score += 4
-            reasons.append("15m Closed Rebound OK")
-        elif not rebound_turning_up:
-            score -= 5
-            reasons.append("15m Still Pulling/Flat")
-
-        if struct_15m["confirmed"]:
-            score += 5
-            reasons.append(struct_15m["tag"])
-
-        if sweep_info["swept"]:
-            score += 5
-            reasons.append("liquidity sweep")
-
-        if fvg_1h["found"]:
-            score += 4 if fvg_1h["near"] else 2
-            reasons.append("1H FVG")
-
-        if ob_1h["found"]:
-            score += 4 if ob_1h["near"] else 2
-            reasons.append("1H OB")
-
-        ok = (not wave_exhausted) and rebound_turning_up
-        return {
-            "ok": ok,
-            "score": score,
-            "rsi": rsi_15m,
-            "atr_15m": atr_15m,
-            "closed_confirmed": bool(ok),
-            "sweep_ok": bool(sweep_info["swept"]),
-            "struct_15m": struct_15m,
-            "fvg_1h": fvg_1h,
-            "ob_1h": ob_1h,
-            "reason": "، ".join(reasons),
-        }
-
-    def _long_levels(self, w_closed, m_closed, h1_closed, price, atr_w):
+    def _volume_metrics(self, df, asset_type="crypto"):
+        """Calculates relative volume, volume expansion, and liquidity check."""
         try:
-            w_lows = (
-                w_closed["low"].tail(20).to_numpy(dtype=float)
-                if (w_closed is not None and len(w_closed) >= 3)
-                else np.array([price * 0.94])
-            )
-            w_highs = (
-                w_closed["high"].tail(20).to_numpy(dtype=float)
-                if (w_closed is not None and len(w_closed) >= 3)
-                else np.array([price * 1.06])
-            )
-            m_lows = (
-                m_closed["low"].tail(12).to_numpy(dtype=float)
-                if (m_closed is not None and len(m_closed) >= 2)
-                else w_lows
-            )
-            m_highs = (
-                m_closed["high"].tail(12).to_numpy(dtype=float)
-                if (m_closed is not None and len(m_closed) >= 2)
-                else w_highs
-            )
-            h1_lows = (
-                h1_closed["low"].tail(36).to_numpy(dtype=float)
-                if (h1_closed is not None and len(h1_closed) >= 6)
-                else np.array([], dtype=float)
+            if df is None or len(df) < 12:
+                return {
+                    "ok": asset_type != "crypto",
+                    "rvol": 1.0,
+                    "expanded": False,
+                    "confirmed": False,
+                    "label": "Normal",
+                }
+            closed = self._closed_slice(df, keep_min_bars=10)
+            vol = pd.to_numeric(closed["volume"], errors="coerce").fillna(0.0)
+            closes = pd.to_numeric(closed["close"], errors="coerce").fillna(0.0)
+            last_price = float(closes.iloc[-1]) if len(closes) > 0 else 0.0
+
+            if asset_type == "crypto" and last_price > 0:
+                est_usd_vol = float(vol.tail(20).mean()) * last_price
+                if est_usd_vol < 150000:
+                    return {
+                        "ok": False,
+                        "rvol": 0.0,
+                        "expanded": False,
+                        "confirmed": False,
+                        "label": "Low Liquidity",
+                    }
+
+            avg_20 = float(vol.iloc[-21:-1].mean()) if len(vol) >= 21 else float(vol.tail(10).mean())
+            if avg_20 <= 0:
+                avg_20 = 1.0
+            curr_vol = float(vol.iloc[-1])
+            prev_vol = float(vol.iloc[-2]) if len(vol) >= 2 else curr_vol
+            rvol = round(curr_vol / max(avg_20, 1e-9), 2)
+            expanded = rvol >= 1.15
+            confirmed = expanded and (curr_vol >= prev_vol * 0.95) and (
+                float(closed["close"].iloc[-1]) >= float(closed["open"].iloc[-1])
             )
 
-            below_all = sorted(
-                [v for v in np.concatenate([w_lows, m_lows, h1_lows]) if v < price * 0.992],
-                reverse=True,
-            )
-            above_all = sorted(
-                [v for v in np.concatenate([w_highs, m_highs]) if v > price * 1.008]
-            )
-
-            key_sup = float(below_all[0]) if len(below_all) > 0 else float(price * 0.94)
-            deep_sup = (
-                float(below_all[1])
-                if len(below_all) > 1
-                else float(min(key_sup * 0.96, price * 0.90))
-            )
-            if deep_sup > key_sup:
-                key_sup, deep_sup = deep_sup, key_sup
-
-            res_low = (
-                float(above_all[0]) if len(above_all) > 0 else float(price * 1.08)
-            )
-            res_high = (
-                float(above_all[1])
-                if len(above_all) > 1
-                else float(max(res_low * 1.08, price * 1.16))
-            )
-            if res_low > res_high:
-                res_low, res_high = res_high, res_low
+            if rvol >= 1.5:
+                label = f"RVOL {rvol}x (Strong Expansion)"
+            elif rvol > 1.0:
+                label = f"RVOL {rvol}x (Above Avg)"
+            else:
+                label = f"RVOL {rvol}x (Quiet/Accumulation)"
 
             return {
-                "key_support": key_sup,
-                "deep_support": deep_sup,
-                "resistance_low": res_low,
-                "resistance_high": res_high,
+                "ok": True,
+                "rvol": rvol,
+                "expanded": bool(expanded),
+                "confirmed": bool(confirmed),
+                "label": label,
             }
         except Exception:
             return {
-                "key_support": max(0.0, price * 0.94),
-                "deep_support": max(0.0, price * 0.90),
-                "resistance_low": price * 1.08,
-                "resistance_high": price * 1.16,
+                "ok": True,
+                "rvol": 1.0,
+                "expanded": False,
+                "confirmed": False,
+                "label": "Normal",
             }
 
-    def _build_long_plan(
-        self,
-        entry_price,
-        atr_w,
-        atr_15m,
-        levels,
-        fvg_1h=None,
-        ob_1h=None,
-        poc_val=None,
-    ):
-        """Builds a strict pullback zone below or at current price, main SL, wide SL, and TPs."""
-        if entry_price <= 0 or atr_w <= 0:
-            return None
-        max_risk_pct = 14.0
-        min_risk_pct = 2.0
+    def _detect_accumulation_and_compression(self, df_4h, df_1h):
+        """Detects accumulation, higher lows, volatility compression, and breakout/retest."""
+        res = {
+            "accumulation": False,
+            "compression": False,
+            "hh": False,
+            "hl": False,
+            "bos_choch": False,
+            "struct_tag": "NONE",
+            "breakout": False,
+            "retest": False,
+            "entry_mode": "PULLBACK",
+        }
+        src = df_4h if (df_4h is not None and len(df_4h) >= 18) else df_1h
+        if src is None or len(src) < 18:
+            return res
 
-        micro_atr = atr_15m if (atr_15m and atr_15m > 0) else (0.15 * atr_w)
-        pullback_depth = min(max(1.2 * micro_atr, 0.12 * atr_w), entry_price * 0.05)
-        raw_low = max(0.0, entry_price - pullback_depth)
-        raw_high = max(
-            raw_low * 1.004,
-            min(
-                entry_price - max(0.25 * micro_atr, entry_price * 0.004),
-                entry_price * 0.995,
-            ),
+        closed = self._closed_slice(src, keep_min_bars=15)
+        highs, lows = self._swings(closed.tail(40).reset_index(drop=True), left=2, right=2)
+        if len(highs) >= 2:
+            res["hh"] = bool(highs[-1][1] > highs[-2][1])
+        if len(lows) >= 2:
+            res["hl"] = bool(lows[-1][1] > lows[-2][1])
+
+        recent = closed.tail(16)
+        ranges = (recent["high"] - recent["low"]) / recent["close"].replace(0, np.nan)
+        first_half_rng = float(ranges.iloc[:8].mean()) if len(ranges) >= 8 else 0.0
+        second_half_rng = float(ranges.iloc[8:].mean()) if len(ranges) >= 16 else first_half_rng
+        res["compression"] = bool(first_half_rng > 0 and second_half_rng <= first_half_rng * 0.78)
+
+        last_close = float(closed["close"].iloc[-1])
+        prev_close = float(closed["close"].iloc[-2]) if len(closed) >= 2 else last_close
+        range_high = float(closed["high"].iloc[-12:-2].max()) if len(closed) >= 13 else float(highs[-1][1]) if highs else last_close
+        range_low = float(closed["low"].iloc[-12:-2].min()) if len(closed) >= 13 else float(lows[-1][1]) if lows else last_close
+
+        res["accumulation"] = bool(
+            (res["hl"] or res["compression"])
+            and last_close >= range_low * 1.01
+            and last_close <= range_high * 1.04
         )
 
-        for zone in (ob_1h, fvg_1h):
-            if zone and zone.get("found") and zone.get("near"):
-                z_low = float(zone.get("low") or 0.0)
-                z_high = float(zone.get("high") or 0.0)
-                if 0 < z_low < z_high < entry_price * 0.998:
-                    if (entry_price - z_low) / entry_price <= 0.06:
-                        raw_low = min(raw_low, z_low)
-                    raw_high = min(max(raw_high, z_high), entry_price * 0.995)
+        if highs and last_close > highs[-1][1]:
+            res["bos_choch"] = True
+            res["struct_tag"] = "BOS" if res["hl"] else "CHoCH"
+        elif len(lows) >= 2 and lows[-1][1] > lows[-2][1] and last_close > prev_close:
+            res["bos_choch"] = True
+            res["struct_tag"] = "CHoCH"
 
-        if poc_val is not None and float(poc_val) > 0:
-            poc_f = float(poc_val)
-            if raw_low <= poc_f <= raw_high:
-                raw_high = min(raw_high, max(raw_low * 1.004, poc_f * 1.003))
+        broke_level = (last_close > range_high) or (prev_close > range_high)
+        retested_level = (
+            broke_level
+            and (float(closed["low"].iloc[-1]) <= range_high * 1.012)
+            and (last_close >= range_high * 0.995)
+        )
+        res["breakout"] = bool(broke_level)
+        res["retest"] = bool(retested_level)
+        res["entry_mode"] = "BREAKOUT_RETEST" if retested_level else "PULLBACK"
+        return res
 
-        if raw_high >= entry_price:
-            raw_high = entry_price * 0.993
-        if raw_low >= raw_high:
-            raw_low = raw_high * 0.988
+    def _detect_liquidity_and_momentum_15m(self, df_15m, df_1h):
+        """Detects 15m liquidity sweep + reclaim, RSI structure/divergence, and anti-chase flags."""
+        out = {
+            "sweep": False,
+            "reclaim": False,
+            "rsi_15m": 50.0,
+            "rsi_ok": True,
+            "div_ok": False,
+            "vertical_pump": False,
+            "overextended": False,
+            "ok": True,
+            "score": 0,
+            "reason": "15m N/A",
+        }
+        if df_15m is None or len(df_15m) < 25:
+            return out
 
-        entry_low = max(0.0, raw_low)
-        entry_high = max(entry_low * 1.003, raw_high)
+        closed = self._closed_slice(df_15m, keep_min_bars=20)
+        closes = closed["close"].to_numpy(dtype=float)
+        lows = closed["low"].to_numpy(dtype=float)
+        highs = closed["high"].to_numpy(dtype=float)
+        opens = closed["open"].to_numpy(dtype=float)
+
+        rsi_s = self.calculate_rsi(closed["close"])
+        rsi_now = float(rsi_s.iloc[-1])
+        rsi_prev = float(rsi_s.iloc[-2]) if len(rsi_s) > 1 else rsi_now
+        ema20 = float(self.calculate_ema(closed["close"], 20).iloc[-1])
+        atr15 = float(self.calculate_atr(closed).iloc[-1])
+
+        # Vertical pump check: rapid jump over last 6 bars without pullback
+        six_ago_close = float(closes[-7]) if len(closes) >= 7 else float(closes[0])
+        jump_pct = ((closes[-1] - six_ago_close) / max(six_ago_close, 1e-12)) * 100.0
+        max_recent_high = float(np.max(highs[-16:])) if len(highs) >= 16 else float(np.max(highs))
+        vertical_pump = (jump_pct >= 18.0 and closes[-1] >= max_recent_high * 0.992) or (
+            rsi_now >= 76.0 and closes[-1] > opens[-1]
+        )
+        overextended = (rsi_now >= 75.0) or (
+            (closes[-1] - ema20) > max(2.4 * atr15, closes[-1] * 0.035) and rsi_now >= 68.0
+        )
+
+        # Liquidity sweep + reclaim on recent swing low
+        recent_swing_low = float(np.min(lows[-11:-1]))
+        sweep = bool(lows[-1] < recent_swing_low)
+        reclaim = bool(sweep and closes[-1] > recent_swing_low and closes[-1] >= opens[-1])
+
+        # Simple bullish RSI divergence / higher RSI low check
+        div_ok = False
+        if len(closes) >= 10 and len(rsi_s) >= 10:
+            price_lower_low = closes[-1] <= float(np.min(closes[-9:-3])) * 1.003
+            rsi_higher_low = rsi_now > float(np.min(rsi_s.iloc[-9:-3])) + 2.0
+            div_ok = bool((price_lower_low and rsi_higher_low) or (rsi_now > rsi_prev and 40.0 <= rsi_now <= 68.0))
+
+        rsi_ok = bool(36.0 <= rsi_now <= 72.0 and not overextended)
+        score = 0
+        reasons = []
+
+        if sweep:
+            score += 5
+            reasons.append("Sweep")
+        if reclaim:
+            score += 5
+            reasons.append("Reclaim")
+        if 42.0 <= rsi_now <= 68.0 and rsi_now >= rsi_prev:
+            score += 5
+            reasons.append(f"RSI({rsi_now:.1f}) Up")
+        elif rsi_ok:
+            score += 3
+            reasons.append(f"RSI({rsi_now:.1f}) OK")
+        else:
+            score -= 10
+            reasons.append(f"RSI({rsi_now:.1f}) Extreme")
+
+        if div_ok:
+            score += 5
+            reasons.append("Momentum/Div+")
+
+        if vertical_pump:
+            score -= 20
+            reasons.append("Vertical Pump!")
+        if overextended:
+            score -= 12
+            reasons.append("Anti-Chase Extended")
+
+        ok = bool((not vertical_pump) and (not overextended) and (reclaim or closes[-1] >= opens[-1] or rsi_now >= rsi_prev))
+
+        out.update(
+            {
+                "sweep": sweep,
+                "reclaim": reclaim,
+                "rsi_15m": rsi_now,
+                "rsi_ok": rsi_ok,
+                "div_ok": div_ok,
+                "vertical_pump": vertical_pump,
+                "overextended": overextended,
+                "ok": ok,
+                "score": score,
+                "reason": "، ".join(reasons) if reasons else "15m Neutral",
+            }
+        )
+        return out
+
+    def _timeframe_bias(self, df, tf_name):
+        """Evaluates directional bias (BULLISH / NEUTRAL / BEARISH) and EMA trend alignment."""
+        if df is None or len(df) < 12:
+            return {"bias": "NEUTRAL", "score": 0, "above_ema20": True, "below_ema200": False, "label": f"{tf_name}: N/A"}
+        closed = self._closed_slice(df, keep_min_bars=10)
+        c = float(closed["close"].iloc[-1])
+        ema20 = float(self.calculate_ema(closed["close"], 20).iloc[-1])
+        ema50 = float(self.calculate_ema(closed["close"], 50).iloc[-1])
+        ema200 = float(self.calculate_ema(closed["close"], 200).iloc[-1])
+        rsi = float(self.calculate_rsi(closed["close"]).iloc[-1])
+
+        above_ema20 = c >= ema20 * 0.985
+        stack_bull = (c >= ema20) and (ema20 >= ema50 * 0.99)
+        below_ema200 = c < ema200 * 0.985
+
+        if stack_bull and rsi >= 45.0:
+            bias = "BULLISH"
+            score = 5
+            label = f"{tf_name}: BULLISH"
+        elif above_ema20 and rsi >= 38.0:
+            bias = "NEUTRAL"
+            score = 3
+            label = f"{tf_name}: NEUTRAL/REBOUND"
+        else:
+            bias = "BEARISH"
+            score = 0
+            label = f"{tf_name}: BEARISH"
+
+        return {
+            "bias": bias,
+            "score": score,
+            "above_ema20": above_ema20,
+            "below_ema200": below_ema200,
+            "ema20": ema20,
+            "ema50": ema50,
+            "ema200": ema200,
+            "label": label,
+        }
+
+    def _levels_and_liquidity(self, df_1d, df_4h, df_1h, price, atr):
+        """Extracts key support, liquidity pool / swing low, and resistance targets."""
+        try:
+            parts_low = []
+            parts_high = []
+            for d_part, n in ((df_1d, 25), (df_4h, 30), (df_1h, 40)):
+                if d_part is not None and len(d_part) >= 5:
+                    cl = self._closed_slice(d_part, keep_min_bars=4)
+                    parts_low.append(cl["low"].tail(n).to_numpy(dtype=float))
+                    parts_high.append(cl["high"].tail(n).to_numpy(dtype=float))
+
+            all_lows = np.concatenate(parts_low) if parts_low else np.array([price * 0.95])
+            all_highs = np.concatenate(parts_high) if parts_high else np.array([price * 1.06])
+
+            supports = sorted([float(x) for x in all_lows if x < price * 0.993], reverse=True)
+            resistances = sorted([float(x) for x in all_highs if x > price * 1.007])
+
+            # Equal lows / liquidity cluster near price
+            liq_pool = float(supports[0]) if supports else float(price * 0.95)
+            for idx_s in range(len(supports) - 1):
+                if abs(supports[idx_s] - supports[idx_s + 1]) / max(price, 1e-12) <= 0.004:
+                    liq_pool = float(min(supports[idx_s], supports[idx_s + 1]))
+                    break
+
+            support = float(supports[0]) if supports else float(price * 0.95)
+            deep_support = float(supports[1]) if len(supports) > 1 else float(support * 0.97)
+            tp1_res = float(resistances[0]) if resistances else float(price * 1.04)
+            tp2_res = float(resistances[1]) if len(resistances) > 1 else float(tp1_res * 1.04)
+            tp3_res = float(resistances[2]) if len(resistances) > 2 else float(tp2_res * 1.05)
+
+            return {
+                "support": support,
+                "deep_support": deep_support,
+                "liquidity_pool": liq_pool,
+                "tp1_res": tp1_res,
+                "tp2_res": tp2_res,
+                "tp3_res": tp3_res,
+            }
+        except Exception:
+            return {
+                "support": price * 0.95,
+                "deep_support": price * 0.92,
+                "liquidity_pool": price * 0.95,
+                "tp1_res": price * 1.04,
+                "tp2_res": price * 1.08,
+                "tp3_res": price * 1.13,
+            }
+
+    def _build_premove_plan(self, price, atr, levels, pa_info, m15_info):
+        """Builds Entry Zone, SL behind structure/sweep + ATR buffer, TP1/TP2/TP3, and R:R."""
+        if price <= 0 or atr <= 0:
+            return None
+
+        atr_buf = max(0.35 * atr, price * 0.003)
+        if pa_info.get("retest"):
+            entry_high = min(price * 1.002, levels["support"] * 1.015) if levels["support"] > price * 0.95 else price * 1.001
+            entry_low = max(0.0, min(entry_high * 0.992, entry_high - 0.5 * atr))
+        else:
+            # Pullback zone below current price (Anti-Chase)
+            pullback_span = min(0.85 * atr, price * 0.035)
+            entry_high = price * 0.995
+            entry_low = max(0.0, min(entry_high * 0.992, price - pullback_span))
+
+        if entry_low >= entry_high:
+            entry_low = entry_high * 0.99
+
         entry_mid = (entry_low + entry_high) / 2.0
+        anchor_low = min(levels["support"], levels["liquidity_pool"])
+        if anchor_low >= entry_low:
+            anchor_low = entry_low * 0.985
 
-        main_sl_cand = max(
-            levels["key_support"] - 0.15 * atr_w,
-            entry_mid - max(2.2 * micro_atr, 0.45 * atr_w),
-            entry_mid * (1.0 - max_risk_pct / 100.0),
-        )
-        main_sl = min(main_sl_cand, entry_low * 0.988)
-
-        structural_wide_sl = (
-            min(levels["key_support"], levels["deep_support"]) - 0.25 * atr_w
-        )
-        atr_wide_sl = entry_mid - max(3.2 * micro_atr, 0.85 * atr_w)
-        sl_floor = entry_mid * (1.0 - max_risk_pct / 100.0)
-        wide_sl = max(min(structural_wide_sl, atr_wide_sl), sl_floor)
-        if wide_sl >= main_sl:
-            wide_sl = min(main_sl * 0.975, entry_mid * (1.0 - min_risk_pct / 100.0))
-
-        risk = entry_mid - main_sl
-        if risk <= 0 or (risk / entry_mid * 100) > max_risk_pct:
+        sl = anchor_low - atr_buf
+        if sl >= entry_low * 0.995:
+            sl = entry_low - max(1.0 * atr, entry_low * 0.015)
+        if sl <= 0:
             return None
-        if (risk / entry_mid * 100) < min_risk_pct:
-            main_sl = entry_mid * (1.0 - min_risk_pct / 100.0)
-            risk = entry_mid - main_sl
 
-        tp1_cand = entry_mid + 1.10 * risk
-        if (
-            levels["resistance_low"] > entry_mid * 1.03
-            and levels["resistance_low"] < entry_mid + 1.45 * risk
-        ):
-            tp1 = max(tp1_cand, levels["resistance_low"])
-        else:
-            tp1 = tp1_cand
+        stop_dist = entry_mid - sl
+        risk_pct = (stop_dist / max(entry_mid, 1e-12)) * 100.0
+        if stop_dist <= 0 or risk_pct > 12.0 or risk_pct < 0.8:
+            return None
 
-        tp2_cand = entry_mid + 2.00 * risk
-        if (
-            levels["resistance_high"] > tp1 * 1.04
-            and levels["resistance_high"] < entry_mid + 2.75 * risk
-        ):
-            tp2 = levels["resistance_high"]
-        else:
-            tp2 = tp2_cand
+        tp1 = levels["tp1_res"] if levels["tp1_res"] >= entry_mid + 1.0 * stop_dist else entry_mid + 1.15 * stop_dist
+        tp2 = levels["tp2_res"] if levels["tp2_res"] >= entry_mid + 1.60 * stop_dist else entry_mid + 1.85 * stop_dist
+        tp3 = max(levels["tp3_res"], tp2 + 0.65 * stop_dist, entry_mid + 2.50 * stop_dist)
 
-        tp3 = max(tp2 + 0.85 * risk, entry_mid + 3.00 * risk)
-        tp2_rr = abs(tp2 - entry_mid) / max(risk, 1e-12)
+        tp2_rr = (tp2 - entry_mid) / stop_dist
         if tp2_rr < MIN_TP2_RR:
             return None
 
-        distance_risk_pct = round(
-            abs(entry_mid - main_sl) / max(entry_mid, 1e-12) * 100.0, 4
-        )
-
-        zone_status = (
-            "داخل منطقة التمركز"
-            if entry_low <= entry_price <= entry_high
-            else "السعر أعلى من منطقة التمركز (انتظر تراجعاً للمنطقة)"
-        )
+        risk_amount = self.capital * self.risk_per_trade
+        position_size_units = risk_amount / stop_dist
 
         return {
             "entry_low": entry_low,
             "entry_high": entry_high,
-            "stop_loss": main_sl,
-            "main_stop_loss": main_sl,
-            "wide_stop_loss": wide_sl,
+            "stop_loss": sl,
             "tp1": tp1,
             "tp2": tp2,
             "tp3": tp3,
-            "risk_pct": round(risk / entry_mid * 100, 2),
-            "distance_risk_pct": distance_risk_pct,
+            "risk_pct": round(risk_pct, 2),
+            "tp1_rr": round((tp1 - entry_mid) / stop_dist, 2),
             "tp2_rr": round(tp2_rr, 2),
-            "zone_status": zone_status,
+            "tp3_rr": round((tp3 - entry_mid) / stop_dist, 2),
+            "risk_amount": round(risk_amount, 2),
+            "position_size_units": round(position_size_units, 4),
         }
 
     def _momentum_after_target(self, candles_15m):
-        """Evaluates whether 15m momentum remains bullish or is fading after TP1/TP2."""
+        """Checks 15m momentum after TP1/TP2 to guide holding vs taking profit."""
         try:
             df = self.prepare_dataframe(candles_15m)
             closed = self._closed_slice(df, keep_min_bars=15)
@@ -831,12 +561,10 @@ class StrategyEngine:
             rsi_now = float(rsi_s.iloc[-1])
             rsi_prev = float(rsi_s.iloc[-2]) if len(rsi_s) > 1 else rsi_now
             ema20 = float(self.calculate_ema(closed["close"], 20).iloc[-1])
-            last_close = float(closed["close"].iloc[-1])
-            last_open = float(closed["open"].iloc[-1])
-            weak_momentum = (rsi_now < rsi_prev and rsi_now < 62.0) or (
-                last_close < last_open and last_close < ema20
-            )
-            return not weak_momentum
+            c_now = float(closed["close"].iloc[-1])
+            o_now = float(closed["open"].iloc[-1])
+            fading = (rsi_now < rsi_prev and rsi_now < 62.0) or (c_now < o_now and c_now < ema20)
+            return not fading
         except Exception:
             return None
 
@@ -850,7 +578,6 @@ class StrategyEngine:
         candles_15m=None,
     ):
         try:
-            entry = float(entry_price)
             sl = float(stop_loss)
             curr = float(current_price)
             tps = [float(x) for x in (take_profits or [])]
@@ -862,39 +589,39 @@ class StrategyEngine:
             if curr <= sl:
                 return {
                     "action": "STOP_HIT",
-                    "message": "🛑 تم كسر وقف الخسارة؛ إغلاق صفقة الشراء والتركيز على الفرصة التالية.",
+                    "message": "🛑 تم ضرب وقف الخسارة؛ إغلاق الصفقة والانتظار لفرصة PRE-MOVE جديدة.",
                 }
             if tp3 is not None and tp3 > 0 and curr >= tp3:
                 return {
                     "action": "TP3_REACHED",
-                    "message": "🚀 تم الوصول للهدف الثالث الممتد (TP3)؛ إغلاق كامل الصفقة وحجز الأرباح.",
+                    "message": "🚀 تحقق الهدف الثالث (TP3)؛ إغلاق كامل الصفقة وحجز الأرباح.",
                 }
             if tp2 is not None and tp2 > 0 and curr >= tp2:
                 if mom_strong is False:
-                    msg = "🎯 تحقق TP2 مع ضعف زخم 15m؛ يُفضّل جني الجزء الأكبر الآن وتأمين الباقي."
+                    msg = "🎯 تحقق TP2 مع فتور زخم 15m؛ يُفضّل جني الجزء الأكبر الآن وتأمين الباقي."
                 elif mom_strong is True:
-                    msg = "🎯 تحقق TP2 والزخم إيجابي؛ يمكنك تأمين الربح وإبقاء جزء صغير لـ TP3."
+                    msg = "🎯 تحقق TP2 والزخم إيجابي؛ أمّن الأرباح واترك جزءاً صغيراً نحو TP3."
                 else:
-                    msg = "🎯 تم الوصول للهدف الثاني (TP2)؛ أقفل الجزء الأساسي وتابع المتبقي نحو TP3."
+                    msg = "🎯 تحقق الهدف الثاني (TP2)؛ جني الجزء الأساسي ومتابعة المتبقي نحو TP3."
                 return {"action": "TP2_REACHED", "message": msg}
             if tp1 is not None and tp1 > 0 and curr >= tp1:
                 if mom_strong is False:
-                    msg = "🥇 تحقق TP1 لكن الزخم تراجع؛ انقل الوقف للدخول واخرج مبكراً إذا استمر الضعف."
+                    msg = "🥇 تحقق TP1 وتراجع الزخم؛ انقل الوقف إلى Breakeven واخرج مبكراً عند أي ضعف."
                 elif mom_strong is True:
-                    msg = "🥇 تحقق TP1 بزخم قوي؛ انقل الوقف للدخول (Break-Even) واستمر نحو TP2."
+                    msg = "🥇 تحقق TP1 بزخم صاعد قوي؛ انقل الوقف إلى Breakeven وتابع نحو TP2."
                 else:
-                    msg = "🥇 تم الوصول للهدف الأول (TP1)؛ انقل الوقف للدخول (Break-Even) وتابع نحو TP2."
+                    msg = "🥇 تحقق الهدف الأول (TP1)؛ انقل الوقف إلى Breakeven وتابع نحو TP2."
                 return {"action": "TP1_REACHED", "message": msg}
             return {
                 "action": "HOLD",
-                "message": "⏳ صفقة الشراء قيد المتابعة نحو TP1 ثم TP2.",
+                "message": "⏳ الصفقة قيد المتابعة نحو TP1.",
             }
         except Exception:
             return {"action": "HOLD", "message": "⏳ الصفقة قيد المتابعة."}
 
     def _make_neutral(
         self,
-        reason="NO TRADE → LONG(zone): macro/pullback/15M confirmation incomplete",
+        reason="WAIT — NO TRADE: PRE-MOVE conditions not fully confirmed",
         score=0,
         rsi=50,
         atr=0,
@@ -914,34 +641,22 @@ class StrategyEngine:
         ohlcv_1w=None,
         ohlcv_1m=None,
         btc_bullish=True,
+        derivatives=None,
     ):
         neutral = self._make_neutral()
         try:
             daily = self.prepare_dataframe(ohlcv_daily)
-            w1 = self.prepare_dataframe(ohlcv_1w)
-            mn1 = self.prepare_dataframe(ohlcv_1m)
+            h4 = self.prepare_dataframe(ohlcv_4h)
             h1 = self.prepare_dataframe(ohlcv_1h)
             m15 = self.prepare_dataframe(ohlcv_15m)
 
-            if len(w1) < 6:
+            primary_df = h4 if len(h4) >= 15 else (h1 if len(h1) >= 15 else daily)
+            if len(primary_df) < 12:
                 return (
                     "NEUTRAL",
                     0.0,
-                    self._make_neutral("بيانات الفريم الأسبوعي (1W) غير كافية"),
+                    self._make_neutral("بيانات السعر غير كافية للفحص"),
                 )
-
-            w1_closed = self._closed_slice(w1, keep_min_bars=5)
-            mn1_closed = (
-                self._closed_slice(mn1, keep_min_bars=4)
-                if len(mn1) > 0
-                else pd.DataFrame()
-            )
-            h1_closed = (
-                self._closed_slice(h1, keep_min_bars=6)
-                if len(h1) > 0
-                else pd.DataFrame()
-            )
-            has_monthly = len(mn1_closed) >= 4
 
             ref_price = (
                 float(m15["close"].iloc[-1])
@@ -950,113 +665,159 @@ class StrategyEngine:
                     float(h1["close"].iloc[-1])
                     if len(h1) > 0
                     else (
-                        float(daily["close"].iloc[-1])
-                        if len(daily) > 0
-                        else float(w1["close"].iloc[-1])
+                        float(h4["close"].iloc[-1])
+                        if len(h4) > 0
+                        else float(daily["close"].iloc[-1])
                     )
                 )
             )
-            atr_w = float(self.calculate_atr(w1_closed).iloc[-1])
-            if ref_price <= 0 or atr_w <= 0:
+            atr_df = h1 if len(h1) >= 15 else primary_df
+            atr_val = float(self.calculate_atr(atr_df).iloc[-1])
+            if ref_price <= 0 or atr_val <= 0:
                 return (
                     "NEUTRAL",
                     0.0,
-                    self._make_neutral("بيانات السعر أو التذبذب الأسبوعي غير صالحة"),
+                    self._make_neutral("قيمة السعر أو ATR غير صالحة"),
                 )
 
-            liq_ok, vol_expanded = self._check_volume_ok(
-                w1_closed, daily, ref_price, asset_type
-            )
-            if not liq_ok:
+            vol_info = self._volume_metrics(h1 if len(h1) >= 15 else primary_df, asset_type=asset_type)
+            if not vol_info["ok"]:
                 return (
                     "NEUTRAL",
                     0.0,
-                    self._make_neutral("السيولة أو حجم التداول غير كافٍ"),
+                    self._make_neutral("HARD REJECTION: ضعف السيولة/حجم التداول"),
                 )
 
-            levels = self._long_levels(w1_closed, mn1_closed, h1_closed, ref_price, atr_w)
-            m_info = self._macro_long_structure(
-                mn1_closed, "1M", boost_without_monthly=False
-            )
-            w_info = self._macro_long_structure(
-                w1_closed, "1W", boost_without_monthly=not has_monthly
-            )
-            d_info = (
-                self._daily_long_timing(daily)
-                if len(daily) >= 16
-                else {"ok": True, "score": 6, "reason": "1D N/A"}
-            )
-            m15_info = self._micro_15m_timing(m15, df_1h=h1)
-            poc_val = self.calculate_poc(h1, daily, ref_price)
-            atr_15m = float(m15_info.get("atr_15m", 0.0))
-            atr_display = atr_15m if atr_15m > 0 else atr_w
+            # Market regime
+            d_tf = self._timeframe_bias(daily, "1D")
+            h4_tf = self._timeframe_bias(h4, "4H")
+            h1_tf = self._timeframe_bias(h1, "1H")
+            m15_tf = self._timeframe_bias(m15, "15M")
 
-            vol_bonus = 6 if vol_expanded else 0
-            btc_penalty = -14 if (asset_type == "crypto" and not btc_bullish) else 0
-            effective_min_score = self.min_score + (
-                7 if (asset_type == "crypto" and not btc_bullish) else 0
-            )
-
-            if has_monthly:
-                macro_ok = (m_info["ok"] and w_info["ok"]) or (
-                    m_info["score"] >= 18 and w_info["ok"] and w_info["score"] >= 26
-                )
+            bull_count = sum(1 for t in (d_tf, h4_tf, h1_tf, m15_tf) if t["bias"] == "BULLISH")
+            bear_count = sum(1 for t in (d_tf, h4_tf, h1_tf, m15_tf) if t["bias"] == "BEARISH")
+            if bull_count >= 3 and btc_bullish:
+                regime = "🟢 BULLISH"
+            elif bear_count >= 3 or (asset_type == "crypto" and not btc_bullish and bull_count == 0):
+                regime = "🔴 BEARISH"
             else:
-                macro_ok = w_info["ok"] and w_info["score"] >= 34
+                regime = "🟡 NEUTRAL"
 
-            if asset_type == "crypto" and not btc_bullish:
-                macro_ok = macro_ok and (vol_expanded or w_info["adx"] >= 26.0)
+            pa_info = self._detect_accumulation_and_compression(h4, h1)
+            m15_info = self._detect_liquidity_and_momentum_15m(m15, h1)
+            levels = self._levels_and_liquidity(daily, h4, h1, ref_price, atr_val)
 
-            timing_ok = d_info["ok"] and m15_info["ok"]
+            # Hard rejection rules
+            if m15_info["vertical_pump"] or m15_info["overextended"]:
+                return (
+                    "NEUTRAL",
+                    0.0,
+                    self._make_neutral(
+                        f"HARD REJECTION / ANTI-CHASE: {m15_info['reason']}",
+                        score=20,
+                        rsi=m15_info["rsi_15m"],
+                        atr=atr_val,
+                    ),
+                )
 
-            raw_score = (
-                m_info["score"]
-                + w_info["score"]
-                + d_info["score"]
-                + m15_info["score"]
-                + vol_bonus
-                + btc_penalty
+            if regime == "🔴 BEARISH" and not (pa_info["bos_choch"] and m15_info["reclaim"]):
+                return (
+                    "NEUTRAL",
+                    0.0,
+                    self._make_neutral(
+                        "HARD REJECTION: السوق هابط ولا يوجد انعكاس مؤكد",
+                        score=25,
+                        rsi=m15_info["rsi_15m"],
+                        atr=atr_val,
+                    ),
+                )
+
+            # Score calculation (max 100)
+            # 1) Price Action (20)
+            pa_score = (
+                (5 if pa_info["hh"] else 0)
+                + (5 if pa_info["hl"] else 0)
+                + (5 if pa_info["breakout"] else 0)
+                + (5 if pa_info["retest"] else 0)
             )
-            total_score = int(round(min(100, max(0, raw_score))))
+            # 2) Trend / Multi-Timeframe (20)
+            mtf_score = d_tf["score"] + h4_tf["score"] + h1_tf["score"] + m15_tf["score"]
+            # 3) Volume (15)
+            vol_score = (
+                (5 if vol_info["expanded"] else 0)
+                + (5 if vol_info["rvol"] >= 1.2 else 0)
+                + (5 if vol_info["confirmed"] else 0)
+            )
+            # 4) Market Structure (10)
+            struct_score = (
+                (5 if pa_info["bos_choch"] else 0)
+                + (5 if (pa_info["accumulation"] or pa_info["compression"]) else 0)
+            )
+            # 5) Liquidity (10)
+            liq_score = (5 if m15_info["sweep"] else 0) + (5 if m15_info["reclaim"] else 0)
+            # 6) Momentum (10)
+            mom_score = (5 if m15_info["rsi_ok"] else 0) + (5 if m15_info["div_ok"] else 0)
 
-            vol_tag = "Vol+ (Confirmed)" if vol_expanded else "Vol Normal"
-            btc_tag = "BTC Bullish" if btc_bullish else "BTC Caution (Reduce Size)"
+            # 7) Derivatives (10 - Crypto only, safe fallback when unavailable)
+            deriv = derivatives or {}
+            deriv_score = 5 if asset_type == "crypto" else 0
+            if asset_type == "crypto" and deriv:
+                if deriv.get("crowded_long"):
+                    deriv_score = 0
+                elif deriv.get("healthy_oi"):
+                    deriv_score = 10
+
+            # 8) Relative Strength / Fundamental (5)
+            rs_score = 5 if (d_tf["above_ema20"] and not h4_tf["below_ema200"]) else 2
+
+            penalty = 8 if h4_tf["below_ema200"] and not pa_info["bos_choch"] else 0
+            total_score = int(
+                round(
+                    min(
+                        100,
+                        max(
+                            0,
+                            pa_score
+                            + mtf_score
+                            + vol_score
+                            + struct_score
+                            + liq_score
+                            + mom_score
+                            + deriv_score
+                            + rs_score
+                            - penalty,
+                        ),
+                    )
+                )
+            )
+
+            eff_min = self.min_score + (6 if regime == "🟡 NEUTRAL" else 0)
+            setup_ready = (
+                total_score >= eff_min
+                and m15_info["ok"]
+                and (pa_info["accumulation"] or pa_info["compression"] or pa_info["breakout"] or m15_info["reclaim"])
+            )
 
             diag_long = {
                 "score": total_score,
-                "1m": m_info["reason"],
-                "1w": f"{w_info['reason']}، {vol_tag}",
-                "1d": f"{d_info['reason']}، {btc_tag}",
-                "15m": m15_info["reason"],
+                "1m": f"Regime: {regime}",
+                "1w": f"{d_tf['label']} | {h4_tf['label']}",
+                "1d": f"{h1_tf['label']} | {vol_info['label']}",
+                "15m": f"{m15_tf['label']} | {m15_info['reason']}",
             }
 
-            if macro_ok and timing_ok and total_score >= effective_min_score:
-                plan = self._build_long_plan(
-                    ref_price,
-                    atr_w,
-                    atr_15m,
-                    levels,
-                    fvg_1h=m15_info.get("fvg_1h"),
-                    ob_1h=m15_info.get("ob_1h"),
-                    poc_val=poc_val,
-                )
-                if plan and (
-                    plan["wide_stop_loss"]
-                    <= plan["stop_loss"]
-                    < plan["entry_low"]
-                    <= plan["entry_high"]
-                    < plan["tp1"]
-                ):
+            if setup_ready:
+                plan = self._build_premove_plan(ref_price, atr_val, levels, pa_info, m15_info)
+                if plan:
                     quality = (
-                        "A+"
-                        if total_score >= 88
-                        else "A"
-                        if total_score >= 80
-                        else "B+"
+                        "🔥 STRONG SETUP"
+                        if total_score >= 85
+                        else "🟢 GOOD SETUP"
                     )
-                    strategy_reason = (
-                        "LONG: macro + daily bias + pullback zone + "
-                        "15M confirmation (CHoCH/BOS, liquidity sweep, 1H FVG/OB)"
+                    reason_txt = (
+                        f"PRE-MOVE ({pa_info['entry_mode']}): "
+                        f"Acc={pa_info['accumulation']}, Comp={pa_info['compression']}, "
+                        f"Struct={pa_info['struct_tag']}, 15M={m15_info['reason']}"
                     )
                     decimals = (
                         10
@@ -1082,59 +843,51 @@ class StrategyEngine:
                             round(plan["tp3"], decimals),
                         ],
                         total_score,
-                        m15_info.get("rsi", w_info["rsi"]),
-                        atr_display,
-                        strategy_reason,
+                        m15_info["rsi_15m"],
+                        atr_val,
+                        reason_txt,
                         {
-                            "strategy_name": "LONG_ZONE_PULLBACK",
+                            "strategy_name": "MULTI_MARKET_PRE_MOVE",
                             "quality": quality,
-                            "trade_style": "LONG_ZONE_PULLBACK",
-                            "regime": "BULLISH_MACRO",
-                            "adx": round(w_info["adx"], 1),
+                            "regime": regime,
+                            "entry_mode": pa_info["entry_mode"],
+                            "tf_1d": d_tf["bias"],
+                            "tf_4h": h4_tf["bias"],
+                            "tf_1h": h1_tf["bias"],
+                            "tf_15m": m15_tf["bias"],
+                            "rvol": vol_info["rvol"],
+                            "volume_label": vol_info["label"],
+                            "support": round(levels["support"], decimals),
+                            "resistance": round(levels["tp1_res"], decimals),
+                            "liquidity_pool": round(levels["liquidity_pool"], decimals),
+                            "tp1_rr": plan["tp1_rr"],
                             "tp2_rr": plan["tp2_rr"],
-                            "main_stop_loss": round(plan["main_stop_loss"], decimals),
-                            "wide_stop_loss": round(plan["wide_stop_loss"], decimals),
-                            "poc": round(poc_val, decimals),
-                            "distance_risk_pct": plan["distance_risk_pct"],
+                            "tp3_rr": plan["tp3_rr"],
+                            "risk_pct": plan["risk_pct"],
+                            "risk_amount": plan["risk_amount"],
+                            "position_size_units": plan["position_size_units"],
                             "anti_chase": True,
                             "closed_confirmation": True,
                             "signal_only": True,
-                            "key_support": round(levels["key_support"], decimals),
-                            "deep_support": round(levels["deep_support"], decimals),
-                            "resistance_low": round(levels["resistance_low"], decimals),
-                            "resistance_high": round(levels["resistance_high"], decimals),
-                            "timeframes": "1W + 1M + 1D + 1H + 15m (LONG ONLY)",
-                            "risk_pct": plan["risk_pct"],
-                            "zone_status": plan["zone_status"],
-                            "asset_type": asset_type,
-                            "1m_summary": m_info["reason"],
-                            "1w_summary": f"{w_info['reason']}، {vol_tag}",
-                            "1d_summary": f"{d_info['reason']}، {btc_tag}",
-                            "15m_summary": m15_info["reason"],
+                            "1m_summary": diag_long["1m"],
+                            "1w_summary": diag_long["1w"],
+                            "1d_summary": diag_long["1d"],
+                            "15m_summary": diag_long["15m"],
                         },
                     )
                     return "LONG", ref_price, signal
-
-            extra_reasons = []
-            if not macro_ok:
-                extra_reasons.append("macro_ok=False")
-            if not m15_info["ok"]:
-                extra_reasons.append(f"15M: {m15_info['reason']}")
-            elif not d_info["ok"]:
-                extra_reasons.append(f"1D: {d_info['reason']}")
-            extra_note = f" ({' | '.join(extra_reasons)})" if extra_reasons else ""
 
             return (
                 "NEUTRAL",
                 0.0,
                 self._make_neutral(
-                    f"NO TRADE → LONG(zone): score={total_score}/{effective_min_score}{extra_note}",
+                    f"WAIT — NO TRADE: score={total_score}/{eff_min} ({regime})",
                     total_score,
-                    float(self.calculate_rsi(w1_closed["close"]).iloc[-1]),
-                    atr_display,
+                    m15_info["rsi_15m"],
+                    atr_val,
                     {
                         "diagnostics": {"LONG": diag_long},
-                        "best_candidate": f"LONG(zone) ({total_score}/{effective_min_score})",
+                        "best_candidate": f"PRE-MOVE ({total_score}/{eff_min})",
                     },
                 ),
             )
