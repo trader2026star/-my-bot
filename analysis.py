@@ -52,7 +52,7 @@ class StrategyEngine:
     """LONG_ZONE_PULLBACK engine:
     - Macro & Daily bullish bias (1M / 1W / 1D)
     - Anti-Chase pullback entry zone below or at current price
-    - Fresh 1H Bullish FVG + 15m Liquidity Sweep + 15m closed candle confirmation
+    - 1H Bullish FVG + Bullish Order Block + 15m Liquidity Sweep + 15m CHoCH/BOS confirmation
     - Main SL, Wide SL, TP1/TP2/TP3, RSI, ATR, PoC, and post-TP momentum guard
     """
 
@@ -200,7 +200,8 @@ class StrategyEngine:
                 subsequent_lows = lows[i + 1 :] if (i + 1) < len(sub) else np.array([])
                 mitigated = (
                     len(subsequent_lows) > 0
-                    and float(np.min(subsequent_lows)) <= gap_low + (gap_high - gap_low) * 0.25
+                    and float(np.min(subsequent_lows))
+                    <= gap_low + (gap_high - gap_low) * 0.25
                 )
                 if mitigated:
                     continue
@@ -211,6 +212,42 @@ class StrategyEngine:
                     "high": float(gap_high),
                     "near": bool(near_zone),
                 }
+        return {"found": False, "low": None, "high": None, "near": False}
+
+    def _detect_1h_order_block(self, df_1h, price):
+        """Detects a recent bullish Order Block (last bearish candle before a bullish impulse)."""
+        closed_1h = self._closed_slice(df_1h, keep_min_bars=6)
+        if closed_1h is None or len(closed_1h) < 6:
+            return {"found": False, "low": None, "high": None, "near": False}
+        sub = closed_1h.tail(36).reset_index(drop=True)
+        opens = sub["open"].to_numpy(dtype=float)
+        highs = sub["high"].to_numpy(dtype=float)
+        lows = sub["low"].to_numpy(dtype=float)
+        closes = sub["close"].to_numpy(dtype=float)
+
+        for i in range(len(sub) - 2, 0, -1):
+            is_bearish = closes[i] < opens[i]
+            if not is_bearish:
+                continue
+            impulse_window = closes[i + 1 : min(len(sub), i + 4)]
+            if len(impulse_window) == 0:
+                continue
+            broke_ob_high = float(np.max(impulse_window)) > highs[i]
+            if not broke_ob_high:
+                continue
+            later_lows = lows[i + 2 :] if (i + 2) < len(sub) else np.array([])
+            invalidated = len(later_lows) > 0 and float(np.min(later_lows)) < lows[i]
+            if invalidated:
+                continue
+            ob_low = float(lows[i])
+            ob_high = float(highs[i])
+            near_ob = (ob_low * 0.985) <= price <= (ob_high * 1.03)
+            return {
+                "found": True,
+                "low": ob_low,
+                "high": ob_high,
+                "near": bool(near_ob),
+            }
         return {"found": False, "low": None, "high": None, "near": False}
 
     def _detect_liquidity_sweep_15m(self, df_15m):
@@ -225,6 +262,24 @@ class StrategyEngine:
         last_close = float(closes[-1])
         swept = (last_low < recent_swing_low) and (last_close > recent_swing_low)
         return {"swept": bool(swept), "sweep_low": last_low if swept else None}
+
+    def _detect_15m_choch_bos(self, df_15m):
+        """Detects bullish CHoCH or BOS on closed 15m candles (close breaking recent swing high)."""
+        closed_15m = self._closed_slice(df_15m, keep_min_bars=14)
+        if closed_15m is None or len(closed_15m) < 14:
+            return {"confirmed": False, "tag": "NONE"}
+        highs, lows = self._swings(closed_15m.tail(36).reset_index(drop=True), left=2, right=2)
+        if len(highs) < 1:
+            return {"confirmed": False, "tag": "NONE"}
+        last_swing_high = float(highs[-1][1])
+        last_close = float(closed_15m["close"].iloc[-1])
+        prev_close = float(closed_15m["close"].iloc[-2]) if len(closed_15m) > 1 else last_close
+
+        if last_close > last_swing_high and prev_close <= last_swing_high:
+            if len(lows) >= 2 and lows[-1][1] > lows[-2][1]:
+                return {"confirmed": True, "tag": "15m BOS"}
+            return {"confirmed": True, "tag": "15m CHoCH"}
+        return {"confirmed": False, "tag": "NONE"}
 
     def prepare_dataframe(self, candles):
         if candles is None or len(candles) == 0:
@@ -462,7 +517,7 @@ class StrategyEngine:
         }
 
     def _micro_15m_timing(self, df_15m, df_1h=None):
-        """Closed-candle 15m timing + liquidity sweep + 1H FVG check."""
+        """Closed-candle 15m timing + CHoCH/BOS + liquidity sweep + 1H FVG & OB check."""
         if df_15m is None or len(df_15m) < 25:
             return {
                 "ok": True,
@@ -471,7 +526,9 @@ class StrategyEngine:
                 "atr_15m": 0.0,
                 "closed_confirmed": True,
                 "sweep_ok": False,
+                "struct_15m": {"confirmed": False, "tag": "NONE"},
                 "fvg_1h": {"found": False, "low": None, "high": None, "near": False},
+                "ob_1h": {"found": False, "low": None, "high": None, "near": False},
                 "reason": "15m N/A",
             }
         closed_15m = self._closed_slice(df_15m, keep_min_bars=20)
@@ -483,7 +540,9 @@ class StrategyEngine:
                 "atr_15m": 0.0,
                 "closed_confirmed": True,
                 "sweep_ok": False,
+                "struct_15m": {"confirmed": False, "tag": "NONE"},
                 "fvg_1h": {"found": False, "low": None, "high": None, "near": False},
+                "ob_1h": {"found": False, "low": None, "high": None, "near": False},
                 "reason": "15m short",
             }
 
@@ -515,7 +574,9 @@ class StrategyEngine:
         rebound_turning_up = (rsi_15m > rsi_prev) or bullish_15m
 
         sweep_info = self._detect_liquidity_sweep_15m(df_15m)
+        struct_15m = self._detect_15m_choch_bos(df_15m)
         fvg_1h = self._detect_1h_fvg(df_1h, close)
+        ob_1h = self._detect_1h_order_block(df_1h, close)
 
         score = 0
         reasons = []
@@ -538,6 +599,10 @@ class StrategyEngine:
             score -= 5
             reasons.append("15m Still Pulling/Flat")
 
+        if struct_15m["confirmed"]:
+            score += 5
+            reasons.append(struct_15m["tag"])
+
         if sweep_info["swept"]:
             score += 5
             reasons.append("liquidity sweep")
@@ -545,6 +610,10 @@ class StrategyEngine:
         if fvg_1h["found"]:
             score += 4 if fvg_1h["near"] else 2
             reasons.append("1H FVG")
+
+        if ob_1h["found"]:
+            score += 4 if ob_1h["near"] else 2
+            reasons.append("1H OB")
 
         ok = (not wave_exhausted) and rebound_turning_up
         return {
@@ -554,7 +623,9 @@ class StrategyEngine:
             "atr_15m": atr_15m,
             "closed_confirmed": bool(ok),
             "sweep_ok": bool(sweep_info["swept"]),
+            "struct_15m": struct_15m,
             "fvg_1h": fvg_1h,
+            "ob_1h": ob_1h,
             "reason": "، ".join(reasons),
         }
 
@@ -629,7 +700,14 @@ class StrategyEngine:
             }
 
     def _build_long_plan(
-        self, entry_price, atr_w, atr_15m, levels, fvg_1h=None, poc_val=None
+        self,
+        entry_price,
+        atr_w,
+        atr_15m,
+        levels,
+        fvg_1h=None,
+        ob_1h=None,
+        poc_val=None,
     ):
         """Builds a strict pullback zone below or at current price, main SL, wide SL, and TPs."""
         if entry_price <= 0 or atr_w <= 0:
@@ -648,12 +726,14 @@ class StrategyEngine:
             ),
         )
 
-        if fvg_1h and fvg_1h.get("found") and fvg_1h.get("near"):
-            fvg_l = float(fvg_1h.get("low") or 0.0)
-            fvg_h = float(fvg_1h.get("high") or 0.0)
-            if 0 < fvg_l < fvg_h < entry_price * 0.998:
-                raw_low = min(raw_low, fvg_l) if (entry_price - fvg_l) / entry_price <= 0.06 else raw_low
-                raw_high = min(max(raw_high, fvg_h), entry_price * 0.995)
+        for zone in (ob_1h, fvg_1h):
+            if zone and zone.get("found") and zone.get("near"):
+                z_low = float(zone.get("low") or 0.0)
+                z_high = float(zone.get("high") or 0.0)
+                if 0 < z_low < z_high < entry_price * 0.998:
+                    if (entry_price - z_low) / entry_price <= 0.06:
+                        raw_low = min(raw_low, z_low)
+                    raw_high = min(max(raw_high, z_high), entry_price * 0.995)
 
         if poc_val is not None and float(poc_val) > 0:
             poc_f = float(poc_val)
@@ -957,6 +1037,7 @@ class StrategyEngine:
                     atr_15m,
                     levels,
                     fvg_1h=m15_info.get("fvg_1h"),
+                    ob_1h=m15_info.get("ob_1h"),
                     poc_val=poc_val,
                 )
                 if plan and (
@@ -975,7 +1056,7 @@ class StrategyEngine:
                     )
                     strategy_reason = (
                         "LONG: macro + daily bias + pullback zone + "
-                        "15M confirmation (liquidity sweep, 1H FVG)"
+                        "15M confirmation (CHoCH/BOS, liquidity sweep, 1H FVG/OB)"
                     )
                     decimals = (
                         10
