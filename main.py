@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import uuid
 import warnings
 import threading
 import logging
@@ -43,6 +44,17 @@ bingx = ccxt.bingx(
     }
 )
 
+_http_session = requests.Session()
+_http_session.headers.update(
+    {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        )
+    }
+)
+
 BASE_MIN_SCORE = 75
 engine = StrategyEngine(capital=10000.0, risk_per_trade=0.01, min_score=BASE_MIN_SCORE)
 
@@ -62,10 +74,12 @@ scan_stats = {
 _seen_updates = deque(maxlen=500)
 _seen_lock = threading.Lock()
 _all_markets_cache = []
-_markets_cache_time = 0
+_markets_cache_time = 0.0
 _sent_signals_cache = {}
 _active_pos_cache = {"items": [], "ts": 0.0}
 _btc_regime_cache = {"bullish": True, "ts": 0.0}
+_ohlcv_cache = {}
+OHLCV_CACHE_TTL_SECONDS = 300
 
 SIGNAL_COOLDOWN_SECONDS = 86400 * 3
 MAX_SAME_DIRECTION_PER_SCAN = 5
@@ -169,6 +183,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
             else max(e_low, e_high)
         )
         now_ts = time.time()
+        sig_id = str(signal.get("signal_id") or uuid.uuid4().hex[:16])
         db_query(
             """
             INSERT OR REPLACE INTO tracked_positions
@@ -176,7 +191,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
             VALUES (?, ?, ?, 'LONG', ?, ?, ?, ?, ?, 'NEW', ?, ?)
             """,
             (
-                signal.get("signal_id"),
+                sig_id,
                 symbol_raw,
                 resolved,
                 entry_mid,
@@ -317,17 +332,6 @@ def _fetch_yfinance_ohlcv(ticker, timeframe):
             return None
         period, interval = cfg
 
-        session = requests.Session()
-        session.headers.update(
-            {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/124.0.0.0 Safari/537.36"
-                )
-            }
-        )
-
         df = None
         try:
             df = yf.download(
@@ -337,13 +341,13 @@ def _fetch_yfinance_ohlcv(ticker, timeframe):
                 progress=False,
                 auto_adjust=False,
                 threads=False,
-                session=session,
+                session=_http_session,
             )
         except Exception:
             df = None
 
         if df is None or df.empty:
-            t_obj = yf.Ticker(ticker, session=session)
+            t_obj = yf.Ticker(ticker, session=_http_session)
             df = t_obj.history(period=period, interval=interval, auto_adjust=False)
 
         if df is None or df.empty:
@@ -378,17 +382,47 @@ def _fetch_yfinance_ohlcv(ticker, timeframe):
         return None
 
 
-def fetch_ohlcv(symbol_raw, timeframe, limit=120):
+def _get_cached_ohlcv(cache_key, ttl_seconds=OHLCV_CACHE_TTL_SECONDS):
+    now_ts = time.time()
+    with cache_lock:
+        entry = _ohlcv_cache.get(cache_key)
+        if entry and (now_ts - entry["ts"]) <= ttl_seconds:
+            return entry["data"]
+    return None
+
+
+def _set_cached_ohlcv(cache_key, data):
+    now_ts = time.time()
+    with cache_lock:
+        if len(_ohlcv_cache) > 600:
+            oldest_keys = sorted(
+                _ohlcv_cache.keys(), key=lambda k: _ohlcv_cache[k]["ts"]
+            )[:150]
+            for k in oldest_keys:
+                _ohlcv_cache.pop(k, None)
+        _ohlcv_cache[cache_key] = {"data": data, "ts": now_ts}
+
+
+def fetch_ohlcv(symbol_raw, timeframe, limit=120, use_cache=True):
     try:
         sym = clean_symbol_input(symbol_raw)
         if not sym:
             return None, None, "unknown"
 
+        cache_key = f"{sym}:{timeframe}:{limit}"
+        if use_cache:
+            cached = _get_cached_ohlcv(cache_key)
+            if cached is not None:
+                return cached
+
         if sym in ("XAU", "XAUUSD", "GOLD"):
             for g_ticker in ("XAUUSD=X", "GC=F"):
                 bars = _fetch_yfinance_ohlcv(g_ticker, timeframe)
                 if bars:
-                    return "XAUUSD", bars, "forex"
+                    res = ("XAUUSD", bars, "forex")
+                    if use_cache:
+                        _set_cached_ohlcv(cache_key, res)
+                    return res
             return None, None, "unknown"
 
         forex_aliases = {
@@ -401,12 +435,18 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=120):
             ticker = forex_aliases.get(sym, sym)
             bars = _fetch_yfinance_ohlcv(ticker, timeframe)
             if bars:
-                return ticker.replace("=X", ""), bars, "forex"
+                res = (ticker.replace("=X", ""), bars, "forex")
+                if use_cache:
+                    _set_cached_ohlcv(cache_key, res)
+                return res
 
         if sym in US_STOCKS_AND_ETFS:
             bars = _fetch_yfinance_ohlcv(sym, timeframe)
             if bars:
-                return sym, bars, "stock"
+                res = (sym, bars, "stock")
+                if use_cache:
+                    _set_cached_ohlcv(cache_key, res)
+                return res
 
         is_crypto_pair = ("/" in sym) or (":USDT" in sym)
         base = sym.split(":")[0].split("/")[0]
@@ -417,16 +457,22 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=120):
             try:
                 bars = ex_call(bingx.fetch_ohlcv, c_sym, timeframe=timeframe, limit=limit)
                 if bars and len(bars) >= min_bars:
-                    return c_sym, bars, "crypto"
+                    res = (c_sym, bars, "crypto")
+                    if use_cache:
+                        _set_cached_ohlcv(cache_key, res)
+                    return res
             except Exception as exc:
                 logger.debug("BingX OHLCV %s %s: %s", c_sym, timeframe, exc)
-            time.sleep(0.04)
+            time.sleep(0.03)
 
         if is_crypto_pair:
             return None, None, "unknown"
         bars = _fetch_yfinance_ohlcv(sym, timeframe)
         if bars:
-            return sym, bars, "stock"
+            res = (sym, bars, "stock")
+            if use_cache:
+                _set_cached_ohlcv(cache_key, res)
+            return res
     except Exception as exc:
         logger.debug("Safe fetch_ohlcv warning for %s: %s", symbol_raw, exc)
     return None, None, "unknown"
@@ -452,7 +498,7 @@ def tg_send(message, chat_id=None):
     clean_msg = _sanitize_for_telegram(message)
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     try:
-        response = requests.post(
+        response = _http_session.post(
             url,
             json={
                 "chat_id": target,
@@ -474,7 +520,7 @@ def tg_send(message, chat_id=None):
                 .replace("&lt;", "<")
                 .replace("&gt;", ">")
             )
-            fallback = requests.post(
+            fallback = _http_session.post(
                 url,
                 json={
                     "chat_id": target,
@@ -514,7 +560,7 @@ def configure_webhook():
         return
     try:
         url = f"{WEBHOOK_URL}/tg-webhook"
-        r = requests.post(
+        r = _http_session.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook",
             json={"url": url, "drop_pending_updates": False},
             timeout=15,
@@ -530,14 +576,16 @@ def get_btc_bullish_status(force=False):
         if not force and (now_ts - _btc_regime_cache["ts"]) < 900:
             return bool(_btc_regime_cache["bullish"])
     try:
-        _, w1, _ = fetch_ohlcv("BTC/USDT:USDT", "1w", 80)
-        _, mn1, _ = fetch_ohlcv("BTC/USDT:USDT", "1m", 48)
+        _, w1, _ = fetch_ohlcv("BTC/USDT:USDT", "1w", 80, use_cache=not force)
+        _, mn1, _ = fetch_ohlcv("BTC/USDT:USDT", "1m", 48, use_cache=not force)
         if not w1 or len(w1) < 6:
             return True
-        df_w = engine.prepare_dataframe(w1)
-        df_m = engine.prepare_dataframe(mn1)
+        df_w = engine._closed_slice(engine.prepare_dataframe(w1), keep_min_bars=5)
+        df_m = engine._closed_slice(engine.prepare_dataframe(mn1), keep_min_bars=4)
         m_l = engine._macro_long_structure(df_m, "1M")
-        w_l = engine._macro_long_structure(df_w, "1W", boost_without_monthly=len(df_m) < 5)
+        w_l = engine._macro_long_structure(
+            df_w, "1W", boost_without_monthly=len(df_m) < 5
+        )
         is_bull = bool(w_l["ok"] and (m_l["ok"] or len(df_m) < 5))
         with cache_lock:
             _btc_regime_cache["bullish"] = is_bull
@@ -553,14 +601,16 @@ def get_macro_long_regime(force=False):
     lines = []
 
     for sym in leaders:
-        resolved, w1, _ = fetch_ohlcv(sym, "1w", 80)
-        _, mn1, _ = fetch_ohlcv(sym, "1m", 48)
+        resolved, w1, _ = fetch_ohlcv(sym, "1w", 80, use_cache=not force)
+        _, mn1, _ = fetch_ohlcv(sym, "1m", 48, use_cache=not force)
         if not resolved or not w1 or len(w1) < 6:
             continue
-        df_w = engine.prepare_dataframe(w1)
-        df_m = engine.prepare_dataframe(mn1)
+        df_w = engine._closed_slice(engine.prepare_dataframe(w1), keep_min_bars=5)
+        df_m = engine._closed_slice(engine.prepare_dataframe(mn1), keep_min_bars=4)
         m_l = engine._macro_long_structure(df_m, "1M")
-        w_l = engine._macro_long_structure(df_w, "1W", boost_without_monthly=len(df_m) < 5)
+        w_l = engine._macro_long_structure(
+            df_w, "1W", boost_without_monthly=len(df_m) < 5
+        )
         base_name = resolved.split("/")[0]
         if w_l["ok"] and (m_l["ok"] or len(df_m) < 5):
             ready_count += 1
@@ -569,7 +619,11 @@ def get_macro_long_regime(force=False):
             lines.append(f"⚪ {base_name} (1W/1M): غير مكتمل للشراء حالياً")
 
     title = "🟢 رادار استراتيجية LONG_ZONE_PULLBACK (LONG ONLY)"
-    summary = f"{title}\n" + "\n".join(lines) if lines else f"{title}\nبيانات القيادات غير كافية"
+    summary = (
+        f"{title}\n" + "\n".join(lines)
+        if lines
+        else f"{title}\nبيانات القيادات غير كافية"
+    )
     return {"summary": summary, "ready_count": ready_count}
 
 
@@ -619,8 +673,8 @@ def monitor_tracked_positions(chat_id=None):
         return
     for pos in positions:
         try:
-            _, m15, _ = fetch_ohlcv(pos["symbol_raw"], "15m", 40)
-            _, daily, _ = fetch_ohlcv(pos["symbol_raw"], "1d", 40)
+            _, m15, _ = fetch_ohlcv(pos["symbol_raw"], "15m", 40, use_cache=False)
+            _, daily, _ = fetch_ohlcv(pos["symbol_raw"], "1d", 40, use_cache=False)
             if m15:
                 current_price = float(m15[-1][4])
             elif daily:
@@ -677,7 +731,8 @@ def analyze_symbol(
     symbol_raw, chat_id=None, manual=False, direction_counts=None, btc_bullish=None
 ):
     try:
-        resolved, w1, asset_type = fetch_ohlcv(symbol_raw, "1w", 120)
+        use_cache = not manual
+        resolved, w1, asset_type = fetch_ohlcv(symbol_raw, "1w", 120, use_cache=use_cache)
         if not resolved or not w1 or len(w1) < 6:
             if manual:
                 tg_send(
@@ -686,10 +741,10 @@ def analyze_symbol(
                 )
             return False, None
 
-        _, mn1, _ = fetch_ohlcv(symbol_raw, "1m", 60)
-        _, daily, _ = fetch_ohlcv(symbol_raw, "1d", 60)
-        _, h1, _ = fetch_ohlcv(symbol_raw, "1h", 120)
-        _, m15, _ = fetch_ohlcv(symbol_raw, "15m", 120)
+        _, mn1, _ = fetch_ohlcv(symbol_raw, "1m", 60, use_cache=use_cache)
+        _, daily, _ = fetch_ohlcv(symbol_raw, "1d", 60, use_cache=use_cache)
+        _, h1, _ = fetch_ohlcv(symbol_raw, "1h", 120, use_cache=use_cache)
+        _, m15, _ = fetch_ohlcv(symbol_raw, "15m", 120, use_cache=use_cache)
 
         if manual:
             active_pos = _find_active_position(resolved)
@@ -859,7 +914,9 @@ def analyze_symbol(
 def run_full_scan(chat_id=None):
     if not scan_lock.acquire(blocking=False):
         if chat_id:
-            tg_send("⏳ يوجد فحص شراء (LONG_ZONE_PULLBACK) قيد التشغيل حاليًا.", chat_id)
+            tg_send(
+                "⏳ يوجد فحص شراء (LONG_ZONE_PULLBACK) قيد التشغيل حاليًا.", chat_id
+            )
         return
     try:
         monitor_tracked_positions(chat_id=chat_id)
@@ -888,7 +945,7 @@ def run_full_scan(chat_id=None):
             except Exception as exc:
                 _inc_stat("errors", 1)
                 logger.debug("Scan skip %s: %s", sym, exc)
-            time.sleep(0.12)
+            time.sleep(0.08)
 
         with stats_lock:
             stats_snap = dict(scan_stats)
@@ -921,7 +978,9 @@ def background_auto_scheduler():
                 run_full_scan()
                 logger.info("LONG_ZONE_PULLBACK scheduler finished cycle")
             else:
-                logger.warning("LONG_ZONE_PULLBACK scheduler skipped: TELEGRAM_CHAT_ID is empty")
+                logger.warning(
+                    "LONG_ZONE_PULLBACK scheduler skipped: TELEGRAM_CHAT_ID is empty"
+                )
         except Exception as exc:
             logger.exception("Scheduler error: %s", exc)
         time.sleep(SCAN_INTERVAL_SECONDS)
