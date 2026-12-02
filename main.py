@@ -55,7 +55,7 @@ _http_session.headers.update(
     }
 )
 
-BASE_MIN_SCORE = 75
+BASE_MIN_SCORE = 72
 engine = StrategyEngine(capital=10000.0, risk_per_trade=0.01, min_score=BASE_MIN_SCORE)
 
 db_lock = threading.RLock()
@@ -81,9 +81,11 @@ _btc_regime_cache = {"bullish": True, "ts": 0.0}
 _ohlcv_cache = {}
 OHLCV_CACHE_TTL_SECONDS = 300
 
-SIGNAL_COOLDOWN_SECONDS = 86400 * 3
-MAX_SAME_DIRECTION_PER_SCAN = 5
-MAX_TRACKED_POSITIONS = 15
+SIGNAL_COOLDOWN_SECONDS = 43200  # 12 hours
+MAX_SAME_DIRECTION_PER_SCAN = 10
+MAX_STOCKS_PER_SCAN = 4
+MAX_CRYPTO_PER_SCAN = 6
+MAX_TRACKED_POSITIONS = 20
 POSITION_TTL_SECONDS = 86400 * 30
 SCAN_INTERVAL_SECONDS = 21600
 
@@ -103,6 +105,10 @@ US_STOCKS_AND_ETFS = [
     "AMD",
     "DIA",
     "IWM",
+    "SMH",
+    "COIN",
+    "PLTR",
+    "MARA",
 ]
 FOREX_AND_METALS = [
     "GC=F",
@@ -127,15 +133,24 @@ INDICES_TICKERS = [
     "^FCHI",
 ]
 PRIORITY_SYMBOLS = [
+    "SOXS",
+    "SOXL",
+    "SPY",
+    "QQQ",
+    "SQQQ",
+    "TQQQ",
+    "NVDA",
+    "TSLA",
     "BTC/USDT:USDT",
     "ETH/USDT:USDT",
     "SOL/USDT:USDT",
     "BNB/USDT:USDT",
     "XRP/USDT:USDT",
+    "SUI/USDT:USDT",
+    "LINK/USDT:USDT",
+    "AAVE/USDT:USDT",
     "GC=F",
     "EURUSD=X",
-    "SPY",
-    "QQQ",
     "^GSPC",
     "^IXIC",
 ]
@@ -322,9 +337,10 @@ def get_full_market_universe():
             set(crypto + US_STOCKS_AND_ETFS + FOREX_AND_METALS + INDICES_TICKERS)
         )
         ordered = _prioritize_universe(merged) or [
+            "SOXS",
+            "SPY",
             "BTC/USDT:USDT",
             "ETH/USDT:USDT",
-            "SPY",
             "GC=F",
         ]
         with cache_lock:
@@ -333,7 +349,7 @@ def get_full_market_universe():
         return ordered
     except Exception as exc:
         logger.error("Market universe error: %s", exc)
-        return ["BTC/USDT:USDT", "ETH/USDT:USDT", "SPY", "GC=F"]
+        return ["SOXS", "SPY", "BTC/USDT:USDT", "ETH/USDT:USDT", "GC=F"]
 
 
 def clean_symbol_input(raw):
@@ -670,7 +686,7 @@ def get_btc_bullish_status(force=False):
             if h4
             else {"bias": "BULLISH"}
         )
-        is_bull = bool(d_bias["bias"] != "BEARISH" and h4_bias["bias"] != "BEARISH")
+        is_bull = bool(d_bias["bias"] != "BEARISH" or h4_bias["bias"] == "BULLISH")
         with cache_lock:
             _btc_regime_cache["bullish"] = is_bull
             _btc_regime_cache["ts"] = now_ts
@@ -886,11 +902,13 @@ def analyze_symbol(
             if not manual:
                 if _is_duplicate_active_position(resolved):
                     return False, signal
-                if (
-                    direction_counts is not None
-                    and direction_counts.get("LONG", 0) >= MAX_SAME_DIRECTION_PER_SCAN
-                ):
-                    return False, signal
+                if direction_counts is not None:
+                    if direction_counts.get("TOTAL", 0) >= MAX_SAME_DIRECTION_PER_SCAN:
+                        return False, signal
+                    if asset_type == "crypto" and direction_counts.get("CRYPTO", 0) >= MAX_CRYPTO_PER_SCAN:
+                        return False, signal
+                    if asset_type in ("stock", "forex", "index") and direction_counts.get("EQUITY_FX", 0) >= MAX_STOCKS_PER_SCAN:
+                        return False, signal
 
             key = resolved.split("/")[0]
             now_ts = time.time()
@@ -967,7 +985,11 @@ def analyze_symbol(
                     _sent_signals_cache[key] = now_ts
                 save_tracked_position(signal, symbol_raw, resolved)
                 if not manual and direction_counts is not None:
-                    direction_counts["LONG"] = direction_counts.get("LONG", 0) + 1
+                    direction_counts["TOTAL"] = direction_counts.get("TOTAL", 0) + 1
+                    if asset_type == "crypto":
+                        direction_counts["CRYPTO"] = direction_counts.get("CRYPTO", 0) + 1
+                    else:
+                        direction_counts["EQUITY_FX"] = direction_counts.get("EQUITY_FX", 0) + 1
             return sent, signal
 
         if manual:
@@ -1019,7 +1041,7 @@ def run_full_scan(chat_id=None):
             )
         symbols = get_full_market_universe()
         found = 0
-        direction_counts = {"LONG": 0}
+        direction_counts = {"TOTAL": 0, "CRYPTO": 0, "EQUITY_FX": 0}
         for sym in symbols:
             try:
                 ok, _ = analyze_symbol(
@@ -1077,7 +1099,7 @@ HELP_TEXT = (
     "🔥 MULTI-MARKET PRE-MOVE SCANNER\n━━━━━━━━━━━━━━━━━━\n\n"
     "🎯 الهدف: رصد التجميع / الانضغاط / الاختراق وإعادة الاختبار قبل الـ Pump\n"
     "🧭 الأسواق: Crypto + Forex + Stocks/ETFs + Indices\n"
-    "📌 أرسل BTC أو ETH أو EURUSD أو SPY أو ^GSPC أو أي رمز مدعوم\n"
+    "📌 أرسل BTC أو ETH أو SOXS أو SPY أو EURUSD أو ^GSPC\n"
     "🔍 أرسل /scan لفحص الأسواق ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لملخص حالة السوق للقيادات.\n"
     "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
