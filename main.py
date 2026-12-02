@@ -19,7 +19,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logging.getLogger("yfinance").setLevel(logging.ERROR)
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 logger = logging.getLogger("MainBot")
 app = Flask(__name__)
 
@@ -105,7 +105,7 @@ US_STOCKS_AND_ETFS = [
     "IWM",
 ]
 FOREX_AND_METALS = [
-    "XAUUSD=X",
+    "GC=F",
     "EURUSD=X",
     "GBPUSD=X",
     "USDJPY=X",
@@ -132,7 +132,7 @@ PRIORITY_SYMBOLS = [
     "SOL/USDT:USDT",
     "BNB/USDT:USDT",
     "XRP/USDT:USDT",
-    "XAUUSD=X",
+    "GC=F",
     "EURUSD=X",
     "SPY",
     "QQQ",
@@ -325,7 +325,7 @@ def get_full_market_universe():
             "BTC/USDT:USDT",
             "ETH/USDT:USDT",
             "SPY",
-            "XAUUSD=X",
+            "GC=F",
         ]
         with cache_lock:
             _all_markets_cache = ordered
@@ -333,7 +333,7 @@ def get_full_market_universe():
         return ordered
     except Exception as exc:
         logger.error("Market universe error: %s", exc)
-        return ["BTC/USDT:USDT", "ETH/USDT:USDT", "SPY", "XAUUSD=X"]
+        return ["BTC/USDT:USDT", "ETH/USDT:USDT", "SPY", "GC=F"]
 
 
 def clean_symbol_input(raw):
@@ -405,7 +405,6 @@ def _fetch_yfinance_ohlcv(ticker, timeframe):
                 continue
 
         if timeframe == "4h" and len(bars) >= 4:
-            # Resample 1h bars into 4h blocks
             res = []
             for i in range(0, len(bars) - 3, 4):
                 chunk = bars[i : i + 4]
@@ -486,8 +485,8 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=120, use_cache=True):
                 return res
             return None, None, "unknown"
 
-        if sym in ("XAU", "XAUUSD", "GOLD"):
-            for g_ticker in ("XAUUSD=X", "GC=F"):
+        if sym in ("XAU", "XAUUSD", "GOLD", "GC=F"):
+            for g_ticker in ("GC=F", "XAUUSD=X"):
                 bars = _fetch_yfinance_ohlcv(g_ticker, timeframe)
                 if bars:
                     res = ("XAUUSD", bars, "forex")
