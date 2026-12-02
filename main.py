@@ -55,7 +55,8 @@ _http_session.headers.update(
     }
 )
 
-BASE_MIN_SCORE = 72
+BASE_MIN_SCORE = 75
+MAX_ALLOWED_RISK_PCT = 2.5
 engine = StrategyEngine(capital=10000.0, risk_per_trade=0.01, min_score=BASE_MIN_SCORE)
 
 db_lock = threading.RLock()
@@ -167,6 +168,116 @@ def _is_excluded_crypto(symbol):
     if base.startswith("NC") and any(base.endswith(s) for s in EXCLUDED_CRYPTO_SUFFIXES):
         return True
     return False
+
+
+def _evaluate_high_volume_candle(candles, current_price):
+    """
+    يرصد شمعة فوليوم عالٍ (مقارنة بمتوسط 20 شمعة) ويحسب منطقتها (Close -> High)
+    ويتحقق من ذيل الرفض العلوي ("النيزك") والثبات فوق المنطقة.
+    """
+    default_out = {
+        "has_hv": False,
+        "hv_ratio": 0.0,
+        "zone_low": 0.0,
+        "zone_high": 0.0,
+        "status": "NO_HV",
+        "note": "لا توجد شمعة فوليوم بارزة حالياً",
+        "wick_rejection": False,
+    }
+    try:
+        if not candles or len(candles) < 22:
+            return default_out
+        recent_20 = candles[-21:-1]
+        vols = [float(b[5] or 0.0) for b in recent_20 if float(b[5] or 0.0) > 0]
+        if not vols:
+            return default_out
+        avg_vol_20 = sum(vols) / len(vols)
+        if avg_vol_20 <= 0:
+            return default_out
+
+        # نبحث في آخر 6 شمعات عن أقوى شمعة فوليوم (>= 1.8x متوسط 20 شمعة)
+        best_idx = None
+        best_ratio = 0.0
+        for idx in range(max(20, len(candles) - 6), len(candles)):
+            v = float(candles[idx][5] or 0.0)
+            ratio = v / avg_vol_20
+            if ratio >= 1.8 and ratio > best_ratio:
+                best_ratio = ratio
+                best_idx = idx
+
+        if best_idx is None:
+            return default_out
+
+        hv_bar = candles[best_idx]
+        hv_open = float(hv_bar[1])
+        hv_high = float(hv_bar[2])
+        hv_low = float(hv_bar[3])
+        hv_close = float(hv_bar[4])
+
+        zone_low = min(hv_close, hv_high)
+        zone_high = max(hv_close, hv_high)
+        total_range = max(hv_high - hv_low, 1e-12)
+        body_size = abs(hv_close - hv_open)
+        upper_wick = max(0.0, hv_high - max(hv_open, hv_close))
+
+        # ذيل علوي طويل ("النيزك") يشير لرفض الأسعار في القمة
+        wick_rejection = bool(
+            (upper_wick / total_range >= 0.45 and upper_wick > body_size * 1.2)
+            or (hv_close < hv_open and upper_wick / total_range >= 0.35)
+        )
+
+        curr = float(current_price or hv_close)
+        if wick_rejection and curr < zone_high:
+            status = "UPPER_WICK_REJECTION"
+            note = f"ذيل رفض علوي على فوليوم {best_ratio:.2f}x — انتظر ثبات فوق {zone_high}"
+        elif curr > zone_high:
+            status = "CONFIRMED_ABOVE_HV"
+            note = f"تداول/ثبات فوق منطقة فوليوم {best_ratio:.2f}x ({zone_low} - {zone_high})"
+        elif curr >= zone_low:
+            status = "TESTING_HV_ZONE"
+            note = f"داخل منطقة شمعة الفوليوم {best_ratio:.2f}x ({zone_low} - {zone_high}) — انتظر اختراق {zone_high}"
+        else:
+            status = "BELOW_HV_ZONE"
+            note = f"أسفل منطقة شمعة الفوليوم {best_ratio:.2f}x ({zone_low} - {zone_high})"
+
+        return {
+            "has_hv": True,
+            "hv_ratio": round(best_ratio, 2),
+            "zone_low": zone_low,
+            "zone_high": zone_high,
+            "status": status,
+            "note": note,
+            "wick_rejection": wick_rejection,
+        }
+    except Exception:
+        return default_out
+
+
+def _passes_strict_filters(signal, details, hv_info, manual=False):
+    if manual:
+        return True
+    if not signal or not details:
+        return False
+
+    tf_1d = str(details.get("tf_1d") or "").upper()
+    regime = str(details.get("regime") or "").upper()
+    if tf_1d != "BULLISH":
+        return False
+    if "BULLISH" not in regime:
+        return False
+
+    try:
+        risk_pct = float(details.get("risk_pct") or 0.0)
+    except Exception:
+        risk_pct = 999.0
+    if risk_pct <= 0 or risk_pct > MAX_ALLOWED_RISK_PCT:
+        return False
+
+    # منع الدخول العشوائي في حال وجود ذيل رفض علوي ("النيزك") على شمعة فوليوم عالٍ
+    if hv_info and hv_info.get("has_hv") and hv_info.get("wick_rejection"):
+        return False
+
+    return True
 
 
 def _inc_stat(key, delta=1):
@@ -700,7 +811,7 @@ def get_btc_bullish_status(force=False):
             if h4
             else {"bias": "BULLISH"}
         )
-        is_bull = bool(d_bias["bias"] != "BEARISH" or h4_bias["bias"] == "BULLISH")
+        is_bull = bool(d_bias["bias"] == "BULLISH" and h4_bias["bias"] != "BEARISH")
         with cache_lock:
             _btc_regime_cache["bullish"] = is_bull
             _btc_regime_cache["ts"] = now_ts
@@ -905,6 +1016,9 @@ def analyze_symbol(
             btc_bullish=btc_bullish,
         )
 
+        hv_source = m15 if (m15 and len(m15) >= 22) else (h1 if (h1 and len(h1) >= 22) else daily)
+        hv_info = _evaluate_high_volume_candle(hv_source, price)
+
         market_tag = {
             "crypto": "🪙 Crypto",
             "stock": "📈 Stocks / ETFs",
@@ -915,7 +1029,7 @@ def analyze_symbol(
         details = (signal or {}).get("details", {}) or {}
         sig_score = int((signal or {}).get("score", 0))
 
-        if direction == "LONG":
+        if direction == "LONG" and _passes_strict_filters(signal, details, hv_info, manual=manual):
             if not manual:
                 if _is_duplicate_active_position(resolved):
                     return False, signal
@@ -969,6 +1083,14 @@ def analyze_symbol(
                     "🏦 <b>INDEX:</b> Breadth / Structure Check | Macro Risk: Check Events\n"
                 )
 
+            hv_line = ""
+            if hv_info.get("has_hv"):
+                hv_line = (
+                    f"🕯️ <b>HV Candle ({hv_info['hv_ratio']}x):</b> "
+                    f"<code>{format_num(hv_info['zone_low'], d)} - {format_num(hv_info['zone_high'], d)}</code> "
+                    f"(<code>{hv_info['status']}</code>)\n"
+                )
+
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 "🔥 <b>BEST PRE-MOVE SETUP</b>\n"
@@ -977,11 +1099,12 @@ def analyze_symbol(
                 f"🏷️ <b>Market:</b> {market_tag} | 🏦 <b>Venue:</b> {venue_tag}\n"
                 f"💰 <b>Current Price:</b> <code>{format_num(price, d)}</code>\n"
                 f"⭐ <b>Score:</b> <code>{sig_score}/100</code> ({details.get('quality', 'GOOD')})\n"
-                f"📈 <b>Market Regime:</b> {details.get('regime', '🟡 NEUTRAL')}\n"
+                f"📈 <b>Market Regime:</b> {details.get('regime', '🟢 BULLISH')}\n"
                 f"1D: <code>{details.get('tf_1d', 'N/A')}</code> | 4H: <code>{details.get('tf_4h', 'N/A')}</code> | "
                 f"1H: <code>{details.get('tf_1h', 'N/A')}</code> | 15M: <code>{details.get('tf_15m', 'N/A')}</code>\n"
                 f"📊 <b>Mode:</b> <code>{details.get('entry_mode', 'PULLBACK')}</code> | "
                 f"📊 <b>Volume:</b> <code>{details.get('volume_label', 'Normal')}</code>\n"
+                f"{hv_line}"
                 f"{extra_block}"
                 f"💧 <b>Liquidity Pool:</b> <code>{format_num(details.get('liquidity_pool'), d)}</code> | "
                 f"🏦 <b>Support:</b> <code>{format_num(details.get('support'), d)}</code> | "
@@ -992,8 +1115,8 @@ def analyze_symbol(
                 f"🎯 <b>TP2:</b> <code>{format_num(tps[1], d)}</code> ({rr_tp2})\n"
                 f"🎯 <b>TP3:</b> <code>{format_num(tps[2], d)}</code>\n"
                 f"📐 <b>Position Size (1% Risk):</b> <code>{details.get('position_size_units', 'N/A')}</code> units\n\n"
-                f"🧠 <b>SETUP REASON:</b>\n<code>{signal.get('reason', '')}</code>\n"
-                f"⚠️ <b>INVALIDATION:</b> إغلاق واضح أسفل <code>{format_num(signal.get('stop_loss'), d)}</code> أو فشل إعادة الاختبار."
+                f"🧠 <b>SETUP REASON:</b>\n<code>{signal.get('reason', '')} | HV={hv_info.get('status')}</code>\n"
+                f"⚠️ <b>INVALIDATION:</b> إغلاق شمعة واضح أسفل <code>{format_num(signal.get('stop_loss'), d)}</code> أو كسر الدعم؛ خفّف/أمّن عند كسر دعم أو متوسط صاعد."
             )
             sent = tg_send(msg, chat_id)
             if sent:
@@ -1021,7 +1144,8 @@ def analyze_symbol(
                 f"• Regime: {l_d.get('1m', 'N/A')}\n"
                 f"• 1D/4H: {l_d.get('1w', 'N/A')}\n"
                 f"• 1H/Vol: {l_d.get('1d', 'N/A')}\n"
-                f"• 15m: {l_d.get('15m', 'N/A')}"
+                f"• 15m: {l_d.get('15m', 'N/A')}\n"
+                f"• HV Candle: {hv_info.get('note')}"
             )
             tg_send(
                 f"⚪ <code>{resolved}</code>\n"
