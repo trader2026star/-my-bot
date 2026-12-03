@@ -902,6 +902,10 @@ def monitor_tracked_positions(chat_id=None):
             if action == "HOLD" or action == pos.get("last_action"):
                 continue
 
+            new_sl = float(pos["stop_loss"])
+            if action == "TP1_REACHED" and float(pos.get("entry_price") or 0.0) > 0:
+                new_sl = float(pos["entry_price"])
+
             d = decimals_for(current_price)
             msg = (
                 "🔥 <b>متابعة صفقة — ADAPTIVE REGIME SCANNER</b>\n"
@@ -909,6 +913,7 @@ def monitor_tracked_positions(chat_id=None):
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر الحالي:</b> <code>{format_num(current_price, d)}</code>\n"
                 f"📍 <b>الدخول المرجعي:</b> <code>{format_num(pos['entry_price'], d)}</code>\n"
+                f"🛑 <b>الوقف المحدّث:</b> <code>{format_num(new_sl, d)}</code>\n"
                 f"🥇 <b>TP1:</b> <code>{format_num(pos['tp1'], d)}</code>\n"
                 f"🥈 <b>TP2:</b> <code>{format_num(pos['tp2'], d)}</code>\n"
                 f"🥉 <b>TP3:</b> <code>{format_num(pos['tp3'], d)}</code>\n\n"
@@ -923,8 +928,8 @@ def monitor_tracked_positions(chat_id=None):
                 )
             else:
                 db_query(
-                    "UPDATE tracked_positions SET last_action = ?, updated_ts = ? WHERE signal_id = ?",
-                    (action, time.time(), pos["signal_id"]),
+                    "UPDATE tracked_positions SET stop_loss = ?, last_action = ?, updated_ts = ? WHERE signal_id = ?",
+                    (new_sl, action, time.time(), pos["signal_id"]),
                 )
             _invalidate_positions_cache()
             time.sleep(0.1)
@@ -1076,6 +1081,12 @@ def analyze_symbol(
                 and details.get("demand_candle") != "No Demand Candle"
                 else ""
             )
+            sl_far_val = details.get("stop_loss_far")
+            far_sl_line = (
+                f"🛡️ <b>Far Stop:</b> <code>{format_num(sl_far_val, d)}</code>\n"
+                if sl_far_val is not None
+                else ""
+            )
             dir_badge = "🟢 LONG (شراء)" if direction == "LONG" else "🔴 SHORT (بيع)"
             invalidation_txt = (
                 f"إغلاق واضح أسفل <code>{format_num(signal.get('stop_loss'), d)}</code> أو فشل إعادة الاختبار."
@@ -1103,6 +1114,7 @@ def analyze_symbol(
                 f"🚧 <b>Resistance:</b> <code>{format_num(details.get('resistance'), d)}</code>\n\n"
                 f"📍 <b>Entry Zone:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code>\n"
                 f"🛑 <b>Stop Loss:</b> <code>{format_num(signal.get('stop_loss'), d)}</code> (Risk <code>{details.get('risk_pct', 0)}%</code>)\n"
+                f"{far_sl_line}"
                 f"🎯 <b>TP1:</b> <code>{format_num(tps[0], d)}</code> ({rr_tp1})\n"
                 f"🎯 <b>TP2:</b> <code>{format_num(tps[1], d)}</code> ({rr_tp2})\n"
                 f"🎯 <b>TP3:</b> <code>{format_num(tps[2], d)}</code>\n"
@@ -1243,6 +1255,7 @@ HELP_TEXT = (
     "🔍 أرسل /scan لفحص الأسواق ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لملخص حالة السوق للقيادات.\n"
     "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
+    "💚 أرسل /health للتحقق من حالة البوت.\n"
     "📌 Signal Only — لا يتم تنفيذ أي أمر تلقائيًا."
 )
 
@@ -1262,6 +1275,13 @@ def handle_update(data):
         cmd = parts[0].split("@")[0].lower()
         if cmd in ("/start", "/help"):
             tg_send(HELP_TEXT, chat_id)
+        elif cmd == "/health":
+            tg_send(
+                "🟢 <b>BOT ONLINE</b>\n"
+                "الاستراتيجية: <code>ADAPTIVE_REGIME_SCANNER</code>\n"
+                "الاتجاهات: <code>LONG + SHORT</code> | Signal Only",
+                chat_id,
+            )
         elif cmd == "/regime":
             info = get_macro_long_regime(force=True)
             tg_send(
@@ -1282,6 +1302,7 @@ def handle_update(data):
                     d = decimals_for(p["entry_price"])
                     lines.append(
                         f"• {p['resolved']} ({p['direction']}) | دخول: {format_num(p['entry_price'], d)} | "
+                        f"وقف: {format_num(p['stop_loss'], d)} | "
                         f"TP1: {format_num(p['tp1'], d)} | TP2: {format_num(p['tp2'], d)} | "
                         f"حالة: {p['last_action']}"
                     )
