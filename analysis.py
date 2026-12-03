@@ -184,6 +184,63 @@ class StrategyEngine:
                 lows.append((i, l[i]))
         return highs, lows
 
+    def _detect_closed_candle_confirmation(self, df_15m, df_1h):
+        info = {
+            "bull_candle_ok": True,
+            "bear_candle_ok": True,
+            "strong_bear_candle": False,
+            "strong_bull_candle": False,
+            "candle_tag": "Neutral Candle",
+        }
+        src = df_15m if (df_15m is not None and len(df_15m) >= 5) else df_1h
+        if src is None or len(src) < 5:
+            return info
+
+        closed = self._closed_slice(src, min_required=4)
+        if len(closed) < 2:
+            return info
+
+        o = float(closed["open"].iloc[-1])
+        h = float(closed["high"].iloc[-1])
+        l = float(closed["low"].iloc[-1])
+        c = float(closed["close"].iloc[-1])
+        rng = max(h - l, 1e-12)
+        body = abs(c - o)
+        lower_wick = max(0.0, min(o, c) - l)
+        upper_wick = max(0.0, h - max(o, c))
+
+        strong_bear = bool(c < o and (body / rng) >= 0.65 and lower_wick <= rng * 0.18)
+        strong_bull = bool(c > o and (body / rng) >= 0.65 and upper_wick <= rng * 0.18)
+
+        bull_ok = bool((c >= o * 0.998 or lower_wick >= rng * 0.40) and not strong_bear)
+        bear_ok = bool((c <= o * 1.002 or upper_wick >= rng * 0.40) and not strong_bull)
+
+        if strong_bull:
+            tag = "Strong Bull Close"
+        elif strong_bear:
+            tag = "Strong Bear Close"
+        elif lower_wick >= rng * 0.40 and c >= o * 0.998:
+            tag = "Bull Wick Reject"
+        elif upper_wick >= rng * 0.40 and c <= o * 1.002:
+            tag = "Bear Wick Reject"
+        elif c > o:
+            tag = "Bull Close"
+        elif c < o:
+            tag = "Bear Close"
+        else:
+            tag = "Doji/Flat"
+
+        info.update(
+            {
+                "bull_candle_ok": bull_ok,
+                "bear_candle_ok": bear_ok,
+                "strong_bear_candle": strong_bear,
+                "strong_bull_candle": strong_bull,
+                "candle_tag": tag,
+            }
+        )
+        return info
+
     def _detect_demand_candle_patterns(self, df_15m, df_1h, demand_zone=None):
         result = {
             "patterns": [],
@@ -577,9 +634,6 @@ class StrategyEngine:
                 price_bear_div or (rsi_now < rsi_prev and 31.0 <= rsi_now <= 62.0)
             )
 
-        # Regime/mode-aware RSI zones:
-        # - Trend / Breakout continuation: RSI (50, 72) for LONG, (28, 50) for SHORT
-        # - Reversal setups (Sweep / Reclaim / Divergence): RSI < 40 for LONG, RSI > 60 for SHORT
         trend_long_rsi = bool(50.0 < rsi_now < 72.0 and not overextended)
         reversal_long_setup = bool(sweep or reclaim or price_bull_div)
         reversal_long_rsi = bool(reversal_long_setup and rsi_now < 40.0)
@@ -1151,6 +1205,7 @@ class StrategyEngine:
             candle_info = self._detect_demand_candle_patterns(
                 m15, h1, demand_zone=levels.get("support")
             )
+            close_candle = self._detect_closed_candle_confirmation(m15, h1)
 
             bull_count = sum(
                 1 for t in (d_tf, h4_tf, h1_tf, m15_tf) if t["bias"] == "BULLISH"
@@ -1219,6 +1274,12 @@ class StrategyEngine:
                 else:
                     rsi_mode_bonus = 0
 
+                mtf_conflict_long = bool(
+                    (d_tf["bias"] == "BEARISH" or h4_tf["bias"] == "BEARISH")
+                    and not m15_info["reclaim"]
+                )
+                candle_bonus_long = 3 if close_candle["bull_candle_ok"] else -4
+
                 pa_long = (
                     (5 if pa_info["hh"] else 0)
                     + (5 if pa_info["hl"] else 0)
@@ -1233,3 +1294,283 @@ class StrategyEngine:
                 )
                 liq_long = (5 if m15_info["sweep"] else 0) + (
                     5 if m15_info["reclaim"] else 0
+                )
+                mom_long = (5 if m15_info["rsi_ok"] else 0) + (
+                    5 if m15_info["div_ok"] else 0
+                )
+                rs_long = (
+                    5 if (d_tf["above_ema20"] and not h4_tf["below_ema200"]) else 2
+                )
+                pen_long = 6 if (regime == "🔴 BEARISH" and not m15_info["reclaim"]) else 0
+
+                long_score = int(
+                    round(
+                        min(
+                            100,
+                            max(
+                                0,
+                                pa_long
+                                + mtf_long
+                                + vol_score
+                                + struct_long
+                                + liq_long
+                                + mom_long
+                                + rsi_mode_bonus
+                                + candle_bonus_long
+                                + candle_info["score"]
+                                + deriv_base
+                                + rs_long
+                                - pen_long,
+                            ),
+                        )
+                    )
+                )
+                weak_struct_long = bool(
+                    pa_info["struct_tag"] == "NONE" and m15_tf["bias"] == "BEARISH"
+                )
+                long_min = (
+                    self.min_score
+                    + (
+                        4
+                        if (regime == "🟡 NEUTRAL" and not candle_info["primary_pattern"])
+                        else (2 if regime == "🟡 NEUTRAL" else (6 if regime == "🔴 BEARISH" else 0))
+                    )
+                    + (5 if weak_struct_long else 0)
+                    + (6 if mtf_conflict_long else 0)
+                )
+                long_confirmed_entry = bool(
+                    pa_info["bos_choch"]
+                    or pa_info["retest"]
+                    or pa_info["breakout"]
+                    or m15_info["reclaim"]
+                    or bool(candle_info["primary_pattern"])
+                )
+                long_ready = (
+                    long_score >= long_min
+                    and m15_info["ok"]
+                    and close_candle["bull_candle_ok"]
+                    and long_confirmed_entry
+                    and (
+                        pa_info["accumulation"]
+                        or pa_info["compression"]
+                        or pa_info["breakout"]
+                        or m15_info["reclaim"]
+                        or bool(candle_info["primary_pattern"])
+                    )
+                )
+                if long_ready:
+                    plan_l = self._build_long_plan(ref_price, atr_val, levels, pa_info)
+                    if plan_l:
+                        long_candidate = (long_score, plan_l)
+
+            short_candidate = None
+            if not (m15_info["vertical_dump"] or m15_info["oversold_extended"]):
+                is_breakdown_short = bool(
+                    pa_info["breakdown"]
+                    or (pa_info["bear_bos_choch"] and vol_info["expanded"])
+                )
+                is_reversal_short = bool(
+                    m15_info["bear_sweep"]
+                    or m15_info["bear_reject"]
+                    or m15_info["bear_div_ok"]
+                )
+                if is_breakdown_short and not is_reversal_short:
+                    rsi_short_mode_bonus = 3 if (28.0 < rsi_val < 50.0) else -4
+                elif is_reversal_short:
+                    rsi_short_mode_bonus = 3 if (rsi_val > 60.0) else 0
+                else:
+                    rsi_short_mode_bonus = 0
+
+                mtf_conflict_short = bool(
+                    (d_tf["bias"] == "BULLISH" or h4_tf["bias"] == "BULLISH")
+                    and not m15_info["bear_reject"]
+                )
+                candle_bonus_short = 3 if close_candle["bear_candle_ok"] else -4
+
+                pa_short = (
+                    (5 if pa_info["ll"] else 0)
+                    + (5 if pa_info["lh"] else 0)
+                    + (5 if pa_info["breakdown"] else 0)
+                    + (5 if pa_info["short_retest"] else 0)
+                )
+                mtf_short = (
+                    d_tf["short_score"]
+                    + h4_tf["short_score"]
+                    + h1_tf["short_score"]
+                    + m15_tf["short_score"]
+                )
+                struct_short = (5 if pa_info["bear_bos_choch"] else 0) + (
+                    5 if (pa_info["distribution"] or pa_info["compression"]) else 0
+                )
+                liq_short = (5 if m15_info["bear_sweep"] else 0) + (
+                    5 if m15_info["bear_reject"] else 0
+                )
+                mom_short = (5 if m15_info["rsi_short_ok"] else 0) + (
+                    5 if m15_info["bear_div_ok"] else 0
+                )
+                rs_short = 5 if (not d_tf["above_ema20"] or h4_tf["below_ema20"]) else 2
+                pen_short = 6 if (regime == "🟢 BULLISH" and not m15_info["bear_reject"]) else 0
+
+                short_score = int(
+                    round(
+                        min(
+                            100,
+                            max(
+                                0,
+                                pa_short
+                                + mtf_short
+                                + vol_score
+                                + struct_short
+                                + liq_short
+                                + mom_short
+                                + rsi_short_mode_bonus
+                                + candle_bonus_short
+                                + deriv_base
+                                + rs_short
+                                - pen_short,
+                            ),
+                        )
+                    )
+                )
+                weak_struct_short = bool(
+                    pa_info["bear_struct_tag"] == "NONE" and m15_tf["bias"] == "BULLISH"
+                )
+                short_min = (
+                    self.min_score
+                    + (4 if regime == "🟡 NEUTRAL" else (6 if regime == "🟢 BULLISH" else 0))
+                    + (5 if weak_struct_short else 0)
+                    + (6 if mtf_conflict_short else 0)
+                )
+                short_confirmed_entry = bool(
+                    pa_info["bear_bos_choch"]
+                    or pa_info["short_retest"]
+                    or pa_info["breakdown"]
+                    or m15_info["bear_reject"]
+                    or m15_info["bear_sweep"]
+                )
+                short_ready = (
+                    short_score >= short_min
+                    and m15_info["short_ok"]
+                    and close_candle["bear_candle_ok"]
+                    and short_confirmed_entry
+                    and (
+                        pa_info["distribution"]
+                        or pa_info["compression"]
+                        or pa_info["breakdown"]
+                        or m15_info["bear_reject"]
+                        or m15_info["bear_sweep"]
+                    )
+                )
+                if short_ready:
+                    plan_s = self._build_short_plan(ref_price, atr_val, levels, pa_info)
+                    if plan_s:
+                        short_candidate = (short_score, plan_s)
+
+            chosen_side = None
+            chosen_score = 0
+            chosen_plan = None
+            if long_candidate and short_candidate:
+                if short_candidate[0] > long_candidate[0] and regime == "🔴 BEARISH":
+                    chosen_side, (chosen_score, chosen_plan) = "SHORT", short_candidate
+                else:
+                    chosen_side, (chosen_score, chosen_plan) = "LONG", long_candidate
+            elif long_candidate:
+                chosen_side, (chosen_score, chosen_plan) = "LONG", long_candidate
+            elif short_candidate:
+                chosen_side, (chosen_score, chosen_plan) = "SHORT", short_candidate
+
+            if chosen_side and chosen_plan:
+                quality = "🔥 STRONG SETUP" if chosen_score >= 85 else "🟢 GOOD SETUP"
+                if chosen_side == "LONG":
+                    candle_part = (
+                        f", DemandCandle={candle_info['label']}"
+                        if candle_info["primary_pattern"]
+                        else f", Candle={close_candle['candle_tag']}"
+                    )
+                    reason_txt = (
+                        f"LONG ({pa_info['entry_mode']}): "
+                        f"Acc={pa_info['accumulation']}, Comp={pa_info['compression']}, "
+                        f"Struct={pa_info['struct_tag']}, 15M={m15_info['reason']}{candle_part}"
+                    )
+                    mode_val = pa_info["entry_mode"]
+                    m15_sum = f"{m15_tf['label']} | {m15_info['reason']} | {candle_info['label']}"
+                else:
+                    reason_txt = (
+                        f"SHORT ({pa_info['short_entry_mode']}): "
+                        f"Dist={pa_info['distribution']}, Comp={pa_info['compression']}, "
+                        f"Struct={pa_info['bear_struct_tag']}, 15M={m15_info['short_reason']}, Candle={close_candle['candle_tag']}"
+                    )
+                    mode_val = pa_info["short_entry_mode"]
+                    m15_sum = f"{m15_tf['label']} | {m15_info['short_reason']} | {close_candle['candle_tag']}"
+
+                signal = build_signal(
+                    chosen_side,
+                    round(chosen_plan["entry_low"], decimals),
+                    round(chosen_plan["entry_high"], decimals),
+                    round(chosen_plan["stop_loss"], decimals),
+                    [
+                        round(chosen_plan["tp1"], decimals),
+                        round(chosen_plan["tp2"], decimals),
+                        round(chosen_plan["tp3"], decimals),
+                    ],
+                    chosen_score,
+                    m15_info["rsi_15m"],
+                    atr_val,
+                    reason_txt,
+                    {
+                        "strategy_name": "ADAPTIVE_REGIME_SCANNER",
+                        "quality": quality,
+                        "regime": regime,
+                        "entry_mode": mode_val,
+                        "demand_candle": candle_info["label"],
+                        "demand_patterns": candle_info["patterns"],
+                        "tf_1d": d_tf["bias"],
+                        "tf_4h": h4_tf["bias"],
+                        "tf_1h": h1_tf["bias"],
+                        "tf_15m": m15_tf["bias"],
+                        "rvol": vol_info["rvol"],
+                        "volume_label": vol_info["label"],
+                        "support": round(levels["support"], decimals),
+                        "resistance": round(levels["tp1_res"], decimals),
+                        "liquidity_pool": round(levels["liquidity_pool"], decimals),
+                        "supply_pool": round(levels["supply_pool"], decimals),
+                        "stop_loss_far": round(chosen_plan["stop_loss_far"], decimals),
+                        "tp1_rr": chosen_plan["tp1_rr"],
+                        "tp2_rr": chosen_plan["tp2_rr"],
+                        "tp3_rr": chosen_plan["tp3_rr"],
+                        "risk_pct": chosen_plan["risk_pct"],
+                        "risk_amount": chosen_plan["risk_amount"],
+                        "position_size_units": chosen_plan["position_size_units"],
+                        "anti_chase": True,
+                        "closed_confirmation": True,
+                        "signal_only": True,
+                        "1m_summary": base_diag["1m"],
+                        "1w_summary": base_diag["1w"],
+                        "1d_summary": base_diag["1d"],
+                        "15m_summary": m15_sum,
+                    },
+                )
+                return chosen_side, ref_price, signal
+
+            best_score = max(
+                int(long_candidate[0]) if long_candidate else 0,
+                int(short_candidate[0]) if short_candidate else 0,
+            )
+            diag_both = dict(base_diag, score=best_score)
+            return (
+                "NEUTRAL",
+                0.0,
+                self._make_neutral(
+                    f"WAIT — NO TRADE: best_score={best_score}/{self.min_score} ({regime})",
+                    best_score,
+                    m15_info["rsi_15m"],
+                    atr_val,
+                    {
+                        "diagnostics": {"LONG": diag_both, "SHORT": diag_both},
+                        "best_candidate": f"ADAPTIVE ({best_score}/{self.min_score})",
+                    },
+                ),
+            )
+        except Exception as exc:
+            logger.exception("Analysis error: %s", exc)
+            return "NEUTRAL", 0.0, neutral
