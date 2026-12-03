@@ -49,11 +49,12 @@ def build_signal(
 
 
 class StrategyEngine:
-    """REGIME-ADAPTIVE MULTI-MARKET SCANNER engine (merged with V138 zone/confirmation/anti-chase):
+    """REGIME-ADAPTIVE MULTI-MARKET SCANNER engine:
     - Adapts seamlessly to BULLISH, BEARISH, and NEUTRAL (range-bound) market regimes
-    - Detects 9 bullish demand-zone candlestick confirmations + bearish supply/rejection setups
-    - Checks zone proximity (in_zone), 15m MSS/BOS + sweep + volume + 1H FVG, and anti-chase room
-    - Builds LONG and SHORT trade plans with structure + ATR stop-loss, R:R checks,
+    - Detects 9 bullish demand-zone candlestick confirmations (Engulfing, Morning Star, Pin Bar,
+      Bullish FVG, Marubozu, Three White Soldiers, Bullish Harami, Inverted Hammer, Twin Pin Bar)
+      plus bearish rejection/supply setups for SHORTs
+    - Builds LONG and SHORT trade plans with main SL + far SL, R:R checks,
       position sizing, and post-TP momentum evaluation
     """
 
@@ -183,21 +184,7 @@ class StrategyEngine:
                 lows.append((i, l[i]))
         return highs, lows
 
-    def _has_1h_fvg(self, df_1h, direction="LONG"):
-        if df_1h is None or len(df_1h) < 5:
-            return False
-        closed = self._closed_slice(df_1h, min_required=4)
-        for i in range(len(closed) - 1, 1, -1):
-            a = closed.iloc[i - 2]
-            c = closed.iloc[i]
-            if direction == "LONG" and float(c["low"]) > float(a["high"]):
-                return True
-            if direction == "SHORT" and float(c["high"]) < float(a["low"]):
-                return True
-        return False
-
     def _detect_demand_candle_patterns(self, df_15m, df_1h, demand_zone=None):
-        """Detects the 9 bullish demand-zone candlestick confirmations."""
         result = {
             "patterns": [],
             "primary_pattern": None,
@@ -497,9 +484,6 @@ class StrategyEngine:
             "reclaim": False,
             "bear_sweep": False,
             "bear_reject": False,
-            "mss_bull": False,
-            "mss_bear": False,
-            "oversized_candle": False,
             "rsi_15m": 50.0,
             "rsi_ok": True,
             "rsi_short_ok": True,
@@ -532,10 +516,6 @@ class StrategyEngine:
         ema20 = float(self.calculate_ema(closed["close"], 20).iloc[-1])
         atr15 = float(self.calculate_atr(closed).iloc[-1])
 
-        # V138 oversized entry candle guard
-        body_now = abs(closes[-1] - opens[-1])
-        oversized_candle = bool(atr15 > 0 and body_now > 1.85 * atr15)
-
         six_ago_close = float(closes[-7]) if len(closes) >= 7 else float(closes[0])
         jump_pct = ((closes[-1] - six_ago_close) / max(six_ago_close, 1e-12)) * 100.0
         drop_pct = ((six_ago_close - closes[-1]) / max(six_ago_close, 1e-12)) * 100.0
@@ -550,14 +530,14 @@ class StrategyEngine:
             rsi_now >= 76.0 and closes[-1] > opens[-1]
         )
         overextended = (rsi_now >= 75.0) or (
-            (closes[-1] - ema20) > max(2.3 * atr15, closes[-1] * 0.035) and rsi_now >= 68.0
+            (closes[-1] - ema20) > max(2.4 * atr15, closes[-1] * 0.035) and rsi_now >= 68.0
         )
 
         vertical_dump = (drop_pct >= 18.0 and closes[-1] <= min_recent_low * 1.008) or (
             rsi_now <= 24.0 and closes[-1] < opens[-1]
         )
         oversold_extended = (rsi_now <= 25.0) or (
-            (ema20 - closes[-1]) > max(2.3 * atr15, closes[-1] * 0.035) and rsi_now <= 32.0
+            (ema20 - closes[-1]) > max(2.4 * atr15, closes[-1] * 0.035) and rsi_now <= 32.0
         )
 
         recent_swing_low = (
@@ -575,10 +555,6 @@ class StrategyEngine:
         bear_reject = bool(
             bear_sweep and closes[-1] < recent_swing_high and closes[-1] <= opens[-1]
         )
-
-        # V138 15m MSS/BOS confirmation
-        mss_bull = bool(len(highs) >= 8 and closes[-1] > float(np.max(highs[-7:-1])))
-        mss_bear = bool(len(lows) >= 8 and closes[-1] < float(np.min(lows[-7:-1])))
 
         div_ok = False
         bear_div_ok = False
@@ -608,9 +584,6 @@ class StrategyEngine:
         if reclaim:
             score += 5
             reasons.append("Reclaim")
-        if mss_bull:
-            score += 6
-            reasons.append("15m MSS")
         if 40.0 <= rsi_now <= 69.0 and rsi_now >= rsi_prev:
             score += 5
             reasons.append(f"RSI({rsi_now:.1f}) Up")
@@ -623,9 +596,6 @@ class StrategyEngine:
         if div_ok:
             score += 5
             reasons.append("Momentum/Div+")
-        if oversized_candle:
-            score -= 8
-            reasons.append("Large Candle")
         if vertical_pump:
             score -= 20
             reasons.append("Vertical Pump!")
@@ -641,9 +611,6 @@ class StrategyEngine:
         if bear_reject:
             short_score += 5
             short_reasons.append("Supply Reject")
-        if mss_bear:
-            short_score += 6
-            short_reasons.append("15m Bear MSS")
         if 32.0 <= rsi_now <= 62.0 and rsi_now <= rsi_prev:
             short_score += 5
             short_reasons.append(f"RSI({rsi_now:.1f}) Down")
@@ -656,9 +623,6 @@ class StrategyEngine:
         if bear_div_ok:
             short_score += 5
             short_reasons.append("Bear Div+")
-        if oversized_candle:
-            short_score -= 8
-            short_reasons.append("Large Candle")
         if vertical_dump:
             short_score -= 20
             short_reasons.append("Vertical Dump!")
@@ -669,12 +633,12 @@ class StrategyEngine:
         ok = bool(
             (not vertical_pump)
             and (not overextended)
-            and (reclaim or mss_bull or closes[-1] >= opens[-1] * 0.997 or rsi_now >= rsi_prev)
+            and (reclaim or closes[-1] >= opens[-1] * 0.997 or rsi_now >= rsi_prev)
         )
         short_ok = bool(
             (not vertical_dump)
             and (not oversold_extended)
-            and (bear_reject or mss_bear or closes[-1] <= opens[-1] * 1.003 or rsi_now <= rsi_prev)
+            and (bear_reject or closes[-1] <= opens[-1] * 1.003 or rsi_now <= rsi_prev)
         )
 
         out.update(
@@ -683,9 +647,6 @@ class StrategyEngine:
                 "reclaim": reclaim,
                 "bear_sweep": bear_sweep,
                 "bear_reject": bear_reject,
-                "mss_bull": mss_bull,
-                "mss_bear": mss_bear,
-                "oversized_candle": oversized_candle,
                 "rsi_15m": rsi_now,
                 "rsi_ok": rsi_ok,
                 "rsi_short_ok": rsi_short_ok,
@@ -835,12 +796,6 @@ class StrategyEngine:
         if entry_low >= entry_high:
             entry_low = entry_high * 0.99
 
-        # V138 zone proximity check
-        tol = max(0.45 * atr, price * 0.008)
-        in_zone = bool((entry_low - tol) <= price <= (entry_high + tol))
-        if not in_zone:
-            return None
-
         entry_mid = (entry_low + entry_high) / 2.0
         anchor_low = min(levels["support"], levels["liquidity_pool"])
         if anchor_low >= entry_low:
@@ -851,6 +806,8 @@ class StrategyEngine:
             sl = entry_low - max(1.0 * atr, entry_low * 0.015)
         if sl <= 0:
             return None
+
+        sl_far = max(1e-8, min(sl - 0.75 * atr, levels["deep_support"] - atr_buf))
 
         stop_dist = entry_mid - sl
         risk_pct = (stop_dist / max(entry_mid, 1e-12)) * 100.0
@@ -880,6 +837,7 @@ class StrategyEngine:
             "entry_low": entry_low,
             "entry_high": entry_high,
             "stop_loss": sl,
+            "stop_loss_far": sl_far,
             "tp1": tp1,
             "tp2": tp2,
             "tp3": tp3,
@@ -911,12 +869,6 @@ class StrategyEngine:
         if entry_low >= entry_high:
             entry_high = entry_low * 1.01
 
-        # V138 zone proximity check
-        tol = max(0.45 * atr, price * 0.008)
-        in_zone = bool((entry_low - tol) <= price <= (entry_high + tol))
-        if not in_zone:
-            return None
-
         entry_mid = (entry_low + entry_high) / 2.0
         anchor_high = max(levels["tp1_res"], levels["supply_pool"])
         if anchor_high <= entry_high:
@@ -925,6 +877,8 @@ class StrategyEngine:
         sl = anchor_high + atr_buf
         if sl <= entry_high * 1.005:
             sl = entry_high + max(1.0 * atr, entry_high * 0.015)
+
+        sl_far = max(sl + 0.75 * atr, levels["supply_pool"] + atr_buf)
 
         stop_dist = sl - entry_mid
         risk_pct = (stop_dist / max(entry_mid, 1e-12)) * 100.0
@@ -958,6 +912,7 @@ class StrategyEngine:
             "entry_low": entry_low,
             "entry_high": entry_high,
             "stop_loss": sl,
+            "stop_loss_far": sl_far,
             "tp1": tp1,
             "tp2": tp2,
             "tp3": tp3,
@@ -1160,8 +1115,6 @@ class StrategyEngine:
             candle_info = self._detect_demand_candle_patterns(
                 m15, h1, demand_zone=levels.get("support")
             )
-            has_1h_fvg_bull = self._has_1h_fvg(h1, "LONG")
-            has_1h_fvg_bear = self._has_1h_fvg(h1, "SHORT")
 
             bull_count = sum(
                 1 for t in (d_tf, h4_tf, h1_tf, m15_tf) if t["bias"] == "BULLISH"
@@ -1199,7 +1152,7 @@ class StrategyEngine:
                         atr=atr_val,
                         details={
                             "diagnostics": {"LONG": diag_rej, "SHORT": diag_rej},
-                            "best_candidate": "ADAPTIVE (15/75)",
+                            "best_candidate": "REGIME-ADAPTIVE (15/75)",
                         },
                     ),
                 )
@@ -1211,15 +1164,8 @@ class StrategyEngine:
             )
             deriv = derivatives or {}
             deriv_base = 5 if asset_type == "crypto" else 0
-            btc_adj_long = (
-                (5 if btc_bullish else -6) if asset_type == "crypto" else 0
-            )
-            btc_adj_short = (
-                (5 if not btc_bullish else -4) if asset_type == "crypto" else 0
-            )
             decimals = self._decimals_for_price(ref_price)
 
-            # --- LONG evaluation ---
             long_candidate = None
             if not (m15_info["vertical_pump"] or m15_info["overextended"]):
                 pa_long = (
@@ -1237,10 +1183,8 @@ class StrategyEngine:
                 liq_long = (5 if m15_info["sweep"] else 0) + (
                     5 if m15_info["reclaim"] else 0
                 )
-                mom_long = (
-                    (5 if m15_info["rsi_ok"] else 0)
-                    + (5 if m15_info["div_ok"] else 0)
-                    + (4 if has_1h_fvg_bull else 0)
+                mom_long = (5 if m15_info["rsi_ok"] else 0) + (
+                    5 if m15_info["div_ok"] else 0
                 )
                 rs_long = (
                     5 if (d_tf["above_ema20"] and not h4_tf["below_ema200"]) else 2
@@ -1262,7 +1206,6 @@ class StrategyEngine:
                                 + candle_info["score"]
                                 + deriv_base
                                 + rs_long
-                                + btc_adj_long
                                 - pen_long,
                             ),
                         )
@@ -1271,11 +1214,7 @@ class StrategyEngine:
                 long_min = self.min_score + (
                     4
                     if (regime == "🟡 NEUTRAL" and not candle_info["primary_pattern"])
-                    else (
-                        2
-                        if regime == "🟡 NEUTRAL"
-                        else (6 if regime == "🔴 BEARISH" else 0)
-                    )
+                    else (2 if regime == "🟡 NEUTRAL" else (6 if regime == "🔴 BEARISH" else 0))
                 )
                 long_ready = (
                     long_score >= long_min
@@ -1293,7 +1232,6 @@ class StrategyEngine:
                     if plan_l:
                         long_candidate = (long_score, plan_l)
 
-            # --- SHORT evaluation ---
             short_candidate = None
             if not (m15_info["vertical_dump"] or m15_info["oversold_extended"]):
                 pa_short = (
@@ -1314,15 +1252,11 @@ class StrategyEngine:
                 liq_short = (5 if m15_info["bear_sweep"] else 0) + (
                     5 if m15_info["bear_reject"] else 0
                 )
-                mom_short = (
-                    (5 if m15_info["rsi_short_ok"] else 0)
-                    + (5 if m15_info["bear_div_ok"] else 0)
-                    + (4 if has_1h_fvg_bear else 0)
+                mom_short = (5 if m15_info["rsi_short_ok"] else 0) + (
+                    5 if m15_info["bear_div_ok"] else 0
                 )
                 rs_short = 5 if (not d_tf["above_ema20"] or h4_tf["below_ema20"]) else 2
-                pen_short = (
-                    6 if (regime == "🟢 BULLISH" and not m15_info["bear_reject"]) else 0
-                )
+                pen_short = 6 if (regime == "🟢 BULLISH" and not m15_info["bear_reject"]) else 0
 
                 short_score = int(
                     round(
@@ -1338,7 +1272,6 @@ class StrategyEngine:
                                 + mom_short
                                 + deriv_base
                                 + rs_short
-                                + btc_adj_short
                                 - pen_short,
                             ),
                         )
@@ -1384,22 +1317,18 @@ class StrategyEngine:
                         if candle_info["primary_pattern"]
                         else ""
                     )
-                    fvg_part = ", 1H_FVG" if has_1h_fvg_bull else ""
                     reason_txt = (
                         f"LONG ({pa_info['entry_mode']}): "
                         f"Acc={pa_info['accumulation']}, Comp={pa_info['compression']}, "
-                        f"Struct={pa_info['struct_tag']}, 15M={m15_info['reason']}{candle_part}{fvg_part}"
+                        f"Struct={pa_info['struct_tag']}, 15M={m15_info['reason']}{candle_part}"
                     )
                     mode_val = pa_info["entry_mode"]
-                    m15_sum = (
-                        f"{m15_tf['label']} | {m15_info['reason']} | {candle_info['label']}"
-                    )
+                    m15_sum = f"{m15_tf['label']} | {m15_info['reason']} | {candle_info['label']}"
                 else:
-                    fvg_part = ", 1H_BearFVG" if has_1h_fvg_bear else ""
                     reason_txt = (
                         f"SHORT ({pa_info['short_entry_mode']}): "
                         f"Dist={pa_info['distribution']}, Comp={pa_info['compression']}, "
-                        f"Struct={pa_info['bear_struct_tag']}, 15M={m15_info['short_reason']}{fvg_part}"
+                        f"Struct={pa_info['bear_struct_tag']}, 15M={m15_info['short_reason']}"
                     )
                     mode_val = pa_info["short_entry_mode"]
                     m15_sum = f"{m15_tf['label']} | {m15_info['short_reason']}"
@@ -1419,7 +1348,7 @@ class StrategyEngine:
                     atr_val,
                     reason_txt,
                     {
-                        "strategy_name": "ADAPTIVE_REGIME_SCANNER_V138",
+                        "strategy_name": "ADAPTIVE_REGIME_SCANNER",
                         "quality": quality,
                         "regime": regime,
                         "entry_mode": mode_val,
@@ -1435,6 +1364,7 @@ class StrategyEngine:
                         "resistance": round(levels["tp1_res"], decimals),
                         "liquidity_pool": round(levels["liquidity_pool"], decimals),
                         "supply_pool": round(levels["supply_pool"], decimals),
+                        "stop_loss_far": round(chosen_plan["stop_loss_far"], decimals),
                         "tp1_rr": chosen_plan["tp1_rr"],
                         "tp2_rr": chosen_plan["tp2_rr"],
                         "tp3_rr": chosen_plan["tp3_rr"],
@@ -1442,7 +1372,6 @@ class StrategyEngine:
                         "risk_amount": chosen_plan["risk_amount"],
                         "position_size_units": chosen_plan["position_size_units"],
                         "anti_chase": True,
-                        "in_zone": True,
                         "closed_confirmation": True,
                         "signal_only": True,
                         "1m_summary": base_diag["1m"],
