@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import time
 import uuid
 import warnings
@@ -56,7 +57,7 @@ _http_session.headers.update(
 )
 
 BASE_MIN_SCORE = 75
-MAX_ALLOWED_RISK_PCT = 2.5
+MAX_ALLOWED_RISK_PCT = 3.0
 engine = StrategyEngine(capital=10000.0, risk_per_trade=0.01, min_score=BASE_MIN_SCORE)
 
 db_lock = threading.RLock()
@@ -84,11 +85,12 @@ OHLCV_CACHE_TTL_SECONDS = 300
 
 SIGNAL_COOLDOWN_SECONDS = 43200
 MAX_SAME_DIRECTION_PER_SCAN = 10
-MAX_STOCKS_PER_SCAN = 4
-MAX_CRYPTO_PER_SCAN = 6
-MAX_TRACKED_POSITIONS = 20
+MAX_STOCKS_PER_SCAN = 5
+MAX_CRYPTO_PER_SCAN = 8
+MAX_AUTO_SCAN_SYMBOLS = 55
+MAX_TRACKED_POSITIONS = 25
 POSITION_TTL_SECONDS = 86400 * 30
-SCAN_INTERVAL_SECONDS = 21600
+SCAN_INTERVAL_SECONDS = 14400
 
 EXCLUDED_CRYPTO_PREFIXES = ("NCSK",)
 EXCLUDED_CRYPTO_SUFFIXES = ("2USD", "2CHF", "2EUR", "2GBP", "2JPY")
@@ -145,6 +147,7 @@ PRIORITY_SYMBOLS = [
     "TQQQ",
     "NVDA",
     "TSLA",
+    "AAPL",
     "BTC/USDT:USDT",
     "ETH/USDT:USDT",
     "SOL/USDT:USDT",
@@ -153,8 +156,14 @@ PRIORITY_SYMBOLS = [
     "SUI/USDT:USDT",
     "LINK/USDT:USDT",
     "AAVE/USDT:USDT",
+    "ADA/USDT:USDT",
+    "LTC/USDT:USDT",
+    "NEAR/USDT:USDT",
+    "RENDER/USDT:USDT",
+    "TAO/USDT:USDT",
     "GC=F",
     "EURUSD=X",
+    "GBPUSD=X",
     "^GSPC",
     "^IXIC",
 ]
@@ -178,9 +187,7 @@ def _passes_strict_filters(signal, details, manual=False):
 
     tf_1d = str(details.get("tf_1d") or "").upper()
     regime = str(details.get("regime") or "").upper()
-    if tf_1d != "BULLISH":
-        return False
-    if "BULLISH" not in regime:
+    if tf_1d == "BEARISH" or "BEARISH" in regime:
         return False
 
     try:
@@ -216,6 +223,26 @@ def db_query(sql, params=(), one=False):
             conn.close()
 
 
+def _set_state_kv(key, value):
+    try:
+        db_query(
+            "INSERT OR REPLACE INTO bot_state (key, value) VALUES (?, ?)",
+            (key, json.dumps(value, ensure_ascii=False)),
+        )
+    except Exception as exc:
+        logger.debug("set_state_kv error for %s: %s", key, exc)
+
+
+def _get_state_kv(key, default=None):
+    try:
+        row = db_query("SELECT value FROM bot_state WHERE key = ?", (key,), one=True)
+        if not row:
+            return default
+        return json.loads(row["value"])
+    except Exception:
+        return default
+
+
 def db_init():
     try:
         db_query("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT)")
@@ -237,13 +264,49 @@ def db_init():
             )
             """
         )
+        # Restore snapshot from bot_state if tracked_positions is empty
+        existing = db_query("SELECT COUNT(*) AS cnt FROM tracked_positions", one=True)
+        if existing and int(existing["cnt"] or 0) == 0:
+            snap = _get_state_kv("positions_snapshot", [])
+            if isinstance(snap, list) and snap:
+                for p in snap[:MAX_TRACKED_POSITIONS]:
+                    db_query(
+                        """
+                        INSERT OR IGNORE INTO tracked_positions
+                        (signal_id, symbol_raw, resolved, direction, entry_price, stop_loss, tp1, tp2, tp3, last_action, created_ts, updated_ts)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            p.get("signal_id") or uuid.uuid4().hex[:16],
+                            p.get("symbol_raw", ""),
+                            p.get("resolved", ""),
+                            p.get("direction", "LONG"),
+                            float(p.get("entry_price") or 0.0),
+                            float(p.get("stop_loss") or 0.0),
+                            float(p.get("tp1") or 0.0),
+                            float(p.get("tp2") or 0.0),
+                            float(p.get("tp3") or 0.0),
+                            p.get("last_action", "NEW"),
+                            float(p.get("created_ts") or time.time()),
+                            float(p.get("updated_ts") or time.time()),
+                        ),
+                    )
     except Exception as exc:
         logger.error("DB init error: %s", exc)
+
+
+def _sync_positions_snapshot():
+    try:
+        rows = db_query("SELECT * FROM tracked_positions ORDER BY created_ts DESC")
+        _set_state_kv("positions_snapshot", [dict(r) for r in rows])
+    except Exception:
+        pass
 
 
 def _invalidate_positions_cache():
     with cache_lock:
         _active_pos_cache["ts"] = 0.0
+    _sync_positions_snapshot()
 
 
 def save_tracked_position(signal, symbol_raw, resolved):
@@ -292,6 +355,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
 def clear_tracked_positions():
     try:
         db_query("DELETE FROM tracked_positions")
+        _set_state_kv("positions_snapshot", [])
         _invalidate_positions_cache()
         return True
     except Exception as exc:
@@ -355,36 +419,40 @@ def _prioritize_universe(symbols):
     return ordered
 
 
-def get_full_market_universe():
+def get_full_market_universe(auto_scan=False):
     global _all_markets_cache, _markets_cache_time
     try:
         with cache_lock:
             cached = list(_all_markets_cache)
             age = time.time() - _markets_cache_time
-            if cached and age <= 1800:
-                return cached
-        markets = ex_call(bingx.load_markets, True)
-        crypto = []
-        for symbol, market in markets.items():
-            if not market.get("swap") or not market.get("active", True):
-                continue
-            if market.get("quote") == "USDT" and market.get("settle") == "USDT":
-                if not _is_excluded_crypto(symbol):
-                    crypto.append(symbol)
-        merged = sorted(
-            set(crypto + US_STOCKS_AND_ETFS + FOREX_AND_METALS + INDICES_TICKERS)
-        )
-        ordered = _prioritize_universe(merged) or [
-            "SOXS",
-            "SPY",
-            "BTC/USDT:USDT",
-            "ETH/USDT:USDT",
-            "GC=F",
-        ]
-        with cache_lock:
-            _all_markets_cache = ordered
-            _markets_cache_time = time.time()
-        return ordered
+            if not cached or age > 1800:
+                cached = []
+        if not cached:
+            markets = ex_call(bingx.load_markets, True)
+            crypto = []
+            for symbol, market in markets.items():
+                if not market.get("swap") or not market.get("active", True):
+                    continue
+                if market.get("quote") == "USDT" and market.get("settle") == "USDT":
+                    if not _is_excluded_crypto(symbol):
+                        crypto.append(symbol)
+            merged = sorted(
+                set(crypto + US_STOCKS_AND_ETFS + FOREX_AND_METALS + INDICES_TICKERS)
+            )
+            cached = _prioritize_universe(merged) or [
+                "SOXS",
+                "SPY",
+                "BTC/USDT:USDT",
+                "ETH/USDT:USDT",
+                "GC=F",
+            ]
+            with cache_lock:
+                _all_markets_cache = cached
+                _markets_cache_time = time.time()
+
+        if auto_scan and len(cached) > MAX_AUTO_SCAN_SYMBOLS:
+            return cached[:MAX_AUTO_SCAN_SYMBOLS]
+        return cached
     except Exception as exc:
         logger.error("Market universe error: %s", exc)
         return ["SOXS", "SPY", "BTC/USDT:USDT", "ETH/USDT:USDT", "GC=F"]
@@ -590,7 +658,7 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=120, use_cache=True):
         base = sym.split(":")[0].split("/")[0]
         if base.endswith("USDT") and len(base) > 4:
             base = base[:-4]
-        min_bars = 4 if timeframe in ("1w", "1m") else 8
+        min_bars = 4 if timeframe in ("1w", "1m") else 6
         for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
             try:
                 bars = ex_call(bingx.fetch_ohlcv, c_sym, timeframe=timeframe, limit=limit)
@@ -601,7 +669,7 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=120, use_cache=True):
                     return res
             except Exception as exc:
                 logger.debug("BingX OHLCV %s %s: %s", c_sym, timeframe, exc)
-            time.sleep(0.03)
+            time.sleep(0.02)
 
         if is_crypto_pair:
             return None, None, "unknown"
@@ -716,7 +784,7 @@ def get_btc_bullish_status(force=False):
     try:
         _, daily, _ = fetch_ohlcv("BTC/USDT:USDT", "1d", 80, use_cache=not force)
         _, h4, _ = fetch_ohlcv("BTC/USDT:USDT", "4h", 120, use_cache=not force)
-        if not daily or len(daily) < 8:
+        if not daily or len(daily) < 6:
             return True
         d_bias = engine._timeframe_bias(engine.prepare_dataframe(daily), "1D")
         h4_bias = (
@@ -724,7 +792,7 @@ def get_btc_bullish_status(force=False):
             if h4
             else {"bias": "BULLISH"}
         )
-        is_bull = bool(d_bias["bias"] == "BULLISH" and h4_bias["bias"] != "BEARISH")
+        is_bull = bool(d_bias["bias"] != "BEARISH" and h4_bias["bias"] != "BEARISH")
         with cache_lock:
             _btc_regime_cache["bullish"] = is_bull
             _btc_regime_cache["ts"] = now_ts
@@ -741,7 +809,7 @@ def get_macro_long_regime(force=False):
     for sym in leaders:
         resolved, d_bars, _ = fetch_ohlcv(sym, "1d", 80, use_cache=not force)
         _, h4_bars, _ = fetch_ohlcv(sym, "4h", 120, use_cache=not force)
-        if not resolved or not d_bars or len(d_bars) < 8:
+        if not resolved or not d_bars or len(d_bars) < 6:
             continue
         d_tf = engine._timeframe_bias(engine.prepare_dataframe(d_bars), "1D")
         h4_tf = (
@@ -877,7 +945,7 @@ def analyze_symbol(
 
         use_cache = not manual
         resolved, daily, asset_type = fetch_ohlcv(symbol_raw, "1d", 100, use_cache=use_cache)
-        if not resolved or not daily or len(daily) < 8:
+        if not resolved or not daily or len(daily) < 6:
             if manual:
                 tg_send(
                     f"❌ الأصل <code>{symbol_raw}</code> غير متوفر أو بياناته غير كافية.",
@@ -993,6 +1061,12 @@ def analyze_symbol(
                     "🏦 <b>INDEX:</b> Breadth / Structure Check | Macro Risk: Check Events\n"
                 )
 
+            candle_line = (
+                f"🕯️ <b>Demand Candle:</b> <code>{details.get('demand_candle')}</code>\n"
+                if details.get("demand_candle") and details.get("demand_candle") != "No Demand Candle"
+                else ""
+            )
+
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 "🔥 <b>BEST PRE-MOVE SETUP</b>\n"
@@ -1006,6 +1080,7 @@ def analyze_symbol(
                 f"1H: <code>{details.get('tf_1h', 'N/A')}</code> | 15M: <code>{details.get('tf_15m', 'N/A')}</code>\n"
                 f"📊 <b>Mode:</b> <code>{details.get('entry_mode', 'PULLBACK')}</code> | "
                 f"📊 <b>Volume:</b> <code>{details.get('volume_label', 'Normal')}</code>\n"
+                f"{candle_line}"
                 f"{extra_block}"
                 f"💧 <b>Liquidity Pool:</b> <code>{format_num(details.get('liquidity_pool'), d)}</code> | "
                 f"🏦 <b>Support:</b> <code>{format_num(details.get('support'), d)}</code> | "
@@ -1045,14 +1120,14 @@ def analyze_symbol(
                 f"• Regime: {l_d.get('1m', 'N/A')}\n"
                 f"• 1D/4H: {l_d.get('1w', 'N/A')}\n"
                 f"• 1H/Vol: {l_d.get('1d', 'N/A')}\n"
-                f"• 15m: {l_d.get('15m', 'N/A')}"
+                f"• 15m/Candle: {l_d.get('15m', 'N/A')}"
             )
             tg_send(
                 f"⚪ <code>{resolved}</code>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 "🔒 تم تفعيل منع مطاردة الـ Pump والرفض الصارم.\n"
-                "النظام يبحث عن مرحلة التجميع أو الاختراق + إعادة الاختبار.\n\n"
+                "النظام يبحث عن التجميع أو الاختراق + إعادة الاختبار أو شموع الطلب.\n\n"
                 f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
                 chat_id,
             )
@@ -1080,7 +1155,7 @@ def run_full_scan(chat_id=None):
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
-        symbols = get_full_market_universe()
+        symbols = get_full_market_universe(auto_scan=(chat_id is None))
         found = 0
         direction_counts = {"TOTAL": 0, "CRYPTO": 0, "EQUITY_FX": 0}
         for sym in symbols:
@@ -1097,7 +1172,7 @@ def run_full_scan(chat_id=None):
             except Exception as exc:
                 _inc_stat("errors", 1)
                 logger.debug("Scan skip %s: %s", sym, exc)
-            time.sleep(0.08)
+            time.sleep(0.05)
 
         with stats_lock:
             stats_snap = dict(scan_stats)
@@ -1138,7 +1213,7 @@ def background_auto_scheduler():
 
 HELP_TEXT = (
     "🔥 MULTI-MARKET PRE-MOVE SCANNER\n━━━━━━━━━━━━━━━━━━\n\n"
-    "🎯 الهدف: رصد التجميع / الانضغاط / الاختراق وإعادة الاختبار قبل الـ Pump\n"
+    "🎯 الهدف: رصد التجميع / الانضغاط / الاختراق وإعادة الاختبار + شموع الطلب\n"
     "🧭 الأسواق: Crypto + Forex + Stocks/ETFs + Indices\n"
     "📌 أرسل BTC أو ETH أو SOXS أو SPY أو EURUSD أو ^GSPC\n"
     "🔍 أرسل /scan لفحص الأسواق ومتابعة الصفقات.\n"
