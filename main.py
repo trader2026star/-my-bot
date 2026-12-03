@@ -84,7 +84,8 @@ _ohlcv_cache = {}
 OHLCV_CACHE_TTL_SECONDS = 300
 
 SIGNAL_COOLDOWN_SECONDS = 43200
-MAX_SAME_DIRECTION_PER_SCAN = 10
+MAX_TOTAL_SIGNALS_PER_SCAN = 12
+MAX_PER_DIRECTION_PER_SCAN = 8
 MAX_STOCKS_PER_SCAN = 5
 MAX_CRYPTO_PER_SCAN = 8
 MAX_AUTO_SCAN_SYMBOLS = 55
@@ -179,15 +180,10 @@ def _is_excluded_crypto(symbol):
     return False
 
 
-def _passes_strict_filters(signal, details, manual=False):
+def _passes_strict_filters(direction, signal, details, manual=False):
     if manual:
         return True
-    if not signal or not details:
-        return False
-
-    tf_1d = str(details.get("tf_1d") or "").upper()
-    regime = str(details.get("regime") or "").upper()
-    if tf_1d == "BEARISH" or "BEARISH" in regime:
+    if direction not in ("LONG", "SHORT") or not signal or not details:
         return False
 
     try:
@@ -264,7 +260,6 @@ def db_init():
             )
             """
         )
-        # Restore snapshot from bot_state if tracked_positions is empty
         existing = db_query("SELECT COUNT(*) AS cnt FROM tracked_positions", one=True)
         if existing and int(existing["cnt"] or 0) == 0:
             snap = _get_state_kv("positions_snapshot", [])
@@ -321,18 +316,20 @@ def save_tracked_position(signal, symbol_raw, resolved):
             if (e_low > 0 and e_high > 0)
             else max(e_low, e_high)
         )
+        direction = str(signal.get("direction") or "LONG").upper()
         now_ts = time.time()
         sig_id = str(signal.get("signal_id") or uuid.uuid4().hex[:16])
         db_query(
             """
             INSERT OR REPLACE INTO tracked_positions
             (signal_id, symbol_raw, resolved, direction, entry_price, stop_loss, tp1, tp2, tp3, last_action, created_ts, updated_ts)
-            VALUES (?, ?, ?, 'LONG', ?, ?, ?, ?, ?, 'NEW', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'NEW', ?, ?)
             """,
             (
                 sig_id,
                 symbol_raw,
                 resolved,
+                direction,
                 entry_mid,
                 float(signal.get("stop_loss") or 0.0),
                 float(tps[0]),
@@ -827,7 +824,7 @@ def get_macro_long_regime(force=False):
             icon = "🟡"
         lines.append(f"{icon} {short_name} (1D/4H): {d_tf['bias']} / {h4_tf['bias']}")
 
-    title = "🔥 رادار MULTI-MARKET PRE-MOVE SCANNER"
+    title = "🔥 رادار MULTI-MARKET (صاعد / هابط / عرضي)"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -891,9 +888,10 @@ def monitor_tracked_positions(chat_id=None):
             else:
                 continue
 
+            side = str(pos.get("direction") or "LONG").upper()
             tps = [pos["tp1"], pos["tp2"], pos["tp3"]]
             res = engine.evaluate_open_position(
-                direction="LONG",
+                direction=side,
                 entry_price=pos["entry_price"],
                 stop_loss=pos["stop_loss"],
                 take_profits=tps,
@@ -906,9 +904,9 @@ def monitor_tracked_positions(chat_id=None):
 
             d = decimals_for(current_price)
             msg = (
-                "🔥 <b>متابعة صفقة — MULTI-MARKET PRE-MOVE</b>\n"
+                "🔥 <b>متابعة صفقة — ADAPTIVE REGIME SCANNER</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> (LONG)\n"
+                f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر الحالي:</b> <code>{format_num(current_price, d)}</code>\n"
                 f"📍 <b>الدخول المرجعي:</b> <code>{format_num(pos['entry_price'], d)}</code>\n"
                 f"🥇 <b>TP1:</b> <code>{format_num(pos['tp1'], d)}</code>\n"
@@ -971,7 +969,7 @@ def analyze_symbol(
                     )
                 )
                 tg_send(
-                    f"📌 <b>صفقة نشطة (PRE-MOVE):</b> <code>{active_pos['resolved']}</code>\n"
+                    f"📌 <b>صفقة نشطة:</b> <code>{active_pos['resolved']}</code> ({active_pos['direction']})\n"
                     "━━━━━━━━━━━━━━━━━━\n"
                     f"💵 <b>السعر الحالي:</b> <code>{format_num(curr_p, d_pos)}</code>\n"
                     f"📍 <b>الدخول:</b> <code>{format_num(active_pos['entry_price'], d_pos)}</code>\n"
@@ -1007,19 +1005,29 @@ def analyze_symbol(
         details = (signal or {}).get("details", {}) or {}
         sig_score = int((signal or {}).get("score", 0))
 
-        if direction == "LONG" and _passes_strict_filters(signal, details, manual=manual):
+        if direction in ("LONG", "SHORT") and _passes_strict_filters(
+            direction, signal, details, manual=manual
+        ):
             if not manual:
                 if _is_duplicate_active_position(resolved):
                     return False, signal
                 if direction_counts is not None:
-                    if direction_counts.get("TOTAL", 0) >= MAX_SAME_DIRECTION_PER_SCAN:
+                    if direction_counts.get("TOTAL", 0) >= MAX_TOTAL_SIGNALS_PER_SCAN:
                         return False, signal
-                    if asset_type == "crypto" and direction_counts.get("CRYPTO", 0) >= MAX_CRYPTO_PER_SCAN:
+                    if direction_counts.get(direction, 0) >= MAX_PER_DIRECTION_PER_SCAN:
                         return False, signal
-                    if asset_type in ("stock", "forex", "index") and direction_counts.get("EQUITY_FX", 0) >= MAX_STOCKS_PER_SCAN:
+                    if (
+                        asset_type == "crypto"
+                        and direction_counts.get("CRYPTO", 0) >= MAX_CRYPTO_PER_SCAN
+                    ):
+                        return False, signal
+                    if (
+                        asset_type in ("stock", "forex", "index")
+                        and direction_counts.get("EQUITY_FX", 0) >= MAX_STOCKS_PER_SCAN
+                    ):
                         return False, signal
 
-            key = resolved.split("/")[0]
+            key = f"{resolved.split('/')[0]}:{direction}"
             now_ts = time.time()
             with cache_lock:
                 last_sent = _sent_signals_cache.get(key, 0)
@@ -1063,19 +1071,27 @@ def analyze_symbol(
 
             candle_line = (
                 f"🕯️ <b>Demand Candle:</b> <code>{details.get('demand_candle')}</code>\n"
-                if details.get("demand_candle") and details.get("demand_candle") != "No Demand Candle"
+                if direction == "LONG"
+                and details.get("demand_candle")
+                and details.get("demand_candle") != "No Demand Candle"
                 else ""
+            )
+            dir_badge = "🟢 LONG (شراء)" if direction == "LONG" else "🔴 SHORT (بيع)"
+            invalidation_txt = (
+                f"إغلاق واضح أسفل <code>{format_num(signal.get('stop_loss'), d)}</code> أو فشل إعادة الاختبار."
+                if direction == "LONG"
+                else f"إغلاق واضح أعلى <code>{format_num(signal.get('stop_loss'), d)}</code> أو فشل رفض منطقة العرض."
             )
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "🔥 <b>BEST PRE-MOVE SETUP</b>\n"
+                f"🔥 <b>ADAPTIVE SETUP — {dir_badge}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>Asset:</b> <code>{resolved}</code>\n"
                 f"🏷️ <b>Market:</b> {market_tag} | 🏦 <b>Venue:</b> {venue_tag}\n"
                 f"💰 <b>Current Price:</b> <code>{format_num(price, d)}</code>\n"
                 f"⭐ <b>Score:</b> <code>{sig_score}/100</code> ({details.get('quality', 'GOOD')})\n"
-                f"📈 <b>Market Regime:</b> {details.get('regime', '🟢 BULLISH')}\n"
+                f"📈 <b>Market Regime:</b> {details.get('regime', '🟡 NEUTRAL')}\n"
                 f"1D: <code>{details.get('tf_1d', 'N/A')}</code> | 4H: <code>{details.get('tf_4h', 'N/A')}</code> | "
                 f"1H: <code>{details.get('tf_1h', 'N/A')}</code> | 15M: <code>{details.get('tf_15m', 'N/A')}</code>\n"
                 f"📊 <b>Mode:</b> <code>{details.get('entry_mode', 'PULLBACK')}</code> | "
@@ -1085,14 +1101,14 @@ def analyze_symbol(
                 f"💧 <b>Liquidity Pool:</b> <code>{format_num(details.get('liquidity_pool'), d)}</code> | "
                 f"🏦 <b>Support:</b> <code>{format_num(details.get('support'), d)}</code> | "
                 f"🚧 <b>Resistance:</b> <code>{format_num(details.get('resistance'), d)}</code>\n\n"
-                f"🟢 <b>Entry Zone:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code>\n"
+                f"📍 <b>Entry Zone:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code>\n"
                 f"🛑 <b>Stop Loss:</b> <code>{format_num(signal.get('stop_loss'), d)}</code> (Risk <code>{details.get('risk_pct', 0)}%</code>)\n"
                 f"🎯 <b>TP1:</b> <code>{format_num(tps[0], d)}</code> ({rr_tp1})\n"
                 f"🎯 <b>TP2:</b> <code>{format_num(tps[1], d)}</code> ({rr_tp2})\n"
                 f"🎯 <b>TP3:</b> <code>{format_num(tps[2], d)}</code>\n"
                 f"📐 <b>Position Size (1% Risk):</b> <code>{details.get('position_size_units', 'N/A')}</code> units\n\n"
                 f"🧠 <b>SETUP REASON:</b>\n<code>{signal.get('reason', '')}</code>\n"
-                f"⚠️ <b>INVALIDATION:</b> إغلاق واضح أسفل <code>{format_num(signal.get('stop_loss'), d)}</code> أو فشل إعادة الاختبار."
+                f"⚠️ <b>INVALIDATION:</b> {invalidation_txt}"
             )
             sent = tg_send(msg, chat_id)
             if sent:
@@ -1102,6 +1118,7 @@ def analyze_symbol(
                 save_tracked_position(signal, symbol_raw, resolved)
                 if not manual and direction_counts is not None:
                     direction_counts["TOTAL"] = direction_counts.get("TOTAL", 0) + 1
+                    direction_counts[direction] = direction_counts.get(direction, 0) + 1
                     if asset_type == "crypto":
                         direction_counts["CRYPTO"] = direction_counts.get("CRYPTO", 0) + 1
                     else:
@@ -1116,7 +1133,7 @@ def analyze_symbol(
             )
             l_d = ((details.get("diagnostics") or {}).get("LONG") or {})
             diag_text = (
-                f"• المرشح: {details.get('best_candidate', 'PRE-MOVE')}\n"
+                f"• المرشح: {details.get('best_candidate', 'ADAPTIVE')}\n"
                 f"• Regime: {l_d.get('1m', 'N/A')}\n"
                 f"• 1D/4H: {l_d.get('1w', 'N/A')}\n"
                 f"• 1H/Vol: {l_d.get('1d', 'N/A')}\n"
@@ -1126,8 +1143,8 @@ def analyze_symbol(
                 f"⚪ <code>{resolved}</code>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                "🔒 تم تفعيل منع مطاردة الـ Pump والرفض الصارم.\n"
-                "النظام يبحث عن التجميع أو الاختراق + إعادة الاختبار أو شموع الطلب.\n\n"
+                "🔒 النظام يتكيف مع الصاعد والهابط والعرضي مع منع المطاردة العشوائية.\n"
+                "يبحث عن فرص LONG و SHORT حسب حالة السوق وشموع الطلب/الرفض.\n\n"
                 f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
                 chat_id,
             )
@@ -1143,7 +1160,7 @@ def analyze_symbol(
 def run_full_scan(chat_id=None):
     if not scan_lock.acquire(blocking=False):
         if chat_id:
-            tg_send("⏳ يوجد فحص PRE-MOVE قيد التشغيل حاليًا.", chat_id)
+            tg_send("⏳ يوجد فحص قيد التشغيل حاليًا.", chat_id)
         return
     try:
         monitor_tracked_positions(chat_id=chat_id)
@@ -1151,13 +1168,19 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if chat_id:
             tg_send(
-                "🔥 جارٍ فحص الأسواق عبر MULTI-MARKET PRE-MOVE SCANNER...\n"
+                "🔥 جارٍ فحص الأسواق (صاعد / هابط / عرضي)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
         symbols = get_full_market_universe(auto_scan=(chat_id is None))
         found = 0
-        direction_counts = {"TOTAL": 0, "CRYPTO": 0, "EQUITY_FX": 0}
+        direction_counts = {
+            "TOTAL": 0,
+            "LONG": 0,
+            "SHORT": 0,
+            "CRYPTO": 0,
+            "EQUITY_FX": 0,
+        }
         for sym in symbols:
             try:
                 ok, _ = analyze_symbol(
@@ -1177,14 +1200,14 @@ def run_full_scan(chat_id=None):
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "PRE-MOVE scan complete: total=%s, found=%s, stats=%s",
+            "Adaptive scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if chat_id:
             tg_send(
-                f"✅ انتهى فحص MULTI-MARKET PRE-MOVE.\n\n🔎 الأصول المفحوصة: {len(symbols)}\n🔥 فرص جاهزة: {found}",
+                f"✅ انتهى الفحص الشامل.\n\n🔎 الأصول المفحوصة: {len(symbols)}\n🔥 فرص جاهزة: {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})",
                 chat_id,
             )
     except Exception as exc:
@@ -1201,19 +1224,20 @@ def background_auto_scheduler():
     while True:
         try:
             if TELEGRAM_CHAT_ID:
-                logger.info("PRE-MOVE scheduler starting cycle")
+                logger.info("Adaptive scheduler starting cycle")
                 run_full_scan()
-                logger.info("PRE-MOVE scheduler finished cycle")
+                logger.info("Adaptive scheduler finished cycle")
             else:
-                logger.warning("PRE-MOVE scheduler skipped: TELEGRAM_CHAT_ID is empty")
+                logger.warning("Adaptive scheduler skipped: TELEGRAM_CHAT_ID is empty")
         except Exception as exc:
             logger.exception("Scheduler error: %s", exc)
         time.sleep(SCAN_INTERVAL_SECONDS)
 
 
 HELP_TEXT = (
-    "🔥 MULTI-MARKET PRE-MOVE SCANNER\n━━━━━━━━━━━━━━━━━━\n\n"
-    "🎯 الهدف: رصد التجميع / الانضغاط / الاختراق وإعادة الاختبار + شموع الطلب\n"
+    "🔥 ADAPTIVE MULTI-MARKET SCANNER\n━━━━━━━━━━━━━━━━━━\n\n"
+    "🎯 يتكيف مع السوق الصاعد والهابط والعرضي (LONG / SHORT)\n"
+    "🕯️ يدمج شموع الطلب (9 أنماط) ومناطق السيولة/العرض\n"
     "🧭 الأسواق: Crypto + Forex + Stocks/ETFs + Indices\n"
     "📌 أرسل BTC أو ETH أو SOXS أو SPY أو EURUSD أو ^GSPC\n"
     "🔍 أرسل /scan لفحص الأسواق ومتابعة الصفقات.\n"
@@ -1241,7 +1265,7 @@ def handle_update(data):
         elif cmd == "/regime":
             info = get_macro_long_regime(force=True)
             tg_send(
-                f"🔥 جاهزية السوق (PRE-MOVE)\n━━━━━━━━━━━━━━━━━━\n{info['summary']}",
+                f"🔥 جاهزية السوق\n━━━━━━━━━━━━━━━━━━\n{info['summary']}",
                 chat_id,
             )
         elif cmd in ("/scan", "/gainers"):
@@ -1253,11 +1277,11 @@ def handle_update(data):
             if not pos_list:
                 tg_send("📭 لا توجد صفقات نشطة حالياً.", chat_id)
             else:
-                lines = ["🔥 الصفقات النشطة (PRE-MOVE):\n"]
+                lines = ["🔥 الصفقات النشطة:\n"]
                 for p in pos_list:
                     d = decimals_for(p["entry_price"])
                     lines.append(
-                        f"• {p['resolved']} (LONG) | دخول: {format_num(p['entry_price'], d)} | "
+                        f"• {p['resolved']} ({p['direction']}) | دخول: {format_num(p['entry_price'], d)} | "
                         f"TP1: {format_num(p['tp1'], d)} | TP2: {format_num(p['tp2'], d)} | "
                         f"حالة: {p['last_action']}"
                     )
@@ -1278,7 +1302,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "MULTI_MARKET_PRE_MOVE",
+            "strategy": "ADAPTIVE_REGIME_SCANNER",
             "stats": stats_snap,
         }
     )
@@ -1304,7 +1328,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with MULTI_MARKET_PRE_MOVE strategy.")
+    logger.info("Bot bootstrapped with ADAPTIVE_REGIME_SCANNER strategy.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
