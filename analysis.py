@@ -8,7 +8,7 @@ logger = logging.getLogger("StrategyEngine")
 
 SIGNAL_EXPIRY_SECONDS = 86400 * 7
 MIN_SCORE_DEFAULT = 75
-MIN_TP2_RR = 1.45
+MIN_TP2_RR = 1.40
 
 
 def _now_iso():
@@ -49,13 +49,13 @@ def build_signal(
 
 
 class StrategyEngine:
-    """MULTI-MARKET PRE-MOVE SCANNER engine:
-    - Detects pre-move setups (Accumulation -> Compression -> Breakout / Retest -> Confirmation)
-    - Detects 9 Bullish Demand Candle Confirmations (Engulfing, Morning Star, Pin Bar, FVG,
-      Marubozu, Three White Soldiers, Harami, Inverted Hammer, Twin Pin Bar)
-    - Multi-timeframe alignment (1D, 4H, 1H, 15M) + Liquidity Sweep/Reclaim + BOS/CHoCH
-    - Anti-Chase & Hard Rejection filters against vertical pumps, overbought extremes, and poor R:R
-    - Position sizing (Capital * Risk% / Stop Distance), SL/TP plan, and post-TP momentum guard
+    """REGIME-ADAPTIVE MULTI-MARKET SCANNER engine:
+    - Adapts seamlessly to BULLISH, BEARISH, and NEUTRAL (range-bound) market regimes
+    - Detects 9 bullish demand-zone candlestick confirmations (Engulfing, Morning Star, Pin Bar,
+      Bullish FVG, Marubozu, Three White Soldiers, Bullish Harami, Inverted Hammer, Twin Pin Bar)
+      plus bearish rejection/supply setups for SHORTs
+    - Builds LONG and SHORT trade plans with structure + ATR stop-loss, R:R checks,
+      position sizing, and post-TP momentum evaluation
     """
 
     def __init__(self, capital=10000.0, risk_per_trade=0.01, min_score=MIN_SCORE_DEFAULT):
@@ -164,7 +164,6 @@ class StrategyEngine:
             return pd.DataFrame()
 
     def _closed_slice(self, df, min_required=4):
-        """Returns closed candles (excluding the latest forming bar when enough bars exist)."""
         if df is None or df.empty:
             return pd.DataFrame()
         if len(df) > max(2, min_required):
@@ -186,17 +185,7 @@ class StrategyEngine:
         return highs, lows
 
     def _detect_demand_candle_patterns(self, df_15m, df_1h, demand_zone=None):
-        """Detects the 9 bullish demand-zone candlestick confirmations shown in the reference chart:
-        1. Bullish Engulfing
-        2. Morning Star
-        3. Pin Bar (Hammer)
-        4. Bullish FVG / Gap
-        5. Marubozu
-        6. Three White Soldiers
-        7. Bullish Harami
-        8. Inverted Hammer
-        9. Twin Pin Bar
-        """
+        """Detects the 9 bullish demand-zone candlestick confirmations from the reference chart."""
         result = {
             "patterns": [],
             "primary_pattern": None,
@@ -220,7 +209,9 @@ class StrategyEngine:
         if demand_zone is not None and float(demand_zone) > 0:
             dz = float(demand_zone)
             ref_low = min(l[-1], l[-2])
-            near_demand = abs(ref_low - dz) / max(dz, 1e-12) <= 0.035 or ref_low <= dz * 1.015
+            near_demand = (
+                abs(ref_low - dz) / max(dz, 1e-12) <= 0.035 or ref_low <= dz * 1.015
+            )
 
         found = []
 
@@ -243,7 +234,9 @@ class StrategyEngine:
         # 2. Morning Star
         if len(c) >= 3:
             c1_bear = (c[-3] < o[-3]) and (_body(-3) >= _rng(-3) * 0.45)
-            c2_small = (_body(-2) <= _rng(-2) * 0.35) and (max(o[-2], c[-2]) <= c[-3] * 1.002)
+            c2_small = (_body(-2) <= _rng(-2) * 0.35) and (
+                max(o[-2], c[-2]) <= c[-3] * 1.002
+            )
             c3_bull = (c[-1] > o[-1]) and (_body(-1) >= _rng(-1) * 0.50) and (
                 c[-1] >= (o[-3] + c[-3]) * 0.5
             )
@@ -326,7 +319,6 @@ class StrategyEngine:
         }
 
     def _volume_metrics(self, df, asset_type="crypto"):
-        """Calculates relative volume, volume expansion, and practical liquidity check."""
         try:
             if df is None or len(df) < 6:
                 return {
@@ -360,18 +352,14 @@ class StrategyEngine:
             prev_vol = float(vol.iloc[-2]) if len(vol) >= 2 else curr_vol
             rvol = round(curr_vol / max(avg_20, 1e-9), 2)
             expanded = rvol >= 1.12
-            confirmed = (
-                expanded
-                and (curr_vol >= prev_vol * 0.92)
-                and (float(closed["close"].iloc[-1]) >= float(closed["open"].iloc[-1]) * 0.998)
-            )
+            confirmed = expanded and (curr_vol >= prev_vol * 0.90)
 
             if rvol >= 1.5:
                 label = f"RVOL {rvol}x (Strong Expansion)"
             elif rvol > 1.0:
                 label = f"RVOL {rvol}x (Above Avg)"
             else:
-                label = f"RVOL {rvol}x (Quiet/Accumulation)"
+                label = f"RVOL {rvol}x (Quiet/Range)"
 
             return {
                 "ok": True,
@@ -390,17 +378,24 @@ class StrategyEngine:
             }
 
     def _detect_accumulation_and_compression(self, df_4h, df_1h):
-        """Detects accumulation, higher lows, volatility compression, and breakout/retest."""
         res = {
             "accumulation": False,
+            "distribution": False,
             "compression": False,
             "hh": False,
             "hl": False,
+            "lh": False,
+            "ll": False,
             "bos_choch": False,
+            "bear_bos_choch": False,
             "struct_tag": "NONE",
+            "bear_struct_tag": "NONE",
             "breakout": False,
             "retest": False,
+            "breakdown": False,
+            "short_retest": False,
             "entry_mode": "PULLBACK",
+            "short_entry_mode": "PULLBACK",
         }
         src = df_4h if (df_4h is not None and len(df_4h) >= 10) else df_1h
         if src is None or len(src) < 10:
@@ -410,8 +405,10 @@ class StrategyEngine:
         highs, lows = self._swings(closed.tail(40).reset_index(drop=True), left=2, right=2)
         if len(highs) >= 2:
             res["hh"] = bool(highs[-1][1] > highs[-2][1])
+            res["lh"] = bool(highs[-1][1] < highs[-2][1])
         if len(lows) >= 2:
             res["hl"] = bool(lows[-1][1] > lows[-2][1])
+            res["ll"] = bool(lows[-1][1] < lows[-2][1])
 
         recent = closed.tail(16)
         ranges = (recent["high"] - recent["low"]) / recent["close"].replace(0, np.nan)
@@ -441,6 +438,11 @@ class StrategyEngine:
             and last_close >= range_low * 1.005
             and last_close <= range_high * 1.045
         )
+        res["distribution"] = bool(
+            (res["lh"] or res["compression"])
+            and last_close <= range_high * 0.995
+            and last_close >= range_low * 0.955
+        )
 
         if highs and last_close > highs[-1][1]:
             res["bos_choch"] = True
@@ -448,6 +450,13 @@ class StrategyEngine:
         elif len(lows) >= 2 and lows[-1][1] > lows[-2][1] and last_close > prev_close:
             res["bos_choch"] = True
             res["struct_tag"] = "CHoCH"
+
+        if lows and last_close < lows[-1][1]:
+            res["bear_bos_choch"] = True
+            res["bear_struct_tag"] = "BOS" if res["ll"] else "CHoCH"
+        elif len(highs) >= 2 and highs[-1][1] < highs[-2][1] and last_close < prev_close:
+            res["bear_bos_choch"] = True
+            res["bear_struct_tag"] = "CHoCH"
 
         broke_level = (last_close > range_high) or (prev_close > range_high)
         retested_level = (
@@ -458,21 +467,39 @@ class StrategyEngine:
         res["breakout"] = bool(broke_level)
         res["retest"] = bool(retested_level)
         res["entry_mode"] = "BREAKOUT_RETEST" if retested_level else "PULLBACK"
+
+        broke_down = (last_close < range_low) or (prev_close < range_low)
+        retested_down = (
+            broke_down
+            and (float(closed["high"].iloc[-1]) >= range_low * 0.985)
+            and (last_close <= range_low * 1.006)
+        )
+        res["breakdown"] = bool(broke_down)
+        res["short_retest"] = bool(retested_down)
+        res["short_entry_mode"] = "BREAKDOWN_RETEST" if retested_down else "PULLBACK_SHORT"
         return res
 
     def _detect_liquidity_and_momentum_15m(self, df_15m, df_1h):
-        """Detects 15m liquidity sweep + reclaim, RSI structure/divergence, and anti-chase flags."""
         out = {
             "sweep": False,
             "reclaim": False,
+            "bear_sweep": False,
+            "bear_reject": False,
             "rsi_15m": 50.0,
             "rsi_ok": True,
+            "rsi_short_ok": True,
             "div_ok": False,
+            "bear_div_ok": False,
             "vertical_pump": False,
+            "vertical_dump": False,
             "overextended": False,
+            "oversold_extended": False,
             "ok": True,
+            "short_ok": True,
             "score": 0,
+            "short_score": 0,
             "reason": "15m N/A",
+            "short_reason": "15m Short N/A",
         }
         src = df_15m if (df_15m is not None and len(df_15m) >= 10) else df_1h
         if src is None or len(src) < 10:
@@ -492,14 +519,26 @@ class StrategyEngine:
 
         six_ago_close = float(closes[-7]) if len(closes) >= 7 else float(closes[0])
         jump_pct = ((closes[-1] - six_ago_close) / max(six_ago_close, 1e-12)) * 100.0
+        drop_pct = ((six_ago_close - closes[-1]) / max(six_ago_close, 1e-12)) * 100.0
         max_recent_high = (
             float(np.max(highs[-16:])) if len(highs) >= 16 else float(np.max(highs))
         )
+        min_recent_low = (
+            float(np.min(lows[-16:])) if len(lows) >= 16 else float(np.min(lows))
+        )
+
         vertical_pump = (jump_pct >= 18.0 and closes[-1] >= max_recent_high * 0.992) or (
             rsi_now >= 76.0 and closes[-1] > opens[-1]
         )
         overextended = (rsi_now >= 75.0) or (
             (closes[-1] - ema20) > max(2.4 * atr15, closes[-1] * 0.035) and rsi_now >= 68.0
+        )
+
+        vertical_dump = (drop_pct >= 18.0 and closes[-1] <= min_recent_low * 1.008) or (
+            rsi_now <= 24.0 and closes[-1] < opens[-1]
+        )
+        oversold_extended = (rsi_now <= 25.0) or (
+            (ema20 - closes[-1]) > max(2.4 * atr15, closes[-1] * 0.035) and rsi_now <= 32.0
         )
 
         recent_swing_low = (
@@ -508,19 +547,38 @@ class StrategyEngine:
         sweep = bool(lows[-1] < recent_swing_low)
         reclaim = bool(sweep and closes[-1] > recent_swing_low and closes[-1] >= opens[-1])
 
+        recent_swing_high = (
+            float(np.max(highs[-11:-1]))
+            if len(highs) >= 12
+            else float(np.max(highs[:-1]))
+        )
+        bear_sweep = bool(highs[-1] > recent_swing_high)
+        bear_reject = bool(
+            bear_sweep and closes[-1] < recent_swing_high and closes[-1] <= opens[-1]
+        )
+
         div_ok = False
+        bear_div_ok = False
         if len(closes) >= 10 and len(rsi_s) >= 10:
             price_lower_low = closes[-1] <= float(np.min(closes[-9:-3])) * 1.003
             rsi_higher_low = rsi_now > float(np.min(rsi_s.iloc[-9:-3])) + 2.0
             div_ok = bool(
                 (price_lower_low and rsi_higher_low)
-                or (rsi_now > rsi_prev and 40.0 <= rsi_now <= 68.0)
+                or (rsi_now > rsi_prev and 40.0 <= rsi_now <= 69.0)
+            )
+
+            price_higher_high = closes[-1] >= float(np.max(closes[-9:-3])) * 0.997
+            rsi_lower_high = rsi_now < float(np.max(rsi_s.iloc[-9:-3])) - 2.0
+            bear_div_ok = bool(
+                (price_higher_high and rsi_lower_high)
+                or (rsi_now < rsi_prev and 31.0 <= rsi_now <= 62.0)
             )
 
         rsi_ok = bool(35.0 <= rsi_now <= 72.0 and not overextended)
+        rsi_short_ok = bool(28.0 <= rsi_now <= 68.0 and not oversold_extended)
+
         score = 0
         reasons = []
-
         if sweep:
             score += 5
             reasons.append("Sweep")
@@ -536,11 +594,9 @@ class StrategyEngine:
         else:
             score -= 10
             reasons.append(f"RSI({rsi_now:.1f}) Extreme")
-
         if div_ok:
             score += 5
             reasons.append("Momentum/Div+")
-
         if vertical_pump:
             score -= 20
             reasons.append("Vertical Pump!")
@@ -548,35 +604,77 @@ class StrategyEngine:
             score -= 12
             reasons.append("Anti-Chase Extended")
 
+        short_score = 0
+        short_reasons = []
+        if bear_sweep:
+            short_score += 5
+            short_reasons.append("High Sweep")
+        if bear_reject:
+            short_score += 5
+            short_reasons.append("Supply Reject")
+        if 32.0 <= rsi_now <= 62.0 and rsi_now <= rsi_prev:
+            short_score += 5
+            short_reasons.append(f"RSI({rsi_now:.1f}) Down")
+        elif rsi_short_ok:
+            short_score += 3
+            short_reasons.append(f"RSI({rsi_now:.1f}) OK")
+        else:
+            short_score -= 10
+            short_reasons.append(f"RSI({rsi_now:.1f}) Oversold")
+        if bear_div_ok:
+            short_score += 5
+            short_reasons.append("Bear Div+")
+        if vertical_dump:
+            short_score -= 20
+            short_reasons.append("Vertical Dump!")
+        if oversold_extended:
+            short_score -= 12
+            short_reasons.append("Anti-Chase Low")
+
         ok = bool(
             (not vertical_pump)
             and (not overextended)
             and (reclaim or closes[-1] >= opens[-1] * 0.997 or rsi_now >= rsi_prev)
+        )
+        short_ok = bool(
+            (not vertical_dump)
+            and (not oversold_extended)
+            and (bear_reject or closes[-1] <= opens[-1] * 1.003 or rsi_now <= rsi_prev)
         )
 
         out.update(
             {
                 "sweep": sweep,
                 "reclaim": reclaim,
+                "bear_sweep": bear_sweep,
+                "bear_reject": bear_reject,
                 "rsi_15m": rsi_now,
                 "rsi_ok": rsi_ok,
+                "rsi_short_ok": rsi_short_ok,
                 "div_ok": div_ok,
+                "bear_div_ok": bear_div_ok,
                 "vertical_pump": vertical_pump,
+                "vertical_dump": vertical_dump,
                 "overextended": overextended,
+                "oversold_extended": oversold_extended,
                 "ok": ok,
+                "short_ok": short_ok,
                 "score": score,
+                "short_score": short_score,
                 "reason": "، ".join(reasons) if reasons else "15m Neutral",
+                "short_reason": "، ".join(short_reasons) if short_reasons else "15m Short Neutral",
             }
         )
         return out
 
     def _timeframe_bias(self, df, tf_name):
-        """Evaluates directional bias (BULLISH / NEUTRAL / BEARISH) and EMA trend alignment."""
         if df is None or len(df) < 6:
             return {
                 "bias": "NEUTRAL",
                 "score": 2,
+                "short_score": 2,
                 "above_ema20": True,
+                "below_ema20": False,
                 "below_ema200": False,
                 "label": f"{tf_name}: NEUTRAL",
             }
@@ -588,26 +686,33 @@ class StrategyEngine:
         rsi = float(self.calculate_rsi(closed["close"]).iloc[-1])
 
         above_ema20 = c >= ema20 * 0.985
+        below_ema20 = c <= ema20 * 1.015
         stack_bull = (c >= ema20) and (ema20 >= ema50 * 0.99)
+        stack_bear = (c <= ema20) and (ema20 <= ema50 * 1.01)
         below_ema200 = c < ema200 * 0.985
 
         if stack_bull and rsi >= 44.0:
             bias = "BULLISH"
             score = 5
+            short_score = 0
             label = f"{tf_name}: BULLISH"
-        elif above_ema20 and rsi >= 36.0:
-            bias = "NEUTRAL"
-            score = 3
-            label = f"{tf_name}: NEUTRAL/REBOUND"
-        else:
+        elif stack_bear and rsi <= 56.0:
             bias = "BEARISH"
             score = 0
+            short_score = 5
             label = f"{tf_name}: BEARISH"
+        else:
+            bias = "NEUTRAL"
+            score = 3
+            short_score = 3
+            label = f"{tf_name}: NEUTRAL/RANGE"
 
         return {
             "bias": bias,
             "score": score,
+            "short_score": short_score,
             "above_ema20": above_ema20,
+            "below_ema20": below_ema20,
             "below_ema200": below_ema200,
             "ema20": ema20,
             "ema50": ema50,
@@ -616,7 +721,6 @@ class StrategyEngine:
         }
 
     def _levels_and_liquidity(self, df_1d, df_4h, df_1h, price, atr):
-        """Extracts key support, liquidity pool / swing low, and resistance targets."""
         try:
             parts_low = []
             parts_high = []
@@ -638,6 +742,15 @@ class StrategyEngine:
                     liq_pool = float(min(supports[idx_s], supports[idx_s + 1]))
                     break
 
+            supply_pool = float(resistances[0]) if resistances else float(price * 1.05)
+            for idx_r in range(len(resistances) - 1):
+                if (
+                    abs(resistances[idx_r] - resistances[idx_r + 1]) / max(price, 1e-12)
+                    <= 0.004
+                ):
+                    supply_pool = float(max(resistances[idx_r], resistances[idx_r + 1]))
+                    break
+
             support = float(supports[0]) if supports else float(price * 0.95)
             deep_support = float(supports[1]) if len(supports) > 1 else float(support * 0.97)
             tp1_res = float(resistances[0]) if resistances else float(price * 1.04)
@@ -648,6 +761,7 @@ class StrategyEngine:
                 "support": support,
                 "deep_support": deep_support,
                 "liquidity_pool": liq_pool,
+                "supply_pool": supply_pool,
                 "tp1_res": tp1_res,
                 "tp2_res": tp2_res,
                 "tp3_res": tp3_res,
@@ -657,13 +771,13 @@ class StrategyEngine:
                 "support": price * 0.95,
                 "deep_support": price * 0.92,
                 "liquidity_pool": price * 0.95,
+                "supply_pool": price * 1.05,
                 "tp1_res": price * 1.04,
                 "tp2_res": price * 1.08,
                 "tp3_res": price * 1.13,
             }
 
-    def _build_premove_plan(self, price, atr, levels, pa_info, m15_info):
-        """Builds Entry Zone, SL behind structure/sweep + ATR buffer, TP1/TP2/TP3, and R:R."""
+    def _build_long_plan(self, price, atr, levels, pa_info):
         if price <= 0 or atr <= 0:
             return None
 
@@ -701,15 +815,15 @@ class StrategyEngine:
 
         tp1 = (
             levels["tp1_res"]
-            if levels["tp1_res"] >= entry_mid + 1.0 * stop_dist
+            if levels["tp1_res"] >= entry_mid + 0.95 * stop_dist
             else entry_mid + 1.15 * stop_dist
         )
         tp2 = (
             levels["tp2_res"]
-            if levels["tp2_res"] >= entry_mid + 1.45 * stop_dist
+            if levels["tp2_res"] >= entry_mid + MIN_TP2_RR * stop_dist
             else entry_mid + 1.75 * stop_dist
         )
-        tp3 = max(levels["tp3_res"], tp2 + 0.65 * stop_dist, entry_mid + 2.40 * stop_dist)
+        tp3 = max(levels["tp3_res"], tp2 + 0.60 * stop_dist, entry_mid + 2.35 * stop_dist)
 
         tp2_rr = (tp2 - entry_mid) / stop_dist
         if tp2_rr < MIN_TP2_RR:
@@ -733,8 +847,79 @@ class StrategyEngine:
             "position_size_units": round(position_size_units, 4),
         }
 
-    def _momentum_after_target(self, candles_15m):
-        """Checks 15m momentum after TP1/TP2 to guide holding vs taking profit."""
+    def _build_short_plan(self, price, atr, levels, pa_info):
+        if price <= 0 or atr <= 0:
+            return None
+
+        atr_buf = max(0.35 * atr, price * 0.003)
+        if pa_info.get("short_retest"):
+            entry_low = (
+                max(price * 0.998, levels["tp1_res"] * 0.985)
+                if levels["tp1_res"] < price * 1.05
+                else price * 0.999
+            )
+            entry_high = max(entry_low * 1.008, entry_low + 0.5 * atr)
+        else:
+            bounce_span = min(0.85 * atr, price * 0.035)
+            entry_low = price * 1.004
+            entry_high = max(entry_low * 1.008, price + bounce_span)
+
+        if entry_low >= entry_high:
+            entry_high = entry_low * 1.01
+
+        entry_mid = (entry_low + entry_high) / 2.0
+        anchor_high = max(levels["tp1_res"], levels["supply_pool"])
+        if anchor_high <= entry_high:
+            anchor_high = entry_high * 1.015
+
+        sl = anchor_high + atr_buf
+        if sl <= entry_high * 1.005:
+            sl = entry_high + max(1.0 * atr, entry_high * 0.015)
+
+        stop_dist = sl - entry_mid
+        risk_pct = (stop_dist / max(entry_mid, 1e-12)) * 100.0
+        if stop_dist <= 0 or risk_pct > 12.0 or risk_pct < 0.45:
+            return None
+
+        sup1 = levels["support"]
+        sup2 = levels["deep_support"]
+        tp1 = (
+            sup1
+            if sup1 < entry_mid and (entry_mid - sup1) >= 0.95 * stop_dist
+            else entry_mid - 1.15 * stop_dist
+        )
+        tp2 = (
+            sup2
+            if sup2 < tp1 and (entry_mid - sup2) >= MIN_TP2_RR * stop_dist
+            else entry_mid - 1.75 * stop_dist
+        )
+        tp3 = min(tp2 - 0.60 * stop_dist, entry_mid - 2.35 * stop_dist)
+        if tp1 <= 0 or tp2 <= 0 or tp3 <= 0:
+            return None
+
+        tp2_rr = (entry_mid - tp2) / stop_dist
+        if tp2_rr < MIN_TP2_RR:
+            return None
+
+        risk_amount = self.capital * self.risk_per_trade
+        position_size_units = risk_amount / stop_dist
+
+        return {
+            "entry_low": entry_low,
+            "entry_high": entry_high,
+            "stop_loss": sl,
+            "tp1": tp1,
+            "tp2": tp2,
+            "tp3": tp3,
+            "risk_pct": round(risk_pct, 2),
+            "tp1_rr": round((entry_mid - tp1) / stop_dist, 2),
+            "tp2_rr": round(tp2_rr, 2),
+            "tp3_rr": round((entry_mid - tp3) / stop_dist, 2),
+            "risk_amount": round(risk_amount, 2),
+            "position_size_units": round(position_size_units, 4),
+        }
+
+    def _momentum_after_target(self, candles_15m, direction="LONG"):
         try:
             df = self.prepare_dataframe(candles_15m)
             closed = self._closed_slice(df, min_required=10)
@@ -746,6 +931,11 @@ class StrategyEngine:
             ema20 = float(self.calculate_ema(closed["close"], 20).iloc[-1])
             c_now = float(closed["close"].iloc[-1])
             o_now = float(closed["open"].iloc[-1])
+            if str(direction).upper() == "SHORT":
+                fading = (rsi_now > rsi_prev and rsi_now > 38.0) or (
+                    c_now > o_now and c_now > ema20
+                )
+                return not fading
             fading = (rsi_now < rsi_prev and rsi_now < 62.0) or (
                 c_now < o_now and c_now < ema20
             )
@@ -763,18 +953,48 @@ class StrategyEngine:
         candles_15m=None,
     ):
         try:
+            side = str(direction or "LONG").upper()
             sl = float(stop_loss)
             curr = float(current_price)
             tps = [float(x) for x in (take_profits or [])]
             tp1 = tps[0] if len(tps) > 0 else None
             tp2 = tps[1] if len(tps) > 1 else None
             tp3 = tps[2] if len(tps) > 2 else None
-            mom_strong = self._momentum_after_target(candles_15m)
+            mom_strong = self._momentum_after_target(candles_15m, direction=side)
+
+            if side == "SHORT":
+                if curr >= sl:
+                    return {
+                        "action": "STOP_HIT",
+                        "message": "🛑 تم ضرب وقف الخسارة (SHORT)؛ إغلاق الصفقة وانتظار فرصة جديدة.",
+                    }
+                if tp3 is not None and tp3 > 0 and curr <= tp3:
+                    return {
+                        "action": "TP3_REACHED",
+                        "message": "🚀 تحقق الهدف الثالث (TP3) للـ SHORT؛ إغلاق كامل الصفقة وحجز الأرباح.",
+                    }
+                if tp2 is not None and tp2 > 0 and curr <= tp2:
+                    if mom_strong is False:
+                        msg = "🎯 تحقق TP2 للـ SHORT مع ارتداد زخم 15m؛ يُفضّل جني الجزء الأكبر الآن."
+                    elif mom_strong is True:
+                        msg = "🎯 تحقق TP2 للـ SHORT والزخم الهابط مستمر؛ أمّن الأرباح واترك جزءاً نحو TP3."
+                    else:
+                        msg = "🎯 تحقق الهدف الثاني (TP2) للـ SHORT؛ جني الجزء الأساسي ومتابعة المتبقي نحو TP3."
+                    return {"action": "TP2_REACHED", "message": msg}
+                if tp1 is not None and tp1 > 0 and curr <= tp1:
+                    if mom_strong is False:
+                        msg = "🥇 تحقق TP1 للـ SHORT وتراجع الزخم الهابط؛ انقل الوقف إلى Breakeven واخرج مبكراً عند الارتداد."
+                    elif mom_strong is True:
+                        msg = "🥇 تحقق TP1 للـ SHORT بزخم هابط قوي؛ انقل الوقف إلى Breakeven وتابع نحو TP2."
+                    else:
+                        msg = "🥇 تحقق الهدف الأول (TP1) للـ SHORT؛ انقل الوقف إلى Breakeven وتابع نحو TP2."
+                    return {"action": "TP1_REACHED", "message": msg}
+                return {"action": "HOLD", "message": "⏳ صفقة SHORT قيد المتابعة نحو TP1."}
 
             if curr <= sl:
                 return {
                     "action": "STOP_HIT",
-                    "message": "🛑 تم ضرب وقف الخسارة؛ إغلاق الصفقة والانتظار لفرصة PRE-MOVE جديدة.",
+                    "message": "🛑 تم ضرب وقف الخسارة؛ إغلاق الصفقة والانتظار لفرصة جديدة.",
                 }
             if tp3 is not None and tp3 > 0 and curr >= tp3:
                 return {
@@ -797,16 +1017,13 @@ class StrategyEngine:
                 else:
                     msg = "🥇 تحقق الهدف الأول (TP1)؛ انقل الوقف إلى Breakeven وتابع نحو TP2."
                 return {"action": "TP1_REACHED", "message": msg}
-            return {
-                "action": "HOLD",
-                "message": "⏳ الصفقة قيد المتابعة نحو TP1.",
-            }
+            return {"action": "HOLD", "message": "⏳ الصفقة قيد المتابعة نحو TP1."}
         except Exception:
             return {"action": "HOLD", "message": "⏳ الصفقة قيد المتابعة."}
 
     def _make_neutral(
         self,
-        reason="WAIT — NO TRADE: PRE-MOVE conditions not fully confirmed",
+        reason="WAIT — NO TRADE: Regime setup conditions not confirmed",
         score=0,
         rsi=50,
         atr=0,
@@ -814,6 +1031,21 @@ class StrategyEngine:
     ):
         return build_signal(
             "NEUTRAL", 0, 0, 0, [], score, rsi, atr, reason, details or {}
+        )
+
+    def _decimals_for_price(self, price):
+        return (
+            10
+            if price < 0.0001
+            else 8
+            if price < 0.01
+            else 7
+            if price < 0.1
+            else 6
+            if price < 1
+            else 4
+            if price < 100
+            else 2
         )
 
     def analyze_market_structure(
@@ -885,11 +1117,13 @@ class StrategyEngine:
             bear_count = sum(
                 1 for t in (d_tf, h4_tf, h1_tf, m15_tf) if t["bias"] == "BEARISH"
             )
-            if bull_count >= 2 and btc_bullish and d_tf["bias"] != "BEARISH":
+            if bull_count >= 2 and bear_count == 0 and (btc_bullish or asset_type != "crypto"):
                 regime = "🟢 BULLISH"
-            elif bear_count >= 3 or (
-                asset_type == "crypto" and not btc_bullish and bull_count == 0
-            ):
+            elif bear_count >= 2 and bull_count == 0:
+                regime = "🔴 BEARISH"
+            elif bull_count > bear_count and btc_bullish and d_tf["bias"] != "BEARISH":
+                regime = "🟢 BULLISH"
+            elif bear_count > bull_count and d_tf["bias"] != "BULLISH":
                 regime = "🔴 BEARISH"
             else:
                 regime = "🟡 NEUTRAL"
@@ -912,216 +1146,254 @@ class StrategyEngine:
                         rsi=m15_info["rsi_15m"],
                         atr=atr_val,
                         details={
-                            "diagnostics": {"LONG": diag_rej},
-                            "best_candidate": "PRE-MOVE (15/75)",
+                            "diagnostics": {"LONG": diag_rej, "SHORT": diag_rej},
+                            "best_candidate": "REGIME-ADAPTIVE (15/75)",
                         },
                     ),
                 )
 
-            if m15_info["vertical_pump"] or m15_info["overextended"]:
-                diag_rej = dict(base_diag, score=20)
-                return (
-                    "NEUTRAL",
-                    0.0,
-                    self._make_neutral(
-                        f"HARD REJECTION / ANTI-CHASE: {m15_info['reason']}",
-                        score=20,
-                        rsi=m15_info["rsi_15m"],
-                        atr=atr_val,
-                        details={
-                            "diagnostics": {"LONG": diag_rej},
-                            "best_candidate": "PRE-MOVE (20/75)",
-                        },
-                    ),
-                )
-
-            if regime == "🔴 BEARISH" and not (
-                pa_info["bos_choch"] and (m15_info["reclaim"] or candle_info["primary_pattern"])
-            ):
-                diag_rej = dict(base_diag, score=25)
-                return (
-                    "NEUTRAL",
-                    0.0,
-                    self._make_neutral(
-                        "HARD REJECTION: السوق هابط ولا يوجد انعكاس مؤكد",
-                        score=25,
-                        rsi=m15_info["rsi_15m"],
-                        atr=atr_val,
-                        details={
-                            "diagnostics": {"LONG": diag_rej},
-                            "best_candidate": "PRE-MOVE (25/75)",
-                        },
-                    ),
-                )
-
-            pa_score = (
-                (5 if pa_info["hh"] else 0)
-                + (5 if pa_info["hl"] else 0)
-                + (5 if pa_info["breakout"] else 0)
-                + (5 if pa_info["retest"] else 0)
-            )
-            mtf_score = (
-                d_tf["score"] + h4_tf["score"] + h1_tf["score"] + m15_tf["score"]
-            )
             vol_score = (
                 (5 if vol_info["expanded"] else 0)
                 + (5 if vol_info["rvol"] >= 1.2 else 0)
                 + (5 if vol_info["confirmed"] else 0)
             )
-            struct_score = (5 if pa_info["bos_choch"] else 0) + (
-                5 if (pa_info["accumulation"] or pa_info["compression"]) else 0
-            )
-            liq_score = (5 if m15_info["sweep"] else 0) + (
-                5 if m15_info["reclaim"] else 0
-            )
-            mom_score = (5 if m15_info["rsi_ok"] else 0) + (
-                5 if m15_info["div_ok"] else 0
-            )
-            candle_score = candle_info["score"]
-
             deriv = derivatives or {}
-            deriv_score = 5 if asset_type == "crypto" else 0
-            if asset_type == "crypto" and deriv:
-                if deriv.get("crowded_long"):
-                    deriv_score = 0
-                elif deriv.get("healthy_oi"):
-                    deriv_score = 10
+            deriv_base = 5 if asset_type == "crypto" else 0
+            decimals = self._decimals_for_price(ref_price)
 
-            rs_score = (
-                5 if (d_tf["above_ema20"] and not h4_tf["below_ema200"]) else 2
-            )
+            # --- LONG evaluation (Trend Bullish, Range Bottom Rebound, or Bear Liquidity Reclaim) ---
+            long_candidate = None
+            if not (m15_info["vertical_pump"] or m15_info["overextended"]):
+                pa_long = (
+                    (5 if pa_info["hh"] else 0)
+                    + (5 if pa_info["hl"] else 0)
+                    + (5 if pa_info["breakout"] else 0)
+                    + (5 if pa_info["retest"] else 0)
+                )
+                mtf_long = (
+                    d_tf["score"] + h4_tf["score"] + h1_tf["score"] + m15_tf["score"]
+                )
+                struct_long = (5 if pa_info["bos_choch"] else 0) + (
+                    5 if (pa_info["accumulation"] or pa_info["compression"]) else 0
+                )
+                liq_long = (5 if m15_info["sweep"] else 0) + (
+                    5 if m15_info["reclaim"] else 0
+                )
+                mom_long = (5 if m15_info["rsi_ok"] else 0) + (
+                    5 if m15_info["div_ok"] else 0
+                )
+                rs_long = (
+                    5 if (d_tf["above_ema20"] and not h4_tf["below_ema200"]) else 2
+                )
+                pen_long = 6 if (regime == "🔴 BEARISH" and not m15_info["reclaim"]) else 0
 
-            penalty = 6 if h4_tf["below_ema200"] and not pa_info["bos_choch"] else 0
-            total_score = int(
-                round(
-                    min(
-                        100,
-                        max(
-                            0,
-                            pa_score
-                            + mtf_score
-                            + vol_score
-                            + struct_score
-                            + liq_score
-                            + mom_score
-                            + candle_score
-                            + deriv_score
-                            + rs_score
-                            - penalty,
-                        ),
+                long_score = int(
+                    round(
+                        min(
+                            100,
+                            max(
+                                0,
+                                pa_long
+                                + mtf_long
+                                + vol_score
+                                + struct_long
+                                + liq_long
+                                + mom_long
+                                + candle_info["score"]
+                                + deriv_base
+                                + rs_long
+                                - pen_long,
+                            ),
+                        )
                     )
                 )
-            )
-
-            neutral_bump = 3 if (regime == "🟡 NEUTRAL" and not candle_info["primary_pattern"]) else (
-                5 if regime == "🟡 NEUTRAL" else 0
-            )
-            eff_min = self.min_score + neutral_bump
-            setup_ready = (
-                total_score >= eff_min
-                and m15_info["ok"]
-                and (
-                    pa_info["accumulation"]
-                    or pa_info["compression"]
-                    or pa_info["breakout"]
-                    or m15_info["reclaim"]
-                    or bool(candle_info["primary_pattern"])
+                long_min = self.min_score + (
+                    4
+                    if (regime == "🟡 NEUTRAL" and not candle_info["primary_pattern"])
+                    else (2 if regime == "🟡 NEUTRAL" else (6 if regime == "🔴 BEARISH" else 0))
                 )
-            )
-
-            diag_long = dict(base_diag, score=total_score)
-
-            if setup_ready:
-                plan = self._build_premove_plan(
-                    ref_price, atr_val, levels, pa_info, m15_info
-                )
-                if plan:
-                    quality = (
-                        "🔥 STRONG SETUP"
-                        if total_score >= 85
-                        else "🟢 GOOD SETUP"
+                long_ready = (
+                    long_score >= long_min
+                    and m15_info["ok"]
+                    and (
+                        pa_info["accumulation"]
+                        or pa_info["compression"]
+                        or pa_info["breakout"]
+                        or m15_info["reclaim"]
+                        or bool(candle_info["primary_pattern"])
                     )
+                )
+                if long_ready:
+                    plan_l = self._build_long_plan(ref_price, atr_val, levels, pa_info)
+                    if plan_l:
+                        long_candidate = (long_score, plan_l)
+
+            # --- SHORT evaluation (Bearish Trend, Range Top Rejection, or Overbought Sweep) ---
+            short_candidate = None
+            if not (m15_info["vertical_dump"] or m15_info["oversold_extended"]):
+                pa_short = (
+                    (5 if pa_info["ll"] else 0)
+                    + (5 if pa_info["lh"] else 0)
+                    + (5 if pa_info["breakdown"] else 0)
+                    + (5 if pa_info["short_retest"] else 0)
+                )
+                mtf_short = (
+                    d_tf["short_score"]
+                    + h4_tf["short_score"]
+                    + h1_tf["short_score"]
+                    + m15_tf["short_score"]
+                )
+                struct_short = (5 if pa_info["bear_bos_choch"] else 0) + (
+                    5 if (pa_info["distribution"] or pa_info["compression"]) else 0
+                )
+                liq_short = (5 if m15_info["bear_sweep"] else 0) + (
+                    5 if m15_info["bear_reject"] else 0
+                )
+                mom_short = (5 if m15_info["rsi_short_ok"] else 0) + (
+                    5 if m15_info["bear_div_ok"] else 0
+                )
+                rs_short = 5 if (not d_tf["above_ema20"] or h4_tf["below_ema20"]) else 2
+                pen_short = 6 if (regime == "🟢 BULLISH" and not m15_info["bear_reject"]) else 0
+
+                short_score = int(
+                    round(
+                        min(
+                            100,
+                            max(
+                                0,
+                                pa_short
+                                + mtf_short
+                                + vol_score
+                                + struct_short
+                                + liq_short
+                                + mom_short
+                                + deriv_base
+                                + rs_short
+                                - pen_short,
+                            ),
+                        )
+                    )
+                )
+                short_min = self.min_score + (
+                    4 if regime == "🟡 NEUTRAL" else (6 if regime == "🟢 BULLISH" else 0)
+                )
+                short_ready = (
+                    short_score >= short_min
+                    and m15_info["short_ok"]
+                    and (
+                        pa_info["distribution"]
+                        or pa_info["compression"]
+                        or pa_info["breakdown"]
+                        or m15_info["bear_reject"]
+                        or m15_info["bear_sweep"]
+                    )
+                )
+                if short_ready:
+                    plan_s = self._build_short_plan(ref_price, atr_val, levels, pa_info)
+                    if plan_s:
+                        short_candidate = (short_score, plan_s)
+
+            chosen_side = None
+            chosen_score = 0
+            chosen_plan = None
+            if long_candidate and short_candidate:
+                if short_candidate[0] > long_candidate[0] and regime == "🔴 BEARISH":
+                    chosen_side, (chosen_score, chosen_plan) = "SHORT", short_candidate
+                else:
+                    chosen_side, (chosen_score, chosen_plan) = "LONG", long_candidate
+            elif long_candidate:
+                chosen_side, (chosen_score, chosen_plan) = "LONG", long_candidate
+            elif short_candidate:
+                chosen_side, (chosen_score, chosen_plan) = "SHORT", short_candidate
+
+            if chosen_side and chosen_plan:
+                quality = "🔥 STRONG SETUP" if chosen_score >= 85 else "🟢 GOOD SETUP"
+                if chosen_side == "LONG":
                     candle_part = (
                         f", DemandCandle={candle_info['label']}"
                         if candle_info["primary_pattern"]
                         else ""
                     )
                     reason_txt = (
-                        f"PRE-MOVE ({pa_info['entry_mode']}): "
+                        f"LONG ({pa_info['entry_mode']}): "
                         f"Acc={pa_info['accumulation']}, Comp={pa_info['compression']}, "
                         f"Struct={pa_info['struct_tag']}, 15M={m15_info['reason']}{candle_part}"
                     )
-                    decimals = (
-                        10
-                        if ref_price < 0.0001
-                        else 8
-                        if ref_price < 0.01
-                        else 7
-                        if ref_price < 0.1
-                        else 6
-                        if ref_price < 1
-                        else 4
-                        if ref_price < 100
-                        else 2
+                    mode_val = pa_info["entry_mode"]
+                    m15_sum = f"{m15_tf['label']} | {m15_info['reason']} | {candle_info['label']}"
+                else:
+                    reason_txt = (
+                        f"SHORT ({pa_info['short_entry_mode']}): "
+                        f"Dist={pa_info['distribution']}, Comp={pa_info['compression']}, "
+                        f"Struct={pa_info['bear_struct_tag']}, 15M={m15_info['short_reason']}"
                     )
-                    signal = build_signal(
-                        "LONG",
-                        round(plan["entry_low"], decimals),
-                        round(plan["entry_high"], decimals),
-                        round(plan["stop_loss"], decimals),
-                        [
-                            round(plan["tp1"], decimals),
-                            round(plan["tp2"], decimals),
-                            round(plan["tp3"], decimals),
-                        ],
-                        total_score,
-                        m15_info["rsi_15m"],
-                        atr_val,
-                        reason_txt,
-                        {
-                            "strategy_name": "MULTI_MARKET_PRE_MOVE",
-                            "quality": quality,
-                            "regime": regime,
-                            "entry_mode": pa_info["entry_mode"],
-                            "demand_candle": candle_info["label"],
-                            "demand_patterns": candle_info["patterns"],
-                            "tf_1d": d_tf["bias"],
-                            "tf_4h": h4_tf["bias"],
-                            "tf_1h": h1_tf["bias"],
-                            "tf_15m": m15_tf["bias"],
-                            "rvol": vol_info["rvol"],
-                            "volume_label": vol_info["label"],
-                            "support": round(levels["support"], decimals),
-                            "resistance": round(levels["tp1_res"], decimals),
-                            "liquidity_pool": round(levels["liquidity_pool"], decimals),
-                            "tp1_rr": plan["tp1_rr"],
-                            "tp2_rr": plan["tp2_rr"],
-                            "tp3_rr": plan["tp3_rr"],
-                            "risk_pct": plan["risk_pct"],
-                            "risk_amount": plan["risk_amount"],
-                            "position_size_units": plan["position_size_units"],
-                            "anti_chase": True,
-                            "closed_confirmation": True,
-                            "signal_only": True,
-                            "1m_summary": diag_long["1m"],
-                            "1w_summary": diag_long["1w"],
-                            "1d_summary": diag_long["1d"],
-                            "15m_summary": diag_long["15m"],
-                        },
-                    )
-                    return "LONG", ref_price, signal
+                    mode_val = pa_info["short_entry_mode"]
+                    m15_sum = f"{m15_tf['label']} | {m15_info['short_reason']}"
 
+                signal = build_signal(
+                    chosen_side,
+                    round(chosen_plan["entry_low"], decimals),
+                    round(chosen_plan["entry_high"], decimals),
+                    round(chosen_plan["stop_loss"], decimals),
+                    [
+                        round(chosen_plan["tp1"], decimals),
+                        round(chosen_plan["tp2"], decimals),
+                        round(chosen_plan["tp3"], decimals),
+                    ],
+                    chosen_score,
+                    m15_info["rsi_15m"],
+                    atr_val,
+                    reason_txt,
+                    {
+                        "strategy_name": "ADAPTIVE_REGIME_SCANNER",
+                        "quality": quality,
+                        "regime": regime,
+                        "entry_mode": mode_val,
+                        "demand_candle": candle_info["label"],
+                        "demand_patterns": candle_info["patterns"],
+                        "tf_1d": d_tf["bias"],
+                        "tf_4h": h4_tf["bias"],
+                        "tf_1h": h1_tf["bias"],
+                        "tf_15m": m15_tf["bias"],
+                        "rvol": vol_info["rvol"],
+                        "volume_label": vol_info["label"],
+                        "support": round(levels["support"], decimals),
+                        "resistance": round(levels["tp1_res"], decimals),
+                        "liquidity_pool": round(levels["liquidity_pool"], decimals),
+                        "supply_pool": round(levels["supply_pool"], decimals),
+                        "tp1_rr": chosen_plan["tp1_rr"],
+                        "tp2_rr": chosen_plan["tp2_rr"],
+                        "tp3_rr": chosen_plan["tp3_rr"],
+                        "risk_pct": chosen_plan["risk_pct"],
+                        "risk_amount": chosen_plan["risk_amount"],
+                        "position_size_units": chosen_plan["position_size_units"],
+                        "anti_chase": True,
+                        "closed_confirmation": True,
+                        "signal_only": True,
+                        "1m_summary": base_diag["1m"],
+                        "1w_summary": base_diag["1w"],
+                        "1d_summary": base_diag["1d"],
+                        "15m_summary": m15_sum,
+                    },
+                )
+                return chosen_side, ref_price, signal
+
+            best_score = max(
+                int(long_candidate[0]) if long_candidate else 0,
+                int(short_candidate[0]) if short_candidate else 0,
+            )
+            diag_both = dict(base_diag, score=best_score)
             return (
                 "NEUTRAL",
                 0.0,
                 self._make_neutral(
-                    f"WAIT — NO TRADE: score={total_score}/{eff_min} ({regime})",
-                    total_score,
+                    f"WAIT — NO TRADE: best_score={best_score}/{self.min_score} ({regime})",
+                    best_score,
                     m15_info["rsi_15m"],
                     atr_val,
                     {
-                        "diagnostics": {"LONG": diag_long},
-                        "best_candidate": f"PRE-MOVE ({total_score}/{eff_min})",
+                        "diagnostics": {"LONG": diag_both, "SHORT": diag_both},
+                        "best_candidate": f"ADAPTIVE ({best_score}/{self.min_score})",
                     },
                 ),
             )
