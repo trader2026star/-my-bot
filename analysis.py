@@ -50,8 +50,8 @@ def build_signal(
 
 class StrategyEngine:
     """REGIME-ADAPTIVE MULTI-MARKET SCANNER engine:
-    - Combines regime/MTF structure with Liquidity Sweep + Confirmed Retest/Rejection
-    - Suppresses false shorts during bullish surges and enforces clean R:R & ATR buffers
+    - Combines multi-timeframe regime/structure with Liquidity Sweep + Confirmed Retest/Rejection
+    - Suppresses counter-momentum shorts during bullish rallies and enforces clean R:R & ATR buffers
     - Evaluates open positions with post-TP 15m momentum guidance
     """
 
@@ -586,7 +586,11 @@ class StrategyEngine:
         )
         short_squeeze_rally = bool(
             (short_jump_pct >= 2.2 and closes[-1] > ema20 and rsi_now >= 53.0)
-            or (closes[-1] > ema20 + 1.0 * atr15 and rsi_now >= rsi_prev - 0.5 and rsi_now >= 52.0)
+            or (
+                closes[-1] > ema20 + 1.0 * atr15
+                and rsi_now >= rsi_prev - 0.5
+                and rsi_now >= 52.0
+            )
         )
 
         vertical_dump = (drop_pct >= 18.0 and closes[-1] <= min_recent_low * 1.008) or (
@@ -1529,7 +1533,7 @@ class StrategyEngine:
                         else f", Candle={close_candle['candle_tag']}"
                     )
                     reason_txt = (
-                        f"LONG ({pa_info['entry_mode']} + Liq/Retest): "
+                        f"LONG ({pa_info['entry_mode']} + Sweep/Retest): "
                         f"Acc={pa_info['accumulation']}, Comp={pa_info['compression']}, "
                         f"Struct={pa_info['struct_tag']}, 15M={m15_info['reason']}{candle_part}"
                     )
