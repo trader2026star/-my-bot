@@ -53,7 +53,7 @@ class StrategyEngine:
     - Adapts seamlessly to BULLISH, BEARISH, and NEUTRAL (range-bound) market regimes
     - Detects 9 bullish demand-zone candlestick confirmations (Engulfing, Morning Star, Pin Bar,
       Bullish FVG, Marubozu, Three White Soldiers, Bullish Harami, Inverted Hammer, Twin Pin Bar)
-      plus bearish rejection/supply setups for SHORTs
+      plus strict bearish rejection/breakdown setups for SHORTs
     - Builds LONG and SHORT trade plans with main SL + far SL, R:R checks,
       position sizing, and post-TP momentum evaluation
     """
@@ -277,7 +277,6 @@ class StrategyEngine:
         def _body(idx):
             return abs(c[idx] - o[idx])
 
-        # 1. Bullish Engulfing
         if (
             c[-2] < o[-2]
             and c[-1] > o[-1]
@@ -287,7 +286,6 @@ class StrategyEngine:
         ):
             found.append("Bullish Engulfing")
 
-        # 2. Morning Star
         if len(c) >= 3:
             c1_bear = (c[-3] < o[-3]) and (_body(-3) >= _rng(-3) * 0.45)
             c2_small = (_body(-2) <= _rng(-2) * 0.35) and (
@@ -299,7 +297,6 @@ class StrategyEngine:
             if c1_bear and c2_small and c3_bull:
                 found.append("Morning Star")
 
-        # 3. Pin Bar (Bullish Hammer)
         lower_wick_1 = min(o[-1], c[-1]) - l[-1]
         upper_wick_1 = h[-1] - max(o[-1], c[-1])
         if (
@@ -310,11 +307,9 @@ class StrategyEngine:
         ):
             found.append("Pin Bar")
 
-        # 4. Bullish FVG / Gap
         if len(c) >= 3 and (l[-1] > h[-3]) and (c[-2] > o[-2]):
             found.append("Bullish FVG")
 
-        # 5. Marubozu (Strong Bullish Body)
         if (
             c[-1] > o[-1]
             and (_body(-1) / _rng(-1)) >= 0.78
@@ -323,7 +318,6 @@ class StrategyEngine:
         ):
             found.append("Marubozu")
 
-        # 6. Three White Soldiers
         if len(c) >= 3:
             s1 = c[-3] > o[-3] and (_body(-3) / _rng(-3)) >= 0.55
             s2 = c[-2] > o[-2] and (_body(-2) / _rng(-2)) >= 0.55 and c[-2] > c[-3]
@@ -331,7 +325,6 @@ class StrategyEngine:
             if s1 and s2 and s3:
                 found.append("Three White Soldiers")
 
-        # 7. Bullish Harami
         if (
             c[-2] < o[-2]
             and _body(-2) >= _rng(-2) * 0.5
@@ -341,7 +334,6 @@ class StrategyEngine:
         ):
             found.append("Bullish Harami")
 
-        # 8. Inverted Hammer
         if (
             upper_wick_1 >= _body(-1) * 2.0
             and upper_wick_1 >= _rng(-1) * 0.55
@@ -350,7 +342,6 @@ class StrategyEngine:
         ):
             found.append("Inverted Hammer")
 
-        # 9. Twin Pin Bar
         lower_wick_2 = min(o[-2], c[-2]) - l[-2]
         if (
             lower_wick_1 >= _body(-1) * 1.5
@@ -552,6 +543,7 @@ class StrategyEngine:
             "vertical_dump": False,
             "overextended": False,
             "oversold_extended": False,
+            "short_squeeze_rally": False,
             "ok": True,
             "short_ok": True,
             "score": 0,
@@ -576,7 +568,9 @@ class StrategyEngine:
         atr15 = float(self.calculate_atr(closed).iloc[-1])
 
         six_ago_close = float(closes[-7]) if len(closes) >= 7 else float(closes[0])
+        four_ago_close = float(closes[-5]) if len(closes) >= 5 else float(closes[0])
         jump_pct = ((closes[-1] - six_ago_close) / max(six_ago_close, 1e-12)) * 100.0
+        short_jump_pct = ((closes[-1] - four_ago_close) / max(four_ago_close, 1e-12)) * 100.0
         drop_pct = ((six_ago_close - closes[-1]) / max(six_ago_close, 1e-12)) * 100.0
         max_recent_high = (
             float(np.max(highs[-16:])) if len(highs) >= 16 else float(np.max(highs))
@@ -590,6 +584,10 @@ class StrategyEngine:
         )
         overextended = (rsi_now >= 75.0) or (
             (closes[-1] - ema20) > max(2.4 * atr15, closes[-1] * 0.035) and rsi_now >= 68.0
+        )
+        short_squeeze_rally = bool(
+            (short_jump_pct >= 3.2 and closes[-1] > ema20 and rsi_now >= 56.0)
+            or (closes[-1] > ema20 + 1.5 * atr15 and rsi_now > rsi_prev and rsi_now >= 58.0)
         )
 
         vertical_dump = (drop_pct >= 18.0 and closes[-1] <= min_recent_low * 1.008) or (
@@ -717,6 +715,9 @@ class StrategyEngine:
         if oversold_extended:
             short_score -= 12
             short_reasons.append("Anti-Chase Low")
+        if short_squeeze_rally:
+            short_score -= 18
+            short_reasons.append("Bullish Rally/Squeeze!")
 
         ok = bool(
             (not vertical_pump)
@@ -726,7 +727,8 @@ class StrategyEngine:
         short_ok = bool(
             (not vertical_dump)
             and (not oversold_extended)
-            and (bear_reject or closes[-1] <= opens[-1] * 1.003 or rsi_now <= rsi_prev)
+            and (not short_squeeze_rally)
+            and (bear_reject or (closes[-1] <= opens[-1] * 1.003 and rsi_now <= rsi_prev + 1.0))
         )
 
         out.update(
@@ -746,6 +748,7 @@ class StrategyEngine:
                 "vertical_dump": vertical_dump,
                 "overextended": overextended,
                 "oversold_extended": oversold_extended,
+                "short_squeeze_rally": short_squeeze_rally,
                 "ok": ok,
                 "short_ok": short_ok,
                 "score": score,
@@ -1213,13 +1216,27 @@ class StrategyEngine:
             bear_count = sum(
                 1 for t in (d_tf, h4_tf, h1_tf, m15_tf) if t["bias"] == "BEARISH"
             )
+            lower_tf_bullish_surge = bool(
+                m15_tf["bias"] == "BULLISH"
+                and (h1_tf["bias"] == "BULLISH" or m15_info.get("short_squeeze_rally"))
+            )
+
             if bull_count >= 2 and bear_count == 0 and (btc_bullish or asset_type != "crypto"):
                 regime = "🟢 BULLISH"
-            elif bear_count >= 2 and bull_count == 0:
+            elif (
+                bear_count >= 2
+                and bull_count == 0
+                and not lower_tf_bullish_surge
+                and not (asset_type == "crypto" and btc_bullish and m15_tf["bias"] == "BULLISH")
+            ):
                 regime = "🔴 BEARISH"
             elif bull_count > bear_count and btc_bullish and d_tf["bias"] != "BEARISH":
                 regime = "🟢 BULLISH"
-            elif bear_count > bull_count and d_tf["bias"] != "BULLISH":
+            elif (
+                bear_count > bull_count
+                and d_tf["bias"] != "BULLISH"
+                and not lower_tf_bullish_surge
+            ):
                 regime = "🔴 BEARISH"
             else:
                 regime = "🟡 NEUTRAL"
@@ -1364,7 +1381,11 @@ class StrategyEngine:
                         long_candidate = (long_score, plan_l)
 
             short_candidate = None
-            if not (m15_info["vertical_dump"] or m15_info["oversold_extended"]):
+            if not (
+                m15_info["vertical_dump"]
+                or m15_info["oversold_extended"]
+                or m15_info.get("short_squeeze_rally")
+            ):
                 is_breakdown_short = bool(
                     pa_info["breakdown"]
                     or (pa_info["bear_bos_choch"] and vol_info["expanded"])
@@ -1382,10 +1403,15 @@ class StrategyEngine:
                     rsi_short_mode_bonus = 0
 
                 mtf_conflict_short = bool(
-                    (d_tf["bias"] == "BULLISH" or h4_tf["bias"] == "BULLISH")
+                    (
+                        d_tf["bias"] == "BULLISH"
+                        or h4_tf["bias"] == "BULLISH"
+                        or h1_tf["bias"] == "BULLISH"
+                        or m15_tf["bias"] == "BULLISH"
+                    )
                     and not m15_info["bear_reject"]
                 )
-                candle_bonus_short = 3 if close_candle["bear_candle_ok"] else -4
+                candle_bonus_short = 3 if close_candle["bear_candle_ok"] else -6
 
                 pa_short = (
                     (5 if pa_info["ll"] else 0)
@@ -1409,7 +1435,13 @@ class StrategyEngine:
                     5 if m15_info["bear_div_ok"] else 0
                 )
                 rs_short = 5 if (not d_tf["above_ema20"] or h4_tf["below_ema20"]) else 2
-                pen_short = 6 if (regime == "🟢 BULLISH" and not m15_info["bear_reject"]) else 0
+                pen_short = (
+                    (8 if regime == "🟢 BULLISH" else 0)
+                    + (6 if m15_tf["bias"] == "BULLISH" else 0)
+                    + (5 if h1_tf["bias"] == "BULLISH" else 0)
+                )
+                if m15_info["bear_reject"]:
+                    pen_short = max(0, pen_short - 5)
 
                 short_score = int(
                     round(
@@ -1433,32 +1465,31 @@ class StrategyEngine:
                     )
                 )
                 weak_struct_short = bool(
-                    pa_info["bear_struct_tag"] == "NONE" and m15_tf["bias"] == "BULLISH"
+                    pa_info["bear_struct_tag"] == "NONE" and m15_tf["bias"] != "BEARISH"
                 )
                 short_min = (
                     self.min_score
-                    + (4 if regime == "🟡 NEUTRAL" else (6 if regime == "🟢 BULLISH" else 0))
+                    + (4 if regime == "🟡 NEUTRAL" else (8 if regime == "🟢 BULLISH" else 0))
                     + (5 if weak_struct_short else 0)
-                    + (6 if mtf_conflict_short else 0)
+                    + (7 if mtf_conflict_short else 0)
                 )
                 short_confirmed_entry = bool(
                     pa_info["bear_bos_choch"]
                     or pa_info["short_retest"]
                     or pa_info["breakdown"]
-                    or m15_info["bear_reject"]
-                    or m15_info["bear_sweep"]
+                    or (m15_info["bear_reject"] and close_candle["bear_candle_ok"])
                 )
                 short_ready = (
                     short_score >= short_min
                     and m15_info["short_ok"]
                     and close_candle["bear_candle_ok"]
+                    and not close_candle["strong_bull_candle"]
                     and short_confirmed_entry
                     and (
                         pa_info["distribution"]
                         or pa_info["compression"]
                         or pa_info["breakdown"]
                         or m15_info["bear_reject"]
-                        or m15_info["bear_sweep"]
                     )
                 )
                 if short_ready:
