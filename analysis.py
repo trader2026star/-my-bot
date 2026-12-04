@@ -8,7 +8,7 @@ logger = logging.getLogger("StrategyEngine")
 
 SIGNAL_EXPIRY_SECONDS = 86400 * 7
 MIN_SCORE_DEFAULT = 80
-MIN_TP2_RR = 1.40
+MIN_TP2_RR = 1.45
 
 
 def _now_iso():
@@ -50,12 +50,9 @@ def build_signal(
 
 class StrategyEngine:
     """REGIME-ADAPTIVE MULTI-MARKET SCANNER engine:
-    - Adapts seamlessly to BULLISH, BEARISH, and NEUTRAL (range-bound) market regimes
-    - Detects 9 bullish demand-zone candlestick confirmations (Engulfing, Morning Star, Pin Bar,
-      Bullish FVG, Marubozu, Three White Soldiers, Bullish Harami, Inverted Hammer, Twin Pin Bar)
-      plus strict bearish rejection/breakdown setups for SHORTs
-    - Builds LONG and SHORT trade plans with main SL + far SL, R:R checks,
-      position sizing, and post-TP momentum evaluation
+    - Combines regime/MTF structure with Liquidity Sweep + Confirmed Retest/Rejection
+    - Suppresses false shorts during bullish surges and enforces clean R:R & ATR buffers
+    - Evaluates open positions with post-TP 15m momentum guidance
     """
 
     def __init__(self, capital=10000.0, risk_per_trade=0.01, min_score=MIN_SCORE_DEFAULT):
@@ -398,8 +395,8 @@ class StrategyEngine:
             curr_vol = float(vol.iloc[-1])
             prev_vol = float(vol.iloc[-2]) if len(vol) >= 2 else curr_vol
             rvol = round(curr_vol / max(avg_20, 1e-9), 2)
-            expanded = rvol >= 1.12
-            confirmed = expanded and (curr_vol >= prev_vol * 0.90)
+            expanded = rvol >= 1.15
+            confirmed = expanded and (curr_vol >= prev_vol * 0.92)
 
             if rvol >= 1.5:
                 label = f"RVOL {rvol}x (Strong Expansion)"
@@ -880,7 +877,7 @@ class StrategyEngine:
         if price <= 0 or atr <= 0:
             return None
 
-        atr_buf = max(0.55 * atr, price * 0.004)
+        atr_buf = max(0.60 * atr, price * 0.0045)
         if pa_info.get("retest"):
             entry_high = (
                 min(price * 1.001, levels["support"] * 1.012)
@@ -889,7 +886,7 @@ class StrategyEngine:
             )
             entry_low = max(0.0, min(entry_high * 0.992, entry_high - 0.65 * atr))
         else:
-            pullback_span = min(1.0 * atr, price * 0.035)
+            pullback_span = min(1.05 * atr, price * 0.035)
             entry_high = price * 0.995
             entry_low = max(0.0, min(entry_high * 0.992, price - pullback_span))
 
@@ -901,9 +898,9 @@ class StrategyEngine:
         if anchor_low >= entry_low:
             anchor_low = entry_low * 0.985
 
-        sl = min(anchor_low - atr_buf, entry_low - max(1.25 * atr, entry_low * 0.015))
+        sl = min(anchor_low - atr_buf, entry_low - max(1.30 * atr, entry_low * 0.016))
         if sl >= entry_low * 0.993:
-            sl = entry_low - max(1.35 * atr, entry_low * 0.018)
+            sl = entry_low - max(1.40 * atr, entry_low * 0.018)
         if sl <= 0:
             return None
 
@@ -922,9 +919,9 @@ class StrategyEngine:
         tp2 = (
             levels["tp2_res"]
             if levels["tp2_res"] >= entry_mid + MIN_TP2_RR * stop_dist
-            else entry_mid + 1.75 * stop_dist
+            else entry_mid + 1.80 * stop_dist
         )
-        tp3 = max(levels["tp3_res"], tp2 + 0.60 * stop_dist, entry_mid + 2.35 * stop_dist)
+        tp3 = max(levels["tp3_res"], tp2 + 0.60 * stop_dist, entry_mid + 2.40 * stop_dist)
 
         tp2_rr = (tp2 - entry_mid) / stop_dist
         if tp2_rr < MIN_TP2_RR:
@@ -953,7 +950,7 @@ class StrategyEngine:
         if price <= 0 or atr <= 0:
             return None
 
-        atr_buf = max(0.55 * atr, price * 0.004)
+        atr_buf = max(0.60 * atr, price * 0.0045)
         if pa_info.get("short_retest"):
             entry_low = (
                 max(price * 0.999, levels["tp1_res"] * 0.988)
@@ -962,7 +959,7 @@ class StrategyEngine:
             )
             entry_high = max(entry_low * 1.008, entry_low + 0.65 * atr)
         else:
-            bounce_span = min(1.0 * atr, price * 0.035)
+            bounce_span = min(1.05 * atr, price * 0.035)
             entry_low = price * 1.005
             entry_high = max(entry_low * 1.008, price + bounce_span)
 
@@ -974,9 +971,9 @@ class StrategyEngine:
         if anchor_high <= entry_high:
             anchor_high = entry_high * 1.015
 
-        sl = max(anchor_high + atr_buf, entry_high + max(1.25 * atr, entry_high * 0.015))
+        sl = max(anchor_high + atr_buf, entry_high + max(1.30 * atr, entry_high * 0.016))
         if sl <= entry_high * 1.007:
-            sl = entry_high + max(1.35 * atr, entry_high * 0.018)
+            sl = entry_high + max(1.40 * atr, entry_high * 0.018)
 
         sl_far = max(sl + 0.85 * atr, levels["supply_pool"] + atr_buf)
 
@@ -995,9 +992,9 @@ class StrategyEngine:
         tp2 = (
             sup2
             if sup2 < tp1 and (entry_mid - sup2) >= MIN_TP2_RR * stop_dist
-            else entry_mid - 1.75 * stop_dist
+            else entry_mid - 1.80 * stop_dist
         )
-        tp3 = min(tp2 - 0.60 * stop_dist, entry_mid - 2.35 * stop_dist)
+        tp3 = min(tp2 - 0.60 * stop_dist, entry_mid - 2.40 * stop_dist)
         if tp1 <= 0 or tp2 <= 0 or tp3 <= 0:
             return None
 
@@ -1283,7 +1280,13 @@ class StrategyEngine:
             rsi_val = float(m15_info["rsi_15m"])
 
             long_candidate = None
-            if not (m15_info["vertical_pump"] or m15_info["overextended"]):
+            long_liq_retest = bool(
+                m15_info["sweep"]
+                or m15_info["reclaim"]
+                or pa_info["retest"]
+                or bool(candle_info["primary_pattern"])
+            )
+            if not (m15_info["vertical_pump"] or m15_info["overextended"]) and long_liq_retest:
                 is_breakout_long = bool(
                     pa_info["breakout"]
                     or (pa_info["bos_choch"] and vol_info["expanded"])
@@ -1303,6 +1306,7 @@ class StrategyEngine:
                     and not m15_info["reclaim"]
                 )
                 candle_bonus_long = 3 if close_candle["bull_candle_ok"] else -4
+                liq_retest_bonus = 4 if (pa_info["retest"] or m15_info["reclaim"]) else 0
 
                 pa_long = (
                     (5 if pa_info["hh"] else 0)
@@ -1341,6 +1345,7 @@ class StrategyEngine:
                                 + mom_long
                                 + rsi_mode_bonus
                                 + candle_bonus_long
+                                + liq_retest_bonus
                                 + candle_info["score"]
                                 + deriv_base
                                 + rs_long
@@ -1362,18 +1367,10 @@ class StrategyEngine:
                     + (5 if weak_struct_long else 0)
                     + (6 if mtf_conflict_long else 0)
                 )
-                long_confirmed_entry = bool(
-                    pa_info["bos_choch"]
-                    or pa_info["retest"]
-                    or pa_info["breakout"]
-                    or m15_info["reclaim"]
-                    or bool(candle_info["primary_pattern"])
-                )
                 long_ready = (
                     long_score >= long_min
                     and m15_info["ok"]
                     and close_candle["bull_candle_ok"]
-                    and long_confirmed_entry
                     and (
                         pa_info["accumulation"]
                         or pa_info["compression"]
@@ -1388,11 +1385,19 @@ class StrategyEngine:
                         long_candidate = (long_score, plan_l)
 
             short_candidate = None
-            if not (
-                m15_info["vertical_dump"]
-                or m15_info["oversold_extended"]
-                or m15_info.get("short_squeeze_rally")
-                or m15_info.get("above_ema20_15m")
+            short_liq_reject = bool(
+                m15_info["bear_reject"]
+                or pa_info["short_retest"]
+                or (pa_info["breakdown"] and close_candle["bear_candle_ok"])
+            )
+            if (
+                not (
+                    m15_info["vertical_dump"]
+                    or m15_info["oversold_extended"]
+                    or m15_info.get("short_squeeze_rally")
+                    or m15_info.get("above_ema20_15m")
+                )
+                and short_liq_reject
             ):
                 is_breakdown_short = bool(
                     pa_info["breakdown"]
@@ -1420,6 +1425,9 @@ class StrategyEngine:
                     and not m15_info["bear_reject"]
                 )
                 candle_bonus_short = 3 if close_candle["bear_candle_ok"] else -6
+                short_retest_bonus = (
+                    4 if (pa_info["short_retest"] or m15_info["bear_reject"]) else 0
+                )
 
                 pa_short = (
                     (5 if pa_info["ll"] else 0)
@@ -1465,6 +1473,7 @@ class StrategyEngine:
                                 + mom_short
                                 + rsi_short_mode_bonus
                                 + candle_bonus_short
+                                + short_retest_bonus
                                 + deriv_base
                                 + rs_short
                                 - pen_short,
@@ -1481,18 +1490,11 @@ class StrategyEngine:
                     + (5 if weak_struct_short else 0)
                     + (7 if mtf_conflict_short else 0)
                 )
-                short_confirmed_entry = bool(
-                    pa_info["bear_bos_choch"]
-                    or pa_info["short_retest"]
-                    or pa_info["breakdown"]
-                    or (m15_info["bear_reject"] and close_candle["bear_candle_ok"])
-                )
                 short_ready = (
                     short_score >= short_min
                     and m15_info["short_ok"]
                     and close_candle["bear_candle_ok"]
                     and not close_candle["strong_bull_candle"]
-                    and short_confirmed_entry
                     and (
                         pa_info["distribution"]
                         or pa_info["compression"]
@@ -1527,7 +1529,7 @@ class StrategyEngine:
                         else f", Candle={close_candle['candle_tag']}"
                     )
                     reason_txt = (
-                        f"LONG ({pa_info['entry_mode']}): "
+                        f"LONG ({pa_info['entry_mode']} + Liq/Retest): "
                         f"Acc={pa_info['accumulation']}, Comp={pa_info['compression']}, "
                         f"Struct={pa_info['struct_tag']}, 15M={m15_info['reason']}{candle_part}"
                     )
@@ -1535,7 +1537,7 @@ class StrategyEngine:
                     m15_sum = f"{m15_tf['label']} | {m15_info['reason']} | {candle_info['label']}"
                 else:
                     reason_txt = (
-                        f"SHORT ({pa_info['short_entry_mode']}): "
+                        f"SHORT ({pa_info['short_entry_mode']} + Reject/Retest): "
                         f"Dist={pa_info['distribution']}, Comp={pa_info['compression']}, "
                         f"Struct={pa_info['bear_struct_tag']}, 15M={m15_info['short_reason']}, Candle={close_candle['candle_tag']}"
                     )
