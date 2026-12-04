@@ -52,9 +52,9 @@ def build_signal(
 
 class StrategyEngine:
     """REGIME-ADAPTIVE MULTI-MARKET SCANNER engine:
-    - Combines multi-timeframe regime/structure with Liquidity Sweep + Confirmed Retest/Rejection
-    - Suppresses counter-momentum shorts during bullish rallies and blocks low-volume (<0.75 RVOL) shorts
-    - Enforces a hard minimum score floor (80) and clean R:R & ATR buffers
+    - SHORT setups target strong prior upward moves followed by a confirmed rejection candle
+    - LONG setups target liquidity sweeps, reclaims, retests, and demand candles without chasing vertical pumps
+    - Enforces a hard minimum score floor (80), minimum short RVOL, and clean R:R & ATR buffers
     """
 
     def __init__(self, capital=10000.0, risk_per_trade=0.01, min_score=MIN_SCORE_DEFAULT):
@@ -189,6 +189,7 @@ class StrategyEngine:
             "bear_candle_ok": True,
             "strong_bear_candle": False,
             "strong_bull_candle": False,
+            "rejection_wick_candle": False,
             "candle_tag": "Neutral Candle",
         }
         src = df_15m if (df_15m is not None and len(df_15m) >= 5) else df_1h
@@ -210,9 +211,10 @@ class StrategyEngine:
 
         strong_bear = bool(c < o and (body / rng) >= 0.65 and lower_wick <= rng * 0.18)
         strong_bull = bool(c > o and (body / rng) >= 0.65 and upper_wick <= rng * 0.18)
+        rejection_wick = bool(upper_wick >= rng * 0.35 and c <= o * 1.002)
 
         bull_ok = bool((c >= o * 0.998 or lower_wick >= rng * 0.40) and not strong_bear)
-        bear_ok = bool((c <= o * 1.002 or upper_wick >= rng * 0.40) and not strong_bull)
+        bear_ok = bool((c <= o * 1.002 or upper_wick >= rng * 0.35) and not strong_bull)
 
         if strong_bull:
             tag = "Strong Bull Close"
@@ -220,7 +222,7 @@ class StrategyEngine:
             tag = "Strong Bear Close"
         elif lower_wick >= rng * 0.40 and c >= o * 0.998:
             tag = "Bull Wick Reject"
-        elif upper_wick >= rng * 0.40 and c <= o * 1.002:
+        elif rejection_wick:
             tag = "Bear Wick Reject"
         elif c > o:
             tag = "Bull Close"
@@ -235,6 +237,7 @@ class StrategyEngine:
                 "bear_candle_ok": bear_ok,
                 "strong_bear_candle": strong_bear,
                 "strong_bull_candle": strong_bull,
+                "rejection_wick_candle": rejection_wick,
                 "candle_tag": tag,
             }
         )
@@ -531,6 +534,8 @@ class StrategyEngine:
             "reclaim": False,
             "bear_sweep": False,
             "bear_reject": False,
+            "strong_prior_pump": False,
+            "pump_reject_short": False,
             "above_ema20_15m": False,
             "rsi_15m": 50.0,
             "rsi_ok": True,
@@ -564,12 +569,25 @@ class StrategyEngine:
         rsi_s = self.calculate_rsi(closed["close"])
         rsi_now = float(rsi_s.iloc[-1])
         rsi_prev = float(rsi_s.iloc[-2]) if len(rsi_s) > 1 else rsi_now
+        rsi_peak_recent = (
+            float(np.max(rsi_s.iloc[-8:-1])) if len(rsi_s) >= 9 else max(rsi_now, rsi_prev)
+        )
         ema20 = float(self.calculate_ema(closed["close"], 20).iloc[-1])
         atr15 = float(self.calculate_atr(closed).iloc[-1])
         above_ema20_15m = bool(closes[-1] > ema20 * 1.002)
 
         six_ago_close = float(closes[-7]) if len(closes) >= 7 else float(closes[0])
         four_ago_close = float(closes[-5]) if len(closes) >= 5 else float(closes[0])
+        min_before_pump = (
+            float(np.min(lows[-10:-1])) if len(lows) >= 11 else float(np.min(lows[:-1]))
+        )
+        peak_high_recent = (
+            float(np.max(highs[-8:])) if len(highs) >= 8 else float(np.max(highs))
+        )
+
+        pump_from_low_pct = (
+            (peak_high_recent - min_before_pump) / max(min_before_pump, 1e-12)
+        ) * 100.0
         jump_pct = ((closes[-1] - six_ago_close) / max(six_ago_close, 1e-12)) * 100.0
         short_jump_pct = ((closes[-1] - four_ago_close) / max(four_ago_close, 1e-12)) * 100.0
         drop_pct = ((six_ago_close - closes[-1]) / max(six_ago_close, 1e-12)) * 100.0
@@ -578,6 +596,13 @@ class StrategyEngine:
         )
         min_recent_low = (
             float(np.min(lows[-16:])) if len(lows) >= 16 else float(np.min(lows))
+        )
+
+        strong_prior_pump = bool(
+            pump_from_low_pct >= 3.5
+            or jump_pct >= 2.5
+            or short_jump_pct >= 2.0
+            or rsi_peak_recent >= 64.0
         )
 
         vertical_pump = (jump_pct >= 18.0 and closes[-1] >= max_recent_high * 0.992) or (
@@ -614,9 +639,17 @@ class StrategyEngine:
             else float(np.max(highs[:-1]))
         )
         bear_sweep = bool(highs[-1] > recent_swing_high)
-        bear_reject = bool(
-            bear_sweep and closes[-1] < recent_swing_high and closes[-1] <= opens[-1]
+        upper_wick_last = max(0.0, highs[-1] - max(opens[-1], closes[-1]))
+        rng_last = max(highs[-1] - lows[-1], 1e-12)
+        rejection_candle_now = bool(
+            (closes[-1] < opens[-1])
+            or (upper_wick_last >= rng_last * 0.35 and closes[-1] <= opens[-1] * 1.002)
         )
+        bear_reject = bool(
+            (bear_sweep and closes[-1] < recent_swing_high and closes[-1] <= opens[-1])
+            or (strong_prior_pump and rejection_candle_now and closes[-1] <= highs[-1] * 0.996)
+        )
+        pump_reject_short = bool(strong_prior_pump and (bear_reject or rejection_candle_now))
 
         price_bull_div = False
         price_bear_div = False
@@ -646,13 +679,13 @@ class StrategyEngine:
             or (35.0 <= rsi_now <= 72.0 and not overextended)
         )
 
-        trend_short_rsi = bool(28.0 < rsi_now < 50.0 and not oversold_extended)
-        reversal_short_setup = bool(bear_sweep or bear_reject or price_bear_div)
-        reversal_short_rsi = bool(reversal_short_setup and rsi_now > 60.0)
+        trend_short_rsi = bool(28.0 < rsi_now < 55.0 and not oversold_extended)
+        reversal_short_setup = bool(bear_sweep or bear_reject or price_bear_div or pump_reject_short)
+        reversal_short_rsi = bool(reversal_short_setup and rsi_now >= 52.0)
         rsi_short_ok = bool(
             trend_short_rsi
             or reversal_short_rsi
-            or (28.0 <= rsi_now <= 68.0 and not oversold_extended)
+            or (28.0 <= rsi_now <= 72.0 and not oversold_extended)
         )
 
         score = 0
@@ -690,19 +723,22 @@ class StrategyEngine:
 
         short_score = 0
         short_reasons = []
+        if strong_prior_pump:
+            short_score += 5
+            short_reasons.append(f"PriorPump(+{pump_from_low_pct:.1f}%)")
         if bear_sweep:
             short_score += 5
             short_reasons.append("High Sweep")
-        if bear_reject:
-            short_score += 5
-            short_reasons.append("Supply Reject")
+        if bear_reject or pump_reject_short:
+            short_score += 6
+            short_reasons.append("Pump+Reject")
         if trend_short_rsi and rsi_now <= rsi_prev:
             short_score += 5
-            short_reasons.append(f"RSI({rsi_now:.1f}) Trend-Dn[28-50]")
+            short_reasons.append(f"RSI({rsi_now:.1f}) Trend-Dn")
         elif reversal_short_rsi:
             short_score += 5
-            short_reasons.append(f"RSI({rsi_now:.1f}) Rev-High[>60]")
-        elif 32.0 <= rsi_now <= 62.0 and rsi_now <= rsi_prev:
+            short_reasons.append(f"RSI({rsi_now:.1f}) Top-Reject")
+        elif 32.0 <= rsi_now <= 68.0 and rsi_now <= rsi_prev:
             short_score += 4
             short_reasons.append(f"RSI({rsi_now:.1f}) Down")
         elif rsi_short_ok:
@@ -714,18 +750,15 @@ class StrategyEngine:
         if bear_div_ok:
             short_score += 5
             short_reasons.append("Bear Div+")
+        if not strong_prior_pump:
+            short_score -= 12
+            short_reasons.append("No Prior Pump")
         if vertical_dump:
             short_score -= 20
             short_reasons.append("Vertical Dump!")
         if oversold_extended:
             short_score -= 12
             short_reasons.append("Anti-Chase Low")
-        if short_squeeze_rally:
-            short_score -= 22
-            short_reasons.append("Bullish Rally/Squeeze!")
-        if above_ema20_15m:
-            short_score -= 10
-            short_reasons.append("Above EMA20-15m")
 
         ok = bool(
             (not vertical_pump)
@@ -733,11 +766,10 @@ class StrategyEngine:
             and (reclaim or closes[-1] >= opens[-1] * 0.997 or rsi_now >= rsi_prev)
         )
         short_ok = bool(
-            (not vertical_dump)
+            pump_reject_short
+            and (not vertical_dump)
             and (not oversold_extended)
-            and (not short_squeeze_rally)
-            and (not above_ema20_15m or bear_reject)
-            and (closes[-1] <= opens[-1] * 1.001 and rsi_now <= rsi_prev)
+            and (closes[-1] <= opens[-1] * 1.001 or rejection_candle_now)
         )
 
         out.update(
@@ -746,6 +778,8 @@ class StrategyEngine:
                 "reclaim": reclaim,
                 "bear_sweep": bear_sweep,
                 "bear_reject": bear_reject,
+                "strong_prior_pump": strong_prior_pump,
+                "pump_reject_short": pump_reject_short,
                 "above_ema20_15m": above_ema20_15m,
                 "rsi_15m": rsi_now,
                 "rsi_ok": rsi_ok,
@@ -1393,19 +1427,17 @@ class StrategyEngine:
 
             short_candidate = None
             short_liq_reject = bool(
-                m15_info["bear_reject"]
-                or pa_info["short_retest"]
-                or (pa_info["breakdown"] and close_candle["bear_candle_ok"])
+                m15_info["pump_reject_short"]
+                and (
+                    m15_info["bear_reject"]
+                    or close_candle["rejection_wick_candle"]
+                    or close_candle["bear_candle_ok"]
+                )
             )
             short_vol_ok = bool(vol_info["rvol"] >= MIN_SHORT_RVOL)
             if (
                 short_vol_ok
-                and not (
-                    m15_info["vertical_dump"]
-                    or m15_info["oversold_extended"]
-                    or m15_info.get("short_squeeze_rally")
-                    or m15_info.get("above_ema20_15m")
-                )
+                and not (m15_info["vertical_dump"] or m15_info["oversold_extended"])
                 and short_liq_reject
             ):
                 is_breakdown_short = bool(
@@ -1418,24 +1450,19 @@ class StrategyEngine:
                     or m15_info["bear_div_ok"]
                 )
                 if is_breakdown_short and not is_reversal_short:
-                    rsi_short_mode_bonus = 3 if (28.0 < rsi_val < 50.0) else -4
+                    rsi_short_mode_bonus = 3 if (28.0 < rsi_val < 55.0) else -4
                 elif is_reversal_short:
-                    rsi_short_mode_bonus = 3 if (rsi_val > 60.0) else 0
+                    rsi_short_mode_bonus = 3 if (rsi_val >= 52.0) else 0
                 else:
                     rsi_short_mode_bonus = 0
 
-                mtf_conflict_short = bool(
-                    (
-                        d_tf["bias"] == "BULLISH"
-                        or h4_tf["bias"] == "BULLISH"
-                        or h1_tf["bias"] == "BULLISH"
-                        or m15_tf["bias"] == "BULLISH"
-                    )
-                    and not m15_info["bear_reject"]
+                candle_bonus_short = (
+                    4
+                    if (close_candle["rejection_wick_candle"] or close_candle["bear_candle_ok"])
+                    else -6
                 )
-                candle_bonus_short = 3 if close_candle["bear_candle_ok"] else -6
                 short_retest_bonus = (
-                    4 if (pa_info["short_retest"] or m15_info["bear_reject"]) else 0
+                    4 if (m15_info["bear_reject"] or pa_info["short_retest"]) else 0
                 )
 
                 pa_short = (
@@ -1460,13 +1487,7 @@ class StrategyEngine:
                     5 if m15_info["bear_div_ok"] else 0
                 )
                 rs_short = 5 if (not d_tf["above_ema20"] or h4_tf["below_ema20"]) else 2
-                pen_short = (
-                    (8 if regime == "🟢 BULLISH" else 0)
-                    + (6 if m15_tf["bias"] == "BULLISH" else 0)
-                    + (5 if h1_tf["bias"] == "BULLISH" else 0)
-                )
-                if m15_info["bear_reject"]:
-                    pen_short = max(0, pen_short - 5)
+                pen_short = 4 if (regime == "🟢 BULLISH" and not m15_info["bear_reject"]) else 0
 
                 short_score = int(
                     round(
@@ -1490,26 +1511,15 @@ class StrategyEngine:
                         )
                     )
                 )
-                weak_struct_short = bool(
-                    pa_info["bear_struct_tag"] == "NONE" and m15_tf["bias"] != "BEARISH"
-                )
                 short_min = (
                     eff_min_score
-                    + (4 if regime == "🟡 NEUTRAL" else (8 if regime == "🟢 BULLISH" else 0))
-                    + (5 if weak_struct_short else 0)
-                    + (7 if mtf_conflict_short else 0)
+                    + (3 if regime == "🟡 NEUTRAL" else (4 if regime == "🟢 BULLISH" else 0))
                 )
                 short_ready = (
                     short_score >= short_min
                     and m15_info["short_ok"]
                     and close_candle["bear_candle_ok"]
                     and not close_candle["strong_bull_candle"]
-                    and (
-                        pa_info["distribution"]
-                        or pa_info["compression"]
-                        or pa_info["breakdown"]
-                        or m15_info["bear_reject"]
-                    )
                 )
                 if short_ready:
                     plan_s = self._build_short_plan(ref_price, atr_val, levels, pa_info)
@@ -1520,7 +1530,9 @@ class StrategyEngine:
             chosen_score = 0
             chosen_plan = None
             if long_candidate and short_candidate:
-                if short_candidate[0] > long_candidate[0] and regime == "🔴 BEARISH":
+                if short_candidate[0] > long_candidate[0] and (
+                    regime == "🔴 BEARISH" or m15_info["pump_reject_short"]
+                ):
                     chosen_side, (chosen_score, chosen_plan) = "SHORT", short_candidate
                 else:
                     chosen_side, (chosen_score, chosen_plan) = "LONG", long_candidate
@@ -1546,11 +1558,10 @@ class StrategyEngine:
                     m15_sum = f"{m15_tf['label']} | {m15_info['reason']} | {candle_info['label']}"
                 else:
                     reason_txt = (
-                        f"SHORT ({pa_info['short_entry_mode']} + Reject/Retest): "
-                        f"Dist={pa_info['distribution']}, Comp={pa_info['compression']}, "
-                        f"Struct={pa_info['bear_struct_tag']}, 15M={m15_info['short_reason']}, Candle={close_candle['candle_tag']}"
+                        f"SHORT (Pump+Reject Candle): "
+                        f"15M={m15_info['short_reason']}, Candle={close_candle['candle_tag']}"
                     )
-                    mode_val = pa_info["short_entry_mode"]
+                    mode_val = "PUMP_REJECT_SHORT"
                     m15_sum = f"{m15_tf['label']} | {m15_info['short_reason']} | {close_candle['candle_tag']}"
 
                 signal = build_signal(
