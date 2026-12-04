@@ -9,8 +9,8 @@ logger = logging.getLogger("StrategyEngine")
 SIGNAL_EXPIRY_SECONDS = 86400 * 7
 MIN_SCORE_DEFAULT = 80
 MIN_SCORE_FLOOR = 80
-MIN_TP2_RR = 2.0
 TARGET_RR_RATIO = 2.0
+MIN_TP2_RR = 2.0
 
 
 def _now_iso():
@@ -51,7 +51,7 @@ def build_signal(
 
 
 class StrategyEngine:
-    """4H Swept-Low Bullish-Close Lower-Half + 15M Structure Break (2:1 R:R / DOL) Engine."""
+    """Exact 4H Swept-Low Bullish-Close Lower-Half + 15M Zone Pullback & BOS (2:1 R:R / DOL) Engine."""
 
     def __init__(self, capital=10000.0, risk_per_trade=0.01, min_score=MIN_SCORE_DEFAULT):
         self.capital = max(1.0, float(capital))
@@ -179,30 +179,31 @@ class StrategyEngine:
                 lows.append((i, l[i]))
         return highs, lows
 
-    def _detect_4h_lower_half_setup(self, df_4h, df_1h):
-        """Step 1 & 2 (4H):
-        - Bearish candle sweeps below previous candle low (low < prev_low)
-          and closes above its own open (close > open).
-        - Mark lower half of candle range as Buy Zone: [low, (high + low) / 2].
+    def _detect_4h_setup(self, df_4h, df_1h):
+        """4-hour step:
+        - Candle low below previous candle low (low < prev_low)
+        - Candle closes above its own open (close > open)
+        - Mark lower half of candle range as Buy Zone: [low, (high + low) / 2]
         """
         res = {
             "found": False,
+            "low_below_prev_low": False,
+            "close_above_open": False,
             "zone_low": 0.0,
             "zone_high": 0.0,
             "candle_low": 0.0,
             "candle_high": 0.0,
             "candle_open": 0.0,
             "candle_close": 0.0,
-            "mid_range": 0.0,
             "dol_target": 0.0,
-            "tag": "4H Lower-Half Buy Zone",
+            "label": "4H: No Swept-Low Close>Open",
         }
-        src = df_4h if (df_4h is not None and len(df_4h) >= 5) else df_1h
-        if src is None or len(src) < 5:
+        src = df_4h if (df_4h is not None and len(df_4h) >= 4) else df_1h
+        if src is None or len(src) < 4:
             return res
 
-        closed = self._closed_slice(src, min_required=4)
-        if len(closed) < 3:
+        closed = self._closed_slice(src, min_required=3)
+        if len(closed) < 2:
             return res
 
         o = closed["open"].to_numpy(dtype=float)
@@ -210,54 +211,53 @@ class StrategyEngine:
         l = closed["low"].to_numpy(dtype=float)
         c = closed["close"].to_numpy(dtype=float)
 
-        # Look at the most recent qualifying candle within last 4 closed 4H bars
         start_idx = max(1, len(closed) - 4)
         for idx in range(len(closed) - 1, start_idx - 1, -1):
-            swept_prev_low = l[idx] < l[idx - 1]
-            closed_above_open = c[idx] > o[idx]
-            if swept_prev_low and closed_above_open:
-                mid_rng = (h[idx] + l[idx]) / 2.0
-                zone_low = float(l[idx])
-                zone_high = float(max(zone_low * 1.002, min(mid_rng, o[idx] if o[idx] > zone_low else mid_rng)))
-                if zone_high <= zone_low:
-                    zone_high = float(mid_rng)
+            low_below_prev = bool(l[idx] < l[idx - 1])
+            close_above_op = bool(c[idx] > o[idx])
+            if low_below_prev and close_above_op:
+                lower_half_low = float(l[idx])
+                lower_half_high = float((h[idx] + l[idx]) / 2.0)
+                if lower_half_high <= lower_half_low:
+                    lower_half_high = float(lower_half_low * 1.005)
                 recent_highs = h[max(0, idx - 6) : min(len(h), idx + 3)]
-                dol_target = float(np.max(recent_highs)) if len(recent_highs) > 0 else float(h[idx])
+                dol_val = float(np.max(recent_highs)) if len(recent_highs) > 0 else float(h[idx])
                 res.update(
                     {
                         "found": True,
-                        "zone_low": zone_low,
-                        "zone_high": zone_high,
+                        "low_below_prev_low": True,
+                        "close_above_open": True,
+                        "zone_low": lower_half_low,
+                        "zone_high": lower_half_high,
                         "candle_low": float(l[idx]),
                         "candle_high": float(h[idx]),
                         "candle_open": float(o[idx]),
                         "candle_close": float(c[idx]),
-                        "mid_range": float(mid_rng),
-                        "dol_target": dol_target,
-                        "tag": "4H Sweep+Close>Open Lower-Half",
+                        "dol_target": dol_val,
+                        "label": "4H: Low<PrevLow & Close>Open (Lower Half)",
                     }
                 )
                 return res
         return res
 
-    def _detect_15m_pullback_and_bos(self, df_15m, df_1h, zone_low, zone_high):
-        """Step 3 & 4 (15M):
-        - Price pulls down into / near the 4H lower-half buy zone.
-        - 15M breaks upward structure (BOS / CHoCH above recent swing high) and retests/holds.
+    def _detect_15m_setup(self, df_15m, df_1h, zone_low, zone_high):
+        """15-minute step:
+        - Wait for price to drop down into the 4H lower-half Buy Zone
+        - Enter when 15m breaks structure (BOS above prior swing high)
         """
         out = {
-            "in_or_touched_zone": False,
-            "bos_15m": False,
-            "retest_after_bos": False,
+            "price_in_buy_zone": False,
+            "bos_break": False,
+            "retest_entry": False,
             "ready": False,
             "rsi_15m": 50.0,
-            "reason": "15m Waiting Zone+BOS",
+            "label": "15M: Waiting Buy Zone & BOS",
         }
-        src = df_15m if (df_15m is not None and len(df_15m) >= 8) else df_1h
-        if src is None or len(src) < 8:
+        src = df_15m if (df_15m is not None and len(df_15m) >= 6) else df_1h
+        if src is None or len(src) < 6:
             return out
 
-        closed = self._closed_slice(src, min_required=6)
+        closed = self._closed_slice(src, min_required=5)
         o = closed["open"].to_numpy(dtype=float)
         h = closed["high"].to_numpy(dtype=float)
         l = closed["low"].to_numpy(dtype=float)
@@ -269,37 +269,39 @@ class StrategyEngine:
         if zone_low <= 0 or zone_high <= 0:
             return out
 
-        # Check if price came down into or very close to the 4H lower-half buy zone
-        tolerance_high = zone_high * 1.015
-        tolerance_low = zone_low * 0.992
-        touched_zone = bool(
-            np.any((l[-12:] <= tolerance_high) & (h[-12:] >= tolerance_low))
-            or (c[-1] <= tolerance_high * 1.01)
+        in_buy_zone = bool(
+            np.any((l[-12:] <= zone_high * 1.012) & (h[-12:] >= zone_low * 0.995))
+            or (c[-1] <= zone_high * 1.01)
         )
 
-        # Detect 15M bullish structure break (BOS / CHoCH)
-        swing_high = float(np.max(h[-10:-2])) if len(h) >= 10 else float(np.max(h[:-1]))
-        bos_15m = bool(c[-1] > swing_high or (len(c) >= 2 and c[-2] > swing_high))
-        retest_after_bos = bool(
-            bos_15m and (l[-1] <= swing_high * 1.012) and (c[-1] >= min(swing_high * 0.996, o[-1]))
+        prior_swing_high = (
+            float(np.max(h[-10:-2])) if len(h) >= 10 else float(np.max(h[:-1]))
+        )
+        bos_break = bool(c[-1] > prior_swing_high or (len(c) >= 2 and c[-2] > prior_swing_high))
+        retest_entry = bool(
+            bos_break
+            and (l[-1] <= prior_swing_high * 1.01)
+            and (c[-1] >= min(prior_swing_high * 0.996, o[-1]))
         )
 
-        ready = bool(touched_zone and (bos_15m or retest_after_bos))
-        parts = []
-        if touched_zone:
-            parts.append("4H-BuyZone")
-        if bos_15m:
-            parts.append("15M-BOS")
-        if retest_after_bos:
-            parts.append("Retest")
+        ready = bool(in_buy_zone and (bos_break or retest_entry))
+        status_parts = []
+        if in_buy_zone:
+            status_parts.append("In 4H Buy Zone")
+        if bos_break:
+            status_parts.append("15M BOS")
+        if retest_entry:
+            status_parts.append("Retest")
 
         out.update(
             {
-                "in_or_touched_zone": touched_zone,
-                "bos_15m": bos_15m,
-                "retest_after_bos": retest_after_bos,
+                "price_in_buy_zone": in_buy_zone,
+                "bos_break": bos_break,
+                "retest_entry": retest_entry,
                 "ready": ready,
-                "reason": " + ".join(parts) if parts else "15m Awaiting Zone/BOS",
+                "label": "15M: " + " + ".join(status_parts)
+                if status_parts
+                else "15M: Waiting Buy Zone & BOS",
             }
         )
         return out
@@ -321,30 +323,24 @@ class StrategyEngine:
             if avg_20 <= 0:
                 avg_20 = max(avg_all, 1.0)
             rvol = round(float(vol.iloc[-1]) / max(avg_20, 1e-9), 2)
-            label = (
-                f"RVOL {rvol}x (Expansion)"
-                if rvol >= 1.15
-                else f"RVOL {rvol}x (Normal)"
-            )
-            return {"ok": True, "rvol": rvol, "label": label}
+            return {"ok": True, "rvol": rvol, "label": f"RVOL {rvol}x"}
         except Exception:
             return {"ok": True, "rvol": 1.0, "label": "RVOL 1.0x"}
 
-    def _build_4h_15m_buy_plan(self, price, atr, setup_4h, m15_info):
+    def _build_exact_plan(self, price, atr, setup_4h):
         if price <= 0 or atr <= 0 or not setup_4h.get("found"):
             return None
 
-        zone_low = float(setup_4h["zone_low"])
-        zone_high = float(setup_4h["zone_high"])
-        buf = max(0.35 * atr, price * 0.003)
-
-        entry_low = max(1e-8, zone_low)
-        entry_high = max(entry_low * 1.005, min(zone_high, price * 1.003))
+        entry_low = max(1e-8, float(setup_4h["zone_low"]))
+        entry_high = max(
+            entry_low * 1.004,
+            min(float(setup_4h["zone_high"]), float(price) * 1.003),
+        )
         if entry_low >= entry_high:
             entry_high = entry_low * 1.01
 
         entry_mid = (entry_low + entry_high) / 2.0
-        sl = max(1e-8, min(zone_low - buf, entry_low - max(0.85 * atr, entry_low * 0.012)))
+        sl = max(1e-8, float(setup_4h["candle_low"]) - max(0.25 * atr, price * 0.002))
         if sl >= entry_mid:
             sl = entry_mid * 0.985
 
@@ -353,11 +349,11 @@ class StrategyEngine:
         if stop_dist <= 0 or risk_pct <= 0 or risk_pct > 15.0:
             return None
 
-        # Target 2:1 R:R (as shown in chart: 2:1 / Hit DOL)
+        # 2:1 Risk-to-Reward target + DOL target
         tp1 = entry_mid + (TARGET_RR_RATIO * stop_dist)
-        dol_res = float(setup_4h.get("dol_target") or 0.0)
-        tp2 = max(tp1 * 1.015, dol_res if dol_res > tp1 else entry_mid + 2.6 * stop_dist)
-        tp3 = max(tp2 * 1.02, entry_mid + 3.2 * stop_dist)
+        dol_val = float(setup_4h.get("dol_target") or 0.0)
+        tp2 = max(tp1 * 1.015, dol_val if dol_val > tp1 else entry_mid + 2.5 * stop_dist)
+        tp3 = max(tp2 * 1.02, entry_mid + 3.0 * stop_dist)
 
         tp1_rr = (tp1 - entry_mid) / stop_dist
         if tp1_rr < MIN_TP2_RR:
@@ -365,7 +361,7 @@ class StrategyEngine:
 
         risk_amount = self.capital * self.risk_per_trade
         position_size_units = risk_amount / stop_dist
-        sl_far = max(1e-8, sl - 0.60 * atr)
+        sl_far = max(1e-8, sl - 0.50 * atr)
 
         return {
             "entry_low": entry_low,
@@ -450,7 +446,7 @@ class StrategyEngine:
 
     def _make_neutral(
         self,
-        reason="WAIT — NO TRADE: 4H Lower-Half + 15M BOS conditions not met",
+        reason="WAIT — NO TRADE: 4H Lower-Half + 15M BOS not confirmed",
         score=0,
         rsi=50,
         atr=0,
@@ -496,8 +492,8 @@ class StrategyEngine:
             h1 = self.prepare_dataframe(ohlcv_1h)
             m15 = self.prepare_dataframe(ohlcv_15m)
 
-            primary_df = h4 if len(h4) >= 5 else (h1 if len(h1) >= 5 else daily)
-            if len(primary_df) < 4:
+            primary_df = h4 if len(h4) >= 4 else (h1 if len(h1) >= 4 else daily)
+            if len(primary_df) < 3:
                 return (
                     "NEUTRAL",
                     0.0,
@@ -517,7 +513,7 @@ class StrategyEngine:
                     )
                 )
             )
-            atr_df = h4 if len(h4) >= 6 else (h1 if len(h1) >= 6 else primary_df)
+            atr_df = h4 if len(h4) >= 5 else (h1 if len(h1) >= 5 else primary_df)
             atr_val = float(self.calculate_atr(atr_df).iloc[-1])
             if ref_price <= 0 or atr_val <= 0:
                 return (
@@ -527,19 +523,19 @@ class StrategyEngine:
                 )
 
             vol_info = self._volume_metrics(
-                h1 if len(h1) >= 6 else primary_df, asset_type=asset_type
+                h1 if len(h1) >= 5 else primary_df, asset_type=asset_type
             )
-            setup_4h = self._detect_4h_lower_half_setup(h4, h1)
-            m15_info = self._detect_15m_pullback_and_bos(
+            setup_4h = self._detect_4h_setup(h4, h1)
+            m15_info = self._detect_15m_setup(
                 m15, h1, setup_4h["zone_low"], setup_4h["zone_high"]
             )
 
             regime = "🟢 BULLISH" if setup_4h["found"] else "🟡 NEUTRAL"
             base_diag = {
                 "1m": f"Regime: {regime}",
-                "1w": "4H: SweepLow+Close>Open" if setup_4h["found"] else "4H: No Setup",
-                "1d": f"Zone: [{setup_4h['zone_low']:.6f} - {setup_4h['zone_high']:.6f}] | {vol_info['label']}",
-                "15m": f"15M: {m15_info['reason']}",
+                "1w": setup_4h["label"],
+                "1d": f"BuyZone: [{setup_4h['zone_low']:.6f} - {setup_4h['zone_high']:.6f}] | {vol_info['label']}",
+                "15m": m15_info["label"],
             }
 
             if not vol_info["ok"]:
@@ -560,27 +556,23 @@ class StrategyEngine:
                 )
 
             score = 0
-            if setup_4h["found"]:
-                score += 45
-            if m15_info["in_or_touched_zone"]:
-                score += 20
-            if m15_info["bos_15m"]:
-                score += 20
-            if m15_info["retest_after_bos"]:
-                score += 10
-            if vol_info["rvol"] >= 1.0:
-                score += 5
+            if setup_4h["low_below_prev_low"]:
+                score += 25
+            if setup_4h["close_above_open"]:
+                score += 25
+            if m15_info["price_in_buy_zone"]:
+                score += 25
+            if m15_info["bos_break"]:
+                score += 25
             score = int(min(100, max(0, score)))
 
             if setup_4h["found"] and m15_info["ready"] and score >= eff_min_score:
-                plan = self._build_4h_15m_buy_plan(
-                    ref_price, atr_val, setup_4h, m15_info
-                )
+                plan = self._build_exact_plan(ref_price, atr_val, setup_4h)
                 if plan:
                     decimals = self._decimals_for_price(ref_price)
                     quality = "🔥 STRONG SETUP" if score >= 85 else "🟢 GOOD SETUP"
                     reason_txt = (
-                        f"LONG (4H Lower-Half Buy Zone + 15M {m15_info['reason']} -> 2:1 R:R / DOL)"
+                        f"LONG (4H Low<PrevLow & Close>Open -> Lower Half Buy Zone + {m15_info['label']} -> 2:1 R:R / DOL)"
                     )
                     signal = build_signal(
                         "LONG",
@@ -601,12 +593,12 @@ class StrategyEngine:
                             "quality": quality,
                             "regime": regime,
                             "entry_mode": "4H_LOWER_HALF_15M_BOS",
-                            "demand_candle": setup_4h["tag"],
-                            "demand_patterns": ["4H Swept Low + Bullish Close", m15_info["reason"]],
+                            "demand_candle": setup_4h["label"],
+                            "demand_patterns": ["4H Low<PrevLow", "4H Close>Open", m15_info["label"]],
                             "tf_1d": "BULLISH" if setup_4h["found"] else "NEUTRAL",
                             "tf_4h": "BULLISH" if setup_4h["found"] else "NEUTRAL",
-                            "tf_1h": "BULLISH" if m15_info["bos_15m"] else "NEUTRAL",
-                            "tf_15m": "BULLISH" if m15_info["bos_15m"] else "NEUTRAL",
+                            "tf_1h": "BULLISH" if m15_info["bos_break"] else "NEUTRAL",
+                            "tf_15m": "BULLISH" if m15_info["bos_break"] else "NEUTRAL",
                             "rvol": vol_info["rvol"],
                             "volume_label": vol_info["label"],
                             "support": round(setup_4h["zone_low"], decimals),
