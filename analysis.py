@@ -11,6 +11,8 @@ MIN_SCORE_DEFAULT = 80
 MIN_SCORE_FLOOR = 80
 MIN_TP2_RR = 1.45
 MIN_SHORT_RVOL = 0.75
+LOW_RVOL_THRESHOLD = 0.65
+STRONG_RVOL_THRESHOLD = 1.25
 
 
 def _now_iso():
@@ -52,9 +54,9 @@ def build_signal(
 
 class StrategyEngine:
     """REGIME-ADAPTIVE MULTI-MARKET SCANNER engine:
-    - SHORT setups target strong prior upward moves followed by a confirmed rejection candle
-    - LONG setups target liquidity sweeps, reclaims, retests, and demand candles without chasing vertical pumps
-    - Enforces a hard minimum score floor (80), minimum short RVOL, and clean R:R & ATR buffers
+    - Prioritizes high-quality setups backed by volume expansion, clean liquidity sweeps/retests, and confirmed rejections
+    - Penalizes low-RVOL (<0.65x) chop and requires strong prior pump + rejection candle for SHORTs
+    - Enforces a hard minimum score floor (80) and clean R:R & ATR buffers
     """
 
     def __init__(self, capital=10000.0, risk_per_trade=0.01, min_score=MIN_SCORE_DEFAULT):
@@ -375,6 +377,7 @@ class StrategyEngine:
                     "rvol": 1.0,
                     "expanded": False,
                     "confirmed": False,
+                    "low_rvol": False,
                     "label": "RVOL 1.0x (Default)",
                 }
             closed = self._closed_slice(df, min_required=5)
@@ -387,6 +390,7 @@ class StrategyEngine:
                     "rvol": 0.0,
                     "expanded": False,
                     "confirmed": False,
+                    "low_rvol": True,
                     "label": "Zero Volume",
                 }
 
@@ -402,11 +406,16 @@ class StrategyEngine:
             rvol = round(curr_vol / max(avg_20, 1e-9), 2)
             expanded = rvol >= 1.15
             confirmed = expanded and (curr_vol >= prev_vol * 0.92)
+            low_rvol = bool(rvol < LOW_RVOL_THRESHOLD)
 
             if rvol >= 1.5:
                 label = f"RVOL {rvol}x (Strong Expansion)"
+            elif rvol >= STRONG_RVOL_THRESHOLD:
+                label = f"RVOL {rvol}x (Active Expansion)"
             elif rvol > 1.0:
                 label = f"RVOL {rvol}x (Above Avg)"
+            elif low_rvol:
+                label = f"RVOL {rvol}x (Low Volume)"
             else:
                 label = f"RVOL {rvol}x (Quiet/Range)"
 
@@ -415,6 +424,7 @@ class StrategyEngine:
                 "rvol": rvol,
                 "expanded": bool(expanded),
                 "confirmed": bool(confirmed),
+                "low_rvol": low_rvol,
                 "label": label,
             }
         except Exception:
@@ -423,6 +433,7 @@ class StrategyEngine:
                 "rvol": 1.0,
                 "expanded": False,
                 "confirmed": False,
+                "low_rvol": False,
                 "label": "RVOL 1.0x",
             }
 
@@ -1201,9 +1212,12 @@ class StrategyEngine:
         ohlcv_1m=None,
         btc_bullish=True,
         derivatives=None,
+        symbol=None,
     ):
         neutral = self._make_neutral()
         eff_min_score = max(MIN_SCORE_FLOOR, int(self.min_score))
+        sym_str = str(symbol or "").upper()
+        is_synthetic_fx = sym_str.startswith("NCFX")
         try:
             daily = self.prepare_dataframe(ohlcv_daily)
             h4 = self.prepare_dataframe(ohlcv_4h)
@@ -1312,9 +1326,14 @@ class StrategyEngine:
 
             vol_score = (
                 (5 if vol_info["expanded"] else 0)
-                + (5 if vol_info["rvol"] >= 1.2 else 0)
+                + (5 if vol_info["rvol"] >= STRONG_RVOL_THRESHOLD else 0)
                 + (5 if vol_info["confirmed"] else 0)
+                - (8 if vol_info["low_rvol"] else 0)
             )
+            low_vol_extra_min = 5 if vol_info["low_rvol"] else 0
+            synthetic_penalty = 8 if is_synthetic_fx else 0
+            synthetic_extra_min = 6 if is_synthetic_fx else 0
+
             deriv = derivatives or {}
             deriv_base = 5 if asset_type == "crypto" else 0
             decimals = self._decimals_for_price(ref_price)
@@ -1370,7 +1389,9 @@ class StrategyEngine:
                 rs_long = (
                     5 if (d_tf["above_ema20"] and not h4_tf["below_ema200"]) else 2
                 )
-                pen_long = 6 if (regime == "🔴 BEARISH" and not m15_info["reclaim"]) else 0
+                pen_long = (6 if (regime == "🔴 BEARISH" and not m15_info["reclaim"]) else 0) + (
+                    synthetic_penalty
+                )
 
                 long_score = int(
                     round(
@@ -1400,6 +1421,8 @@ class StrategyEngine:
                 )
                 long_min = (
                     eff_min_score
+                    + low_vol_extra_min
+                    + synthetic_extra_min
                     + (
                         4
                         if (regime == "🟡 NEUTRAL" and not candle_info["primary_pattern"])
@@ -1487,7 +1510,9 @@ class StrategyEngine:
                     5 if m15_info["bear_div_ok"] else 0
                 )
                 rs_short = 5 if (not d_tf["above_ema20"] or h4_tf["below_ema20"]) else 2
-                pen_short = 4 if (regime == "🟢 BULLISH" and not m15_info["bear_reject"]) else 0
+                pen_short = (
+                    4 if (regime == "🟢 BULLISH" and not m15_info["bear_reject"]) else 0
+                ) + synthetic_penalty
 
                 short_score = int(
                     round(
@@ -1513,6 +1538,8 @@ class StrategyEngine:
                 )
                 short_min = (
                     eff_min_score
+                    + low_vol_extra_min
+                    + synthetic_extra_min
                     + (3 if regime == "🟡 NEUTRAL" else (4 if regime == "🟢 BULLISH" else 0))
                 )
                 short_ready = (
