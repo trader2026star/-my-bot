@@ -58,6 +58,8 @@ _http_session.headers.update(
 
 BASE_MIN_SCORE = 80
 MAX_ALLOWED_RISK_PCT = 15.0
+ENABLE_NON_CRYPTO = False
+
 engine = StrategyEngine(capital=10000.0, risk_per_trade=0.01, min_score=BASE_MIN_SCORE)
 
 db_lock = threading.RLock()
@@ -84,12 +86,12 @@ _ohlcv_cache = {}
 OHLCV_CACHE_TTL_SECONDS = 300
 
 SIGNAL_COOLDOWN_SECONDS = 43200
-MAX_TOTAL_SIGNALS_PER_SCAN = 12
-MAX_PER_DIRECTION_PER_SCAN = 8
+MAX_TOTAL_SIGNALS_PER_SCAN = 15
+MAX_PER_DIRECTION_PER_SCAN = 12
 MAX_STOCKS_PER_SCAN = 5
-MAX_CRYPTO_PER_SCAN = 8
-MAX_AUTO_SCAN_SYMBOLS = 55
-MAX_MANUAL_SCAN_SYMBOLS = 70
+MAX_CRYPTO_PER_SCAN = 15
+MAX_AUTO_SCAN_SYMBOLS = 120
+MAX_MANUAL_SCAN_SYMBOLS = 180
 MAX_TRACKED_POSITIONS = 25
 POSITION_TTL_SECONDS = 86400 * 30
 SCAN_INTERVAL_SECONDS = 14400
@@ -154,20 +156,13 @@ PRIORITY_SYMBOLS = [
     "NEAR/USDT:USDT",
     "RENDER/USDT:USDT",
     "TAO/USDT:USDT",
-    "SOXS",
-    "SOXL",
-    "SPY",
-    "QQQ",
-    "SQQQ",
-    "TQQQ",
-    "NVDA",
-    "TSLA",
-    "AAPL",
-    "GC=F",
-    "EURUSD=X",
-    "GBPUSD=X",
-    "^GSPC",
-    "^IXIC",
+    "DOGE/USDT:USDT",
+    "PEPE/USDT:USDT",
+    "WLD/USDT:USDT",
+    "ONDO/USDT:USDT",
+    "PENDLE/USDT:USDT",
+    "INJ/USDT:USDT",
+    "TIA/USDT:USDT",
 ]
 
 
@@ -424,9 +419,9 @@ def get_full_market_universe(auto_scan=False, manual_scan=False):
             if not cached or age > 1800:
                 cached = []
         if not cached:
+            crypto = []
             try:
                 markets = ex_call(bingx.load_markets, True)
-                crypto = []
                 for symbol, market in markets.items():
                     if not market.get("swap") or not market.get("active", True):
                         continue
@@ -436,16 +431,15 @@ def get_full_market_universe(auto_scan=False, manual_scan=False):
             except Exception as exc:
                 logger.warning("load_markets fallback: %s", exc)
                 crypto = [s for s in PRIORITY_SYMBOLS if "/USDT:USDT" in s]
-            merged = sorted(
-                set(crypto + US_STOCKS_AND_ETFS + FOREX_AND_METALS + INDICES_TICKERS)
+
+            extra = (
+                US_STOCKS_AND_ETFS + FOREX_AND_METALS + INDICES_TICKERS
+                if ENABLE_NON_CRYPTO
+                else []
             )
+            merged = sorted(set(crypto + extra))
             cached = _prioritize_universe(merged) or [
-                "BTC/USDT:USDT",
-                "ETH/USDT:USDT",
-                "SOL/USDT:USDT",
-                "SOXS",
-                "SPY",
-                "GC=F",
+                s for s in PRIORITY_SYMBOLS if "/USDT:USDT" in s
             ]
             with cache_lock:
                 _all_markets_cache = cached
@@ -458,7 +452,7 @@ def get_full_market_universe(auto_scan=False, manual_scan=False):
         return cached
     except Exception as exc:
         logger.error("Market universe error: %s", exc)
-        return ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "SOXS", "SPY", "GC=F"]
+        return [s for s in PRIORITY_SYMBOLS if "/USDT:USDT" in s]
 
 
 def clean_symbol_input(raw):
@@ -584,6 +578,26 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=120, use_cache=True):
             if cached is not None:
                 return cached
 
+        is_crypto_pair = ("/" in sym) or (":USDT" in sym)
+        base = sym.split(":")[0].split("/")[0]
+        if base.endswith("USDT") and len(base) > 4:
+            base = base[:-4]
+        min_bars = 4 if timeframe in ("1w", "1m") else 4
+        for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
+            try:
+                bars = ex_call(bingx.fetch_ohlcv, c_sym, timeframe=timeframe, limit=limit)
+                if bars and len(bars) >= min_bars:
+                    res = (c_sym, bars, "crypto")
+                    if use_cache:
+                        _set_cached_ohlcv(cache_key, res)
+                    return res
+            except Exception as exc:
+                logger.debug("BingX OHLCV %s %s: %s", c_sym, timeframe, exc)
+            time.sleep(0.015)
+
+        if is_crypto_pair or not ENABLE_NON_CRYPTO:
+            return None, None, "unknown"
+
         index_aliases = {
             "SPX": "^GSPC",
             "SP500": "^GSPC",
@@ -649,33 +663,6 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=120, use_cache=True):
                     _set_cached_ohlcv(cache_key, res)
                 return res
 
-        if sym in US_STOCKS_AND_ETFS:
-            bars = _fetch_yfinance_ohlcv(sym, timeframe)
-            if bars:
-                res = (sym, bars, "stock")
-                if use_cache:
-                    _set_cached_ohlcv(cache_key, res)
-                return res
-
-        is_crypto_pair = ("/" in sym) or (":USDT" in sym)
-        base = sym.split(":")[0].split("/")[0]
-        if base.endswith("USDT") and len(base) > 4:
-            base = base[:-4]
-        min_bars = 4 if timeframe in ("1w", "1m") else 4
-        for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
-            try:
-                bars = ex_call(bingx.fetch_ohlcv, c_sym, timeframe=timeframe, limit=limit)
-                if bars and len(bars) >= min_bars:
-                    res = (c_sym, bars, "crypto")
-                    if use_cache:
-                        _set_cached_ohlcv(cache_key, res)
-                    return res
-            except Exception as exc:
-                logger.debug("BingX OHLCV %s %s: %s", c_sym, timeframe, exc)
-            time.sleep(0.02)
-
-        if is_crypto_pair:
-            return None, None, "unknown"
         bars = _fetch_yfinance_ohlcv(sym, timeframe)
         if bars:
             res = (sym, bars, "stock")
@@ -815,7 +802,11 @@ def get_btc_bullish_status(force=False):
 
 
 def get_macro_long_regime(force=False):
-    leaders = ["BTC/USDT:USDT", "ETH/USDT:USDT", "SPY", "^GSPC"]
+    leaders = (
+        ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "SUI/USDT:USDT"]
+        if not ENABLE_NON_CRYPTO
+        else ["BTC/USDT:USDT", "ETH/USDT:USDT", "SPY", "^GSPC"]
+    )
     ready_count = 0
     lines = []
 
@@ -839,11 +830,11 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "🔥 رادار 4H-15M-BOS (2:1 R:R / DOL)"
+    title = "🪙 رادار الكريبتو — 4H-15M-BOS (2:1 R:R / DOL)"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
-        else f"{title}\nبيانات الأسواق غير كافية حالياً"
+        else f"{title}\nبيانات الكريبتو غير كافية حالياً"
     )
     return {"summary": summary, "ready_count": ready_count}
 
@@ -1172,7 +1163,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if chat_id:
             tg_send(
-                "🔥 جارٍ فحص الأسواق (4H Lower-Half + 15M BOS)...\n"
+                "🪙 جارٍ فحص سوق الكريبتو (4H Lower-Half + 15M BOS)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1201,19 +1192,19 @@ def run_full_scan(chat_id=None):
             except Exception as exc:
                 _inc_stat("errors", 1)
                 logger.debug("Scan skip %s: %s", sym, exc)
-            time.sleep(0.05)
+            time.sleep(0.03)
 
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "4H-15M scan complete: total=%s, found=%s, stats=%s",
+            "Crypto scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if chat_id:
             tg_send(
-                f"✅ انتهى الفحص الشامل.\n\n🔎 الأصول المفحوصة: {len(symbols)}\n🔥 فرص جاهزة: {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})",
+                f"✅ انتهى فحص الكريبتو.\n\n🪙 العملات المفحوصة: {len(symbols)}\n🔥 فرص جاهزة: {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})",
                 chat_id,
             )
     except Exception as exc:
@@ -1230,23 +1221,23 @@ def background_auto_scheduler():
     while True:
         try:
             if TELEGRAM_CHAT_ID:
-                logger.info("Auto scheduler starting cycle")
+                logger.info("Crypto scheduler starting cycle")
                 run_full_scan()
-                logger.info("Auto scheduler finished cycle")
+                logger.info("Crypto scheduler finished cycle")
             else:
-                logger.warning("Auto scheduler skipped: TELEGRAM_CHAT_ID is empty")
+                logger.warning("Crypto scheduler skipped: TELEGRAM_CHAT_ID is empty")
         except Exception as exc:
             logger.exception("Scheduler error: %s", exc)
         time.sleep(SCAN_INTERVAL_SECONDS)
 
 
 HELP_TEXT = (
-    "🔥 4H LOWER-HALF + 15M BOS SCANNER\n━━━━━━━━━━━━━━━━━━\n\n"
+    "🪙 CRYPTO 4H LOWER-HALF + 15M BOS SCANNER\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 4H: شمعة قاعها تحت السابق وتغلق فوق افتتاحها -> النصف السفلي منطقة شراء\n"
     "📌 15M: هبوط لمنطقة الشراء + كسر هيكل (BOS) بهدف 2:1 / DOL\n"
-    "🧭 الأسواق: Crypto + Forex + Stocks/ETFs + Indices\n"
-    "📌 أرسل BTC أو ETH أو SOXS أو SPY أو EURUSD أو ^GSPC\n"
-    "🔍 أرسل /scan لفحص الأسواق ومتابعة الصفقات.\n"
+    "🪙 السوق النشط حالياً: Crypto فقط (ويمكن إضافة الفوركس والمؤشرات لاحقاً)\n"
+    "📌 أرسل BTC أو ETH أو SOL أو SUI أو NEAR لفحص عملة واحدة\n"
+    "🔍 أرسل /scan لفحص عملات الكريبتو ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لملخص حالة السوق للقيادات.\n"
     "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
     "💚 أرسل /health للتحقق من حالة البوت.\n"
@@ -1272,6 +1263,7 @@ def handle_update(data):
         elif cmd == "/health":
             tg_send(
                 "🟢 <b>BOT ONLINE</b>\n"
+                "الوضع: <code>CRYPTO ONLY</code>\n"
                 "الاستراتيجية: <code>4H_LOWER_HALF_15M_BOS</code>\n"
                 "الهدف: <code>2:1 R:R / DOL</code> | Signal Only",
                 chat_id,
@@ -1279,7 +1271,7 @@ def handle_update(data):
         elif cmd == "/regime":
             info = get_macro_long_regime(force=True)
             tg_send(
-                f"🔥 جاهزية السوق\n━━━━━━━━━━━━━━━━━━\n{info['summary']}",
+                f"🔥 جاهزية الكريبتو\n━━━━━━━━━━━━━━━━━━\n{info['summary']}",
                 chat_id,
             )
         elif cmd in ("/scan", "/gainers"):
@@ -1317,6 +1309,7 @@ def index():
     return jsonify(
         {
             "status": "running",
+            "mode": "CRYPTO_ONLY",
             "strategy": "4H_LOWER_HALF_15M_BOS",
             "stats": stats_snap,
         }
@@ -1343,7 +1336,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with 4H_LOWER_HALF_15M_BOS strategy.")
+    logger.info("Bot bootstrapped in CRYPTO_ONLY mode with 4H_LOWER_HALF_15M_BOS.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
