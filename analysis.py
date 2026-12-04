@@ -53,10 +53,11 @@ def build_signal(
 
 
 class StrategyEngine:
-    """REGIME-ADAPTIVE MULTI-MARKET SCANNER engine:
-    - Prioritizes high-quality setups backed by volume expansion, clean liquidity sweeps/retests, and confirmed rejections
-    - Penalizes low-RVOL (<0.65x) chop and requires strong prior pump + rejection candle for SHORTs
-    - Enforces a hard minimum score floor (80) and clean R:R & ATR buffers
+    """REGIME-ADAPTIVE CRYPTO-FOCUSED SCANNER engine:
+    - Prioritizes crypto pairs and penalizes non-crypto / synthetic FX symbols (e.g. NCFX)
+    - SHORT setups target strong prior upward moves followed by a confirmed rejection candle
+    - LONG setups target liquidity sweeps, reclaims, retests, and demand candles without chasing pumps
+    - Enforces a hard minimum score floor (80), low-RVOL penalties, and clean R:R & ATR buffers
     """
 
     def __init__(self, capital=10000.0, risk_per_trade=0.01, min_score=MIN_SCORE_DEFAULT):
@@ -1217,7 +1218,10 @@ class StrategyEngine:
         neutral = self._make_neutral()
         eff_min_score = max(MIN_SCORE_FLOOR, int(self.min_score))
         sym_str = str(symbol or "").upper()
-        is_synthetic_fx = sym_str.startswith("NCFX")
+        is_crypto_asset = str(asset_type or "crypto").lower() == "crypto"
+        is_synthetic_fx = sym_str.startswith("NCFX") or (
+            not is_crypto_asset and ("GBP" in sym_str or "AUD" in sym_str or "NZD" in sym_str)
+        )
         try:
             daily = self.prepare_dataframe(ohlcv_daily)
             h4 = self.prepare_dataframe(ohlcv_4h)
@@ -1331,11 +1335,12 @@ class StrategyEngine:
                 - (8 if vol_info["low_rvol"] else 0)
             )
             low_vol_extra_min = 5 if vol_info["low_rvol"] else 0
-            synthetic_penalty = 8 if is_synthetic_fx else 0
-            synthetic_extra_min = 6 if is_synthetic_fx else 0
+            crypto_focus_bonus = 4 if (is_crypto_asset and not is_synthetic_fx) else 0
+            synthetic_penalty = 12 if is_synthetic_fx else 0
+            synthetic_extra_min = 10 if is_synthetic_fx else 0
 
             deriv = derivatives or {}
-            deriv_base = 5 if asset_type == "crypto" else 0
+            deriv_base = 5 if is_crypto_asset else 0
             decimals = self._decimals_for_price(ref_price)
             rsi_val = float(m15_info["rsi_15m"])
 
@@ -1410,6 +1415,7 @@ class StrategyEngine:
                                 + liq_retest_bonus
                                 + candle_info["score"]
                                 + deriv_base
+                                + crypto_focus_bonus
                                 + rs_long
                                 - pen_long,
                             ),
@@ -1530,6 +1536,7 @@ class StrategyEngine:
                                 + candle_bonus_short
                                 + short_retest_bonus
                                 + deriv_base
+                                + crypto_focus_bonus
                                 + rs_short
                                 - pen_short,
                             ),
