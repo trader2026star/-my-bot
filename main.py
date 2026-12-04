@@ -1221,7 +1221,9 @@ def background_auto_scheduler():
     while True:
         try:
             if TELEGRAM_CHAT_ID:
-                logger.info("Crypto scheduler starting cycle (every %ss)", SCAN_INTERVAL_SECONDS)
+                logger.info(
+                    "Crypto scheduler starting cycle (every %ss)", SCAN_INTERVAL_SECONDS
+                )
                 run_full_scan()
                 logger.info("Crypto scheduler finished cycle")
             else:
@@ -1346,4 +1348,5 @@ bootstrap()
 
 if __name__ == "__main__":
     app.run(
-        host="0.0.
+        host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True
+    )
