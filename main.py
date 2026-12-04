@@ -85,7 +85,7 @@ _btc_regime_cache = {"bullish": True, "ts": 0.0}
 _ohlcv_cache = {}
 OHLCV_CACHE_TTL_SECONDS = 300
 
-SIGNAL_COOLDOWN_SECONDS = 43200
+SIGNAL_COOLDOWN_SECONDS = 3600
 MAX_TOTAL_SIGNALS_PER_SCAN = 15
 MAX_PER_DIRECTION_PER_SCAN = 12
 MAX_STOCKS_PER_SCAN = 5
@@ -94,7 +94,7 @@ MAX_AUTO_SCAN_SYMBOLS = 120
 MAX_MANUAL_SCAN_SYMBOLS = 180
 MAX_TRACKED_POSITIONS = 25
 POSITION_TTL_SECONDS = 86400 * 30
-SCAN_INTERVAL_SECONDS = 14400
+SCAN_INTERVAL_SECONDS = 900
 
 EXCLUDED_CRYPTO_PREFIXES = ("NCSK",)
 EXCLUDED_CRYPTO_SUFFIXES = ("2USD", "2CHF", "2EUR", "2GBP", "2JPY")
@@ -1217,11 +1217,11 @@ def run_full_scan(chat_id=None):
 
 
 def background_auto_scheduler():
-    time.sleep(25)
+    time.sleep(10)
     while True:
         try:
             if TELEGRAM_CHAT_ID:
-                logger.info("Crypto scheduler starting cycle")
+                logger.info("Crypto scheduler starting cycle (every %ss)", SCAN_INTERVAL_SECONDS)
                 run_full_scan()
                 logger.info("Crypto scheduler finished cycle")
             else:
@@ -1235,7 +1235,7 @@ HELP_TEXT = (
     "🪙 CRYPTO 4H LOWER-HALF + 15M BOS SCANNER\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 4H: شمعة قاعها تحت السابق وتغلق فوق افتتاحها -> النصف السفلي منطقة شراء\n"
     "📌 15M: هبوط لمنطقة الشراء + كسر هيكل (BOS) بهدف 2:1 / DOL\n"
-    "🪙 السوق النشط حالياً: Crypto فقط (ويمكن إضافة الفوركس والمؤشرات لاحقاً)\n"
+    "⏱️ الفحص التلقائي: كل 15 دقيقة للكريبتو\n"
     "📌 أرسل BTC أو ETH أو SOL أو SUI أو NEAR لفحص عملة واحدة\n"
     "🔍 أرسل /scan لفحص عملات الكريبتو ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لملخص حالة السوق للقيادات.\n"
@@ -1263,7 +1263,7 @@ def handle_update(data):
         elif cmd == "/health":
             tg_send(
                 "🟢 <b>BOT ONLINE</b>\n"
-                "الوضع: <code>CRYPTO ONLY</code>\n"
+                "الوضع: <code>CRYPTO ONLY (15m Auto)</code>\n"
                 "الاستراتيجية: <code>4H_LOWER_HALF_15M_BOS</code>\n"
                 "الهدف: <code>2:1 R:R / DOL</code> | Signal Only",
                 chat_id,
@@ -1311,6 +1311,7 @@ def index():
             "status": "running",
             "mode": "CRYPTO_ONLY",
             "strategy": "4H_LOWER_HALF_15M_BOS",
+            "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
             "stats": stats_snap,
         }
     )
@@ -1345,5 +1346,4 @@ bootstrap()
 
 if __name__ == "__main__":
     app.run(
-        host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True
-    )
+        host="0.0.
