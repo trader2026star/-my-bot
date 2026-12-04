@@ -8,7 +8,9 @@ logger = logging.getLogger("StrategyEngine")
 
 SIGNAL_EXPIRY_SECONDS = 86400 * 7
 MIN_SCORE_DEFAULT = 80
+MIN_SCORE_FLOOR = 80
 MIN_TP2_RR = 1.45
+MIN_SHORT_RVOL = 0.75
 
 
 def _now_iso():
@@ -51,14 +53,14 @@ def build_signal(
 class StrategyEngine:
     """REGIME-ADAPTIVE MULTI-MARKET SCANNER engine:
     - Combines multi-timeframe regime/structure with Liquidity Sweep + Confirmed Retest/Rejection
-    - Suppresses counter-momentum shorts during bullish rallies and enforces clean R:R & ATR buffers
-    - Evaluates open positions with post-TP 15m momentum guidance
+    - Suppresses counter-momentum shorts during bullish rallies and blocks low-volume (<0.75 RVOL) shorts
+    - Enforces a hard minimum score floor (80) and clean R:R & ATR buffers
     """
 
     def __init__(self, capital=10000.0, risk_per_trade=0.01, min_score=MIN_SCORE_DEFAULT):
         self.capital = max(1.0, float(capital))
         self.risk_per_trade = min(0.02, max(0.005, float(risk_per_trade)))
-        self.min_score = int(min_score)
+        self.min_score = max(MIN_SCORE_FLOOR, int(min_score))
 
     def calculate_rsi(self, series, period=14):
         s = pd.to_numeric(series, errors="coerce")
@@ -1167,6 +1169,7 @@ class StrategyEngine:
         derivatives=None,
     ):
         neutral = self._make_neutral()
+        eff_min_score = max(MIN_SCORE_FLOOR, int(self.min_score))
         try:
             daily = self.prepare_dataframe(ohlcv_daily)
             h4 = self.prepare_dataframe(ohlcv_4h)
@@ -1268,7 +1271,7 @@ class StrategyEngine:
                         atr=atr_val,
                         details={
                             "diagnostics": {"LONG": diag_rej, "SHORT": diag_rej},
-                            "best_candidate": "REGIME-ADAPTIVE (15/80)",
+                            "best_candidate": f"REGIME-ADAPTIVE (15/{eff_min_score})",
                         },
                     ),
                 )
@@ -1362,7 +1365,7 @@ class StrategyEngine:
                     pa_info["struct_tag"] == "NONE" and m15_tf["bias"] == "BEARISH"
                 )
                 long_min = (
-                    self.min_score
+                    eff_min_score
                     + (
                         4
                         if (regime == "🟡 NEUTRAL" and not candle_info["primary_pattern"])
@@ -1394,8 +1397,10 @@ class StrategyEngine:
                 or pa_info["short_retest"]
                 or (pa_info["breakdown"] and close_candle["bear_candle_ok"])
             )
+            short_vol_ok = bool(vol_info["rvol"] >= MIN_SHORT_RVOL)
             if (
-                not (
+                short_vol_ok
+                and not (
                     m15_info["vertical_dump"]
                     or m15_info["oversold_extended"]
                     or m15_info.get("short_squeeze_rally")
@@ -1489,7 +1494,7 @@ class StrategyEngine:
                     pa_info["bear_struct_tag"] == "NONE" and m15_tf["bias"] != "BEARISH"
                 )
                 short_min = (
-                    self.min_score
+                    eff_min_score
                     + (4 if regime == "🟡 NEUTRAL" else (8 if regime == "🟢 BULLISH" else 0))
                     + (5 if weak_struct_short else 0)
                     + (7 if mtf_conflict_short else 0)
@@ -1606,13 +1611,13 @@ class StrategyEngine:
                 "NEUTRAL",
                 0.0,
                 self._make_neutral(
-                    f"WAIT — NO TRADE: best_score={best_score}/{self.min_score} ({regime})",
+                    f"WAIT — NO TRADE: best_score={best_score}/{eff_min_score} ({regime})",
                     best_score,
                     m15_info["rsi_15m"],
                     atr_val,
                     {
                         "diagnostics": {"LONG": diag_both, "SHORT": diag_both},
-                        "best_candidate": f"ADAPTIVE ({best_score}/{self.min_score})",
+                        "best_candidate": f"ADAPTIVE ({best_score}/{eff_min_score})",
                     },
                 ),
             )
