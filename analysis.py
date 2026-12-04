@@ -1,16 +1,28 @@
+
 import logging
 import uuid
 from datetime import datetime, timezone
+
 import numpy as np
 import pandas as pd
 
 logger = logging.getLogger("StrategyEngine")
 
+# ============================================================
+# V140 — MULTI-TIMEFRAME LIQUIDITY & STRUCTURE STRATEGY
+# LONG + SHORT | Signal Only | Crypto + Stocks + Forex + Indices
+# ============================================================
+
 SIGNAL_EXPIRY_SECONDS = 86400 * 7
 MIN_SCORE_DEFAULT = 80
 MIN_SCORE_FLOOR = 80
+
 TARGET_RR_RATIO = 2.0
 MIN_TP2_RR = 2.0
+MAX_RISK_PCT = 7.5
+
+ATR_STOP_BUFFER = 0.35
+MAX_ENTRY_DISTANCE_ATR = 1.25
 
 
 def _now_iso():
@@ -41,7 +53,7 @@ def build_signal(
         "entry_low": float(entry_low),
         "entry_high": float(entry_high),
         "stop_loss": float(stop_loss),
-        "take_profits": [float(tp) for tp in take_profits],
+        "take_profits": [float(x) for x in take_profits],
         "score": int(score),
         "rsi": float(rsi),
         "atr": float(atr),
@@ -51,42 +63,92 @@ def build_signal(
 
 
 class StrategyEngine:
-    """Exact 4H Swept-Low Bullish-Close Lower-Half + 15M Zone Pullback & BOS (2:1 R:R / DOL) Engine."""
+    """
+    V140:
+    1D Trend
+    4H Liquidity Sweep + Rejection
+    1H Confirmed BOS
+    15M Pullback + Retest
+    ATR Risk Management
+    2R Minimum TP1
+    LONG + SHORT
+    """
 
-    def __init__(self, capital=10000.0, risk_per_trade=0.01, min_score=MIN_SCORE_DEFAULT):
+    def __init__(
+        self,
+        capital=10000.0,
+        risk_per_trade=0.01,
+        min_score=MIN_SCORE_DEFAULT,
+    ):
         self.capital = max(1.0, float(capital))
-        self.risk_per_trade = min(0.02, max(0.005, float(risk_per_trade)))
-        self.min_score = max(MIN_SCORE_FLOOR, int(min_score))
+        self.risk_per_trade = min(
+            0.02, max(0.005, float(risk_per_trade))
+        )
+        self.min_score = max(
+            MIN_SCORE_FLOOR, int(min_score)
+        )
+
+    # --------------------------------------------------------
+    # INDICATORS
+    # --------------------------------------------------------
 
     def calculate_rsi(self, series, period=14):
         s = pd.to_numeric(series, errors="coerce")
         delta = s.diff()
+
         gain = delta.clip(lower=0)
         loss = -delta.clip(upper=0)
-        avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
-        avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+
+        avg_gain = gain.ewm(
+            alpha=1 / period,
+            min_periods=period,
+            adjust=False,
+        ).mean()
+
+        avg_loss = loss.ewm(
+            alpha=1 / period,
+            min_periods=period,
+            adjust=False,
+        ).mean()
+
         rs = avg_gain / avg_loss.replace(0, 1e-10)
-        return (100 - (100 / (1 + rs))).replace([np.inf, -np.inf], np.nan).fillna(50)
+
+        return (
+            100 - (100 / (1 + rs))
+        ).replace(
+            [np.inf, -np.inf], np.nan
+        ).fillna(50)
 
     def calculate_atr(self, df, period=14):
         h = pd.to_numeric(df["high"], errors="coerce")
         l = pd.to_numeric(df["low"], errors="coerce")
         c = pd.to_numeric(df["close"], errors="coerce")
+
         tr = pd.concat(
-            [h - l, (h - c.shift()).abs(), (l - c.shift()).abs()],
+            [
+                h - l,
+                (h - c.shift()).abs(),
+                (l - c.shift()).abs(),
+            ],
             axis=1,
         ).max(axis=1)
-        return (
-            tr.ewm(alpha=1.0 / period, min_periods=period, adjust=False)
-            .mean()
-            .replace([np.inf, -np.inf], np.nan)
-            .fillna(0)
-        )
+
+        return tr.ewm(
+            alpha=1 / period,
+            min_periods=period,
+            adjust=False,
+        ).mean().replace(
+            [np.inf, -np.inf], np.nan
+        ).fillna(0)
 
     def calculate_ema(self, series, period):
         s = pd.to_numeric(series, errors="coerce")
-        eff_period = min(period, max(2, len(s)))
-        return s.ewm(span=eff_period, adjust=False, min_periods=1).mean()
+
+        return s.ewm(
+            span=period,
+            adjust=False,
+            min_periods=1,
+        ).mean()
 
     def calculate_adx(self, df, period=14):
         try:
@@ -95,289 +157,685 @@ class StrategyEngine:
                     [25.0] * (len(df) if df is not None else 1),
                     index=df.index if df is not None else None,
                 )
-            eff = min(period, max(3, len(df) - 2))
-            h = pd.to_numeric(df["high"], errors="coerce")
-            l = pd.to_numeric(df["low"], errors="coerce")
-            c = pd.to_numeric(df["close"], errors="coerce")
-            plus_dm_raw = h.diff()
-            minus_dm_raw = -l.diff()
+
+            h = df["high"].astype(float)
+            l = df["low"].astype(float)
+            c = df["close"].astype(float)
+
+            plus_raw = h.diff()
+            minus_raw = -l.diff()
+
             plus_dm = pd.Series(
                 np.where(
-                    (plus_dm_raw > minus_dm_raw) & (plus_dm_raw > 0),
-                    plus_dm_raw,
+                    (plus_raw > minus_raw) & (plus_raw > 0),
+                    plus_raw,
                     0.0,
                 ),
                 index=df.index,
             )
+
             minus_dm = pd.Series(
                 np.where(
-                    (minus_dm_raw > plus_dm_raw) & (minus_dm_raw > 0),
-                    minus_dm_raw,
+                    (minus_raw > plus_raw) & (minus_raw > 0),
+                    minus_raw,
                     0.0,
                 ),
                 index=df.index,
             )
+
             tr = pd.concat(
-                [h - l, (h - c.shift()).abs(), (l - c.shift()).abs()],
+                [
+                    h - l,
+                    (h - c.shift()).abs(),
+                    (l - c.shift()).abs(),
+                ],
                 axis=1,
             ).max(axis=1)
-            atr = tr.ewm(alpha=1.0 / eff, min_periods=1, adjust=False).mean()
+
+            atr = tr.ewm(
+                alpha=1 / period,
+                adjust=False,
+                min_periods=1,
+            ).mean()
+
             plus_di = (
-                100
-                * plus_dm.ewm(alpha=1.0 / eff, min_periods=1, adjust=False).mean()
+                100 * plus_dm.ewm(
+                    alpha=1 / period,
+                    adjust=False,
+                ).mean()
                 / atr.replace(0, 1e-10)
             )
+
             minus_di = (
-                100
-                * minus_dm.ewm(alpha=1.0 / eff, min_periods=1, adjust=False).mean()
+                100 * minus_dm.ewm(
+                    alpha=1 / period,
+                    adjust=False,
+                ).mean()
                 / atr.replace(0, 1e-10)
             )
-            dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, 1e-10)
-            adx = dx.ewm(alpha=1.0 / eff, min_periods=1, adjust=False).mean()
-            return adx.replace([np.inf, -np.inf], np.nan).fillna(25.0)
+
+            dx = (
+                100 * (plus_di - minus_di).abs()
+                / (plus_di + minus_di).replace(0, 1e-10)
+            )
+
+            return dx.ewm(
+                alpha=1 / period,
+                adjust=False,
+            ).mean().fillna(25)
+
         except Exception:
-            return pd.Series([25.0] * len(df), index=df.index)
+            return pd.Series(
+                [25.0] * len(df),
+                index=df.index,
+            )
+
+    # --------------------------------------------------------
+    # DATA PREPARATION
+    # --------------------------------------------------------
 
     def prepare_dataframe(self, candles):
         if candles is None or len(candles) == 0:
             return pd.DataFrame()
+
         try:
             df = pd.DataFrame(
-                candles, columns=["timestamp", "open", "high", "low", "close", "volume"]
+                candles,
+                columns=[
+                    "timestamp",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                ],
             )
+
             for col in df.columns:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
+                df[col] = pd.to_numeric(
+                    df[col],
+                    errors="coerce",
+                )
+
             df = (
                 df.dropna()
                 .drop_duplicates(subset=["timestamp"])
                 .sort_values("timestamp")
                 .reset_index(drop=True)
             )
+
             return df
+
         except Exception as exc:
-            logger.error("prepare_dataframe error: %s", exc)
+            logger.error("Data preparation error: %s", exc)
             return pd.DataFrame()
 
-    def _closed_slice(self, df, min_required=4):
+    def _closed_slice(self, df, min_required=5):
         if df is None or df.empty:
             return pd.DataFrame()
-        if len(df) > max(2, min_required):
+
+        if len(df) > min_required:
             return df.iloc[:-1].reset_index(drop=True)
+
         return df.reset_index(drop=True)
 
+    def _neutral(self, reason, score=0, rsi=50, atr=0, details=None):
+        return build_signal(
+            "NEUTRAL",
+            0,
+            0,
+            0,
+            [],
+            score,
+            rsi,
+            atr,
+            reason,
+            details or {},
+        )
+
+    # --------------------------------------------------------
+    # TREND ANALYSIS
+    # --------------------------------------------------------
+
+    def _trend(self, df):
+        result = {
+            "direction": "NEUTRAL",
+            "strength": 0,
+            "ema20": 0.0,
+            "ema50": 0.0,
+            "close": 0.0,
+        }
+
+        if df is None or len(df) < 20:
+            return result
+
+        closed = self._closed_slice(df)
+
+        if len(closed) < 15:
+            return result
+
+        close = closed["close"].astype(float)
+
+        ema20 = self.calculate_ema(close, 20)
+        ema50 = self.calculate_ema(close, 50)
+
+        last = float(close.iloc[-1])
+        e20 = float(ema20.iloc[-1])
+        e50 = float(ema50.iloc[-1])
+
+        if last > e20 > e50:
+            direction = "LONG"
+            strength = 1
+        elif last < e20 < e50:
+            direction = "SHORT"
+            strength = 1
+        else:
+            direction = "NEUTRAL"
+            strength = 0
+
+        return {
+            "direction": direction,
+            "strength": strength,
+            "ema20": e20,
+            "ema50": e50,
+            "close": last,
+        }
+
+    # --------------------------------------------------------
+    # SWING POINTS
+    # --------------------------------------------------------
+
     def _swings(self, df, left=2, right=2):
-        if df is None or len(df) < left + right + 3:
-            return [], []
         highs, lows = [], []
+
+        if df is None or len(df) < left + right + 3:
+            return highs, lows
+
         h = df["high"].to_numpy(dtype=float)
         l = df["low"].to_numpy(dtype=float)
-        last_confirmed = len(df) - right - 1
-        for i in range(left, last_confirmed + 1):
-            if h[i] > np.max(h[i - left : i]) and h[i] >= np.max(h[i + 1 : i + right + 1]):
-                highs.append((i, h[i]))
-            if l[i] < np.min(l[i - left : i]) and l[i] <= np.min(l[i + 1 : i + right + 1]):
-                lows.append((i, l[i]))
+
+        last = len(df) - right - 1
+
+        for i in range(left, last + 1):
+            if (
+                h[i] > np.max(h[i-left:i])
+                and h[i] >= np.max(h[i+1:i+right+1])
+            ):
+                highs.append((i, float(h[i])))
+
+            if (
+                l[i] < np.min(l[i-left:i])
+                and l[i] <= np.min(l[i+1:i+right+1])
+            ):
+                lows.append((i, float(l[i])))
+
         return highs, lows
 
-    def _detect_4h_setup(self, df_4h, df_1h):
-        """4-hour step:
-        - Candle low below previous candle low (low < prev_low)
-        - Candle closes above its own open (close > open)
-        - Mark lower half of candle range as Buy Zone: [low, (high + low) / 2]
-        """
-        res = {
+    # --------------------------------------------------------
+    # LIQUIDITY SWEEP + REJECTION
+    # --------------------------------------------------------
+
+    def _detect_liquidity_setup(self, df, direction):
+        result = {
             "found": False,
-            "low_below_prev_low": False,
-            "close_above_open": False,
+            "sweep": False,
+            "rejection": False,
             "zone_low": 0.0,
             "zone_high": 0.0,
-            "candle_low": 0.0,
-            "candle_high": 0.0,
-            "candle_open": 0.0,
-            "candle_close": 0.0,
-            "dol_target": 0.0,
-            "label": "4H: No Swept-Low Close>Open",
+            "wick": 0.0,
+            "target": 0.0,
+            "label": "No liquidity setup",
         }
-        src = df_4h if (df_4h is not None and len(df_4h) >= 4) else df_1h
-        if src is None or len(src) < 4:
-            return res
 
-        closed = self._closed_slice(src, min_required=3)
-        if len(closed) < 2:
-            return res
+        if df is None or len(df) < 10:
+            return result
+
+        closed = self._closed_slice(df)
+
+        if len(closed) < 8:
+            return result
 
         o = closed["open"].to_numpy(dtype=float)
         h = closed["high"].to_numpy(dtype=float)
         l = closed["low"].to_numpy(dtype=float)
         c = closed["close"].to_numpy(dtype=float)
 
-        start_idx = max(1, len(closed) - 4)
-        for idx in range(len(closed) - 1, start_idx - 1, -1):
-            low_below_prev = bool(l[idx] < l[idx - 1])
-            close_above_op = bool(c[idx] > o[idx])
-            if low_below_prev and close_above_op:
-                lower_half_low = float(l[idx])
-                lower_half_high = float((h[idx] + l[idx]) / 2.0)
-                if lower_half_high <= lower_half_low:
-                    lower_half_high = float(lower_half_low * 1.005)
-                recent_highs = h[max(0, idx - 6) : min(len(h), idx + 3)]
-                dol_val = float(np.max(recent_highs)) if len(recent_highs) > 0 else float(h[idx])
-                res.update(
-                    {
-                        "found": True,
-                        "low_below_prev_low": True,
-                        "close_above_open": True,
-                        "zone_low": lower_half_low,
-                        "zone_high": lower_half_high,
-                        "candle_low": float(l[idx]),
-                        "candle_high": float(h[idx]),
-                        "candle_open": float(o[idx]),
-                        "candle_close": float(c[idx]),
-                        "dol_target": dol_val,
-                        "label": "4H: Low<PrevLow & Close>Open (Lower Half)",
-                    }
+        start = max(5, len(closed) - 8)
+
+        for i in range(len(closed) - 1, start - 1, -1):
+            prior_high = float(np.max(h[max(0, i-6):i]))
+            prior_low = float(np.min(l[max(0, i-6):i]))
+
+            if direction == "LONG":
+                sweep = l[i] < prior_low
+                rejection = c[i] > o[i] and c[i] > prior_low
+
+                if not (sweep and rejection):
+                    continue
+
+                zone_low = float(l[i])
+                zone_high = float((l[i] + h[i]) / 2)
+
+                target = max(
+                    float(np.max(h[max(0, i-6):i])),
+                    prior_high,
                 )
-                return res
-        return res
 
-    def _detect_15m_setup(self, df_15m, df_1h, zone_low, zone_high):
-        """15-minute step:
-        - Wait for price to drop down into the 4H lower-half Buy Zone
-        - Enter when 15m breaks structure (BOS above prior swing high)
-        """
-        out = {
-            "price_in_buy_zone": False,
-            "bos_break": False,
-            "retest_entry": False,
-            "ready": False,
-            "rsi_15m": 50.0,
-            "label": "15M: Waiting Buy Zone & BOS",
+                result.update({
+                    "found": True,
+                    "sweep": True,
+                    "rejection": True,
+                    "zone_low": zone_low,
+                    "zone_high": zone_high,
+                    "wick": zone_low,
+                    "target": target,
+                    "label": "4H Sell-Side Liquidity Sweep + Bullish Rejection",
+                })
+
+                return result
+
+            if direction == "SHORT":
+                sweep = h[i] > prior_high
+                rejection = c[i] < o[i] and c[i] < prior_high
+
+                if not (sweep and rejection):
+                    continue
+
+                zone_low = float((h[i] + l[i]) / 2)
+                zone_high = float(h[i])
+
+                target = min(
+                    float(np.min(l[max(0, i-6):i])),
+                    prior_low,
+                )
+
+                result.update({
+                    "found": True,
+                    "sweep": True,
+                    "rejection": True,
+                    "zone_low": zone_low,
+                    "zone_high": zone_high,
+                    "wick": zone_high,
+                    "target": target,
+                    "label": "4H Buy-Side Liquidity Sweep + Bearish Rejection",
+                })
+
+                return result
+
+        return result
+
+    # --------------------------------------------------------
+    # CONFIRMED 1H BOS
+    # --------------------------------------------------------
+
+    def _detect_bos(self, df, direction):
+        result = {
+            "found": False,
+            "level": 0.0,
+            "label": "Waiting for confirmed 1H BOS",
         }
-        src = df_15m if (df_15m is not None and len(df_15m) >= 6) else df_1h
-        if src is None or len(src) < 6:
-            return out
 
-        closed = self._closed_slice(src, min_required=5)
+        if df is None or len(df) < 12:
+            return result
+
+        closed = self._closed_slice(df)
+
+        if len(closed) < 10:
+            return result
+
+        h = closed["high"].to_numpy(dtype=float)
+        l = closed["low"].to_numpy(dtype=float)
+        c = closed["close"].to_numpy(dtype=float)
+
+        # Search for a fresh break in the latest 5 closed candles.
+        start = max(5, len(closed) - 6)
+
+        for i in range(len(closed) - 1, start - 1, -1):
+            prior_high = float(np.max(h[max(0, i-8):i]))
+            prior_low = float(np.min(l[max(0, i-8):i]))
+
+            if direction == "LONG":
+                crossed = (
+                    c[i] > prior_high
+                    and c[i-1] <= prior_high
+                )
+
+                if crossed:
+                    return {
+                        "found": True,
+                        "level": prior_high,
+                        "label": "Confirmed Bullish 1H BOS",
+                    }
+
+            elif direction == "SHORT":
+                crossed = (
+                    c[i] < prior_low
+                    and c[i-1] >= prior_low
+                )
+
+                if crossed:
+                    return {
+                        "found": True,
+                        "level": prior_low,
+                        "label": "Confirmed Bearish 1H BOS",
+                    }
+
+        return result
+
+    # --------------------------------------------------------
+    # 15M PULLBACK + RETEST
+    # --------------------------------------------------------
+
+    def _detect_15m_entry(
+        self,
+        df,
+        direction,
+        zone_low,
+        zone_high,
+        bos_level,
+    ):
+        result = {
+            "ready": False,
+            "in_zone": False,
+            "retest": False,
+            "price": 0.0,
+            "rsi": 50.0,
+            "label": "Waiting for 15M pullback",
+        }
+
+        if df is None or len(df) < 10:
+            return result
+
+        closed = self._closed_slice(df)
+
+        if len(closed) < 8:
+            return result
+
         o = closed["open"].to_numpy(dtype=float)
         h = closed["high"].to_numpy(dtype=float)
         l = closed["low"].to_numpy(dtype=float)
         c = closed["close"].to_numpy(dtype=float)
 
-        rsi_now = float(self.calculate_rsi(closed["close"]).iloc[-1])
-        out["rsi_15m"] = rsi_now
-
-        if zone_low <= 0 or zone_high <= 0:
-            return out
-
-        in_buy_zone = bool(
-            np.any((l[-12:] <= zone_high * 1.012) & (h[-12:] >= zone_low * 0.995))
-            or (c[-1] <= zone_high * 1.01)
+        result["price"] = float(c[-1])
+        result["rsi"] = float(
+            self.calculate_rsi(closed["close"]).iloc[-1]
         )
 
-        prior_swing_high = (
-            float(np.max(h[-10:-2])) if len(h) >= 10 else float(np.max(h[:-1]))
-        )
-        bos_break = bool(c[-1] > prior_swing_high or (len(c) >= 2 and c[-2] > prior_swing_high))
-        retest_entry = bool(
-            bos_break
-            and (l[-1] <= prior_swing_high * 1.01)
-            and (c[-1] >= min(prior_swing_high * 0.996, o[-1]))
+        if zone_low <= 0 or zone_high <= zone_low:
+            return result
+
+        # Recent candle interaction with the actual 4H zone.
+        recent_l = l[-4:]
+        recent_h = h[-4:]
+
+        in_zone = bool(
+            np.any(
+                (recent_l <= zone_high)
+                & (recent_h >= zone_low)
+            )
         )
 
-        ready = bool(in_buy_zone and (bos_break or retest_entry))
-        status_parts = []
-        if in_buy_zone:
-            status_parts.append("In 4H Buy Zone")
-        if bos_break:
-            status_parts.append("15M BOS")
-        if retest_entry:
-            status_parts.append("Retest")
+        if direction == "LONG":
+            retest = bool(
+                in_zone
+                and c[-1] > bos_level
+                and c[-1] > o[-1]
+            )
 
-        out.update(
-            {
-                "price_in_buy_zone": in_buy_zone,
-                "bos_break": bos_break,
-                "retest_entry": retest_entry,
-                "ready": ready,
-                "label": "15M: " + " + ".join(status_parts)
-                if status_parts
-                else "15M: Waiting Buy Zone & BOS",
-            }
-        )
-        return out
+        else:
+            retest = bool(
+                in_zone
+                and c[-1] < bos_level
+                and c[-1] < o[-1]
+            )
+
+        result.update({
+            "in_zone": in_zone,
+            "retest": retest,
+            "ready": bool(in_zone and retest),
+            "label": (
+                "15M Zone Pullback + BOS Retest"
+                if in_zone and retest
+                else "15M Waiting for Zone Retest",
+            )[0],
+        })
+
+        return result
+
+    # --------------------------------------------------------
+    # VOLUME CONFIRMATION
+    # --------------------------------------------------------
 
     def _volume_metrics(self, df, asset_type="crypto"):
         try:
             if df is None or len(df) < 6:
-                return {"ok": True, "rvol": 1.0, "label": "RVOL 1.0x"}
-            closed = self._closed_slice(df, min_required=5)
-            vol = pd.to_numeric(closed["volume"], errors="coerce").fillna(0.0)
-            avg_all = float(vol.tail(20).mean()) if len(vol) > 0 else 0.0
-            if asset_type == "crypto" and avg_all <= 1e-6:
-                return {"ok": False, "rvol": 0.0, "label": "Zero Volume"}
-            avg_20 = (
-                float(vol.iloc[-21:-1].mean())
-                if len(vol) >= 21
-                else float(vol.tail(10).mean())
-            )
-            if avg_20 <= 0:
-                avg_20 = max(avg_all, 1.0)
-            rvol = round(float(vol.iloc[-1]) / max(avg_20, 1e-9), 2)
-            return {"ok": True, "rvol": rvol, "label": f"RVOL {rvol}x"}
+                return {
+                    "ok": True,
+                    "rvol": 1.0,
+                    "label": "Volume unavailable",
+                }
+
+            closed = self._closed_slice(df)
+            vol = pd.to_numeric(
+                closed["volume"],
+                errors="coerce",
+            ).fillna(0)
+
+            avg = float(vol.tail(20).mean())
+
+            if asset_type == "crypto" and avg <= 0:
+                return {
+                    "ok": False,
+                    "rvol": 0.0,
+                    "label": "Zero crypto volume",
+                }
+
+            baseline = float(vol.iloc[-21:-1].mean()) if len(vol) >= 21 else float(vol.head(max(1, len(vol)-1)).mean())
+
+            if baseline <= 0:
+                return {
+                    "ok": True,
+                    "rvol": 1.0,
+                    "label": "Volume neutral",
+                }
+
+            rvol = round(float(vol.iloc[-1]) / baseline, 2)
+
+            return {
+                "ok": True,
+                "rvol": rvol,
+                "label": f"RVOL {rvol}x",
+            }
+
         except Exception:
-            return {"ok": True, "rvol": 1.0, "label": "RVOL 1.0x"}
+            return {
+                "ok": True,
+                "rvol": 1.0,
+                "label": "Volume unavailable",
+            }
 
-    def _build_exact_plan(self, price, atr, setup_4h):
-        if price <= 0 or atr <= 0 or not setup_4h.get("found"):
+    # --------------------------------------------------------
+    # RISK MANAGEMENT
+    # --------------------------------------------------------
+
+    def calculate_risk_management(
+        self,
+        entry_price,
+        stop_loss,
+        direction="LONG",
+        atr=0.0,
+    ):
+        try:
+            entry = float(entry_price)
+            sl = float(stop_loss)
+            side = str(direction).upper()
+
+            if entry <= 0 or sl <= 0:
+                return {}
+
+            if side == "SHORT":
+                distance = sl - entry
+            else:
+                distance = entry - sl
+
+            if distance <= 0:
+                return {}
+
+            risk_pct = distance / entry * 100
+
+            if risk_pct > MAX_RISK_PCT:
+                return {}
+
+            risk_amount = self.capital * self.risk_per_trade
+
+            return {
+                "risk_pct": round(risk_pct, 2),
+                "risk_amount": round(risk_amount, 2),
+                "position_size_units": round(
+                    risk_amount / distance,
+                    6,
+                ),
+            }
+
+        except Exception:
+            return {}
+
+    def _build_plan(
+        self,
+        direction,
+        price,
+        atr,
+        setup,
+        liquidity_df,
+    ):
+        if (
+            price <= 0
+            or atr <= 0
+            or not setup.get("found")
+        ):
             return None
 
-        entry_low = max(1e-8, float(setup_4h["zone_low"]))
-        entry_high = max(
-            entry_low * 1.004,
-            min(float(setup_4h["zone_high"]), float(price) * 1.003),
+        zone_low = float(setup["zone_low"])
+        zone_high = float(setup["zone_high"])
+
+        if zone_low <= 0 or zone_high <= zone_low:
+            return None
+
+        # Do not chase a price far away from the setup zone.
+        distance = min(
+            abs(price - zone_low),
+            abs(price - zone_high),
         )
-        if entry_low >= entry_high:
-            entry_high = entry_low * 1.01
 
-        entry_mid = (entry_low + entry_high) / 2.0
-        sl = max(1e-8, float(setup_4h["candle_low"]) - max(0.25 * atr, price * 0.002))
-        if sl >= entry_mid:
-            sl = entry_mid * 0.985
-
-        stop_dist = entry_mid - sl
-        risk_pct = (stop_dist / max(entry_mid, 1e-12)) * 100.0
-        if stop_dist <= 0 or risk_pct <= 0 or risk_pct > 15.0:
+        if distance > MAX_ENTRY_DISTANCE_ATR * atr:
             return None
 
-        # 2:1 Risk-to-Reward target + DOL target
-        tp1 = entry_mid + (TARGET_RR_RATIO * stop_dist)
-        dol_val = float(setup_4h.get("dol_target") or 0.0)
-        tp2 = max(tp1 * 1.015, dol_val if dol_val > tp1 else entry_mid + 2.5 * stop_dist)
-        tp3 = max(tp2 * 1.02, entry_mid + 3.0 * stop_dist)
+        entry_low = zone_low
+        entry_high = zone_high
+        entry_mid = (entry_low + entry_high) / 2
 
-        tp1_rr = (tp1 - entry_mid) / stop_dist
-        if tp1_rr < MIN_TP2_RR:
+        if direction == "LONG":
+            sl = float(setup["wick"]) - ATR_STOP_BUFFER * atr
+
+            if sl >= entry_mid:
+                return None
+
+            stop_distance = entry_mid - sl
+
+            risk_pct = stop_distance / entry_mid * 100
+
+            if risk_pct <= 0 or risk_pct > MAX_RISK_PCT:
+                return None
+
+            tp1 = entry_mid + TARGET_RR_RATIO * stop_distance
+
+            liquidity_target = float(setup.get("target", 0))
+
+            if liquidity_target > tp1:
+                tp2 = liquidity_target
+            else:
+                tp2 = entry_mid + 2.5 * stop_distance
+
+            tp2 = max(tp2, entry_mid + MIN_TP2_RR * stop_distance)
+            tp3 = max(
+                tp2 + 0.5 * stop_distance,
+                entry_mid + 3.0 * stop_distance,
+            )
+
+            if liquidity_df is not None and len(liquidity_df) >= 5:
+                recent_high = float(
+                    self._closed_slice(liquidity_df)["high"].tail(20).max()
+                )
+                if recent_high > tp2:
+                    tp3 = max(tp3, recent_high)
+
+        else:
+            sl = float(setup["wick"]) + ATR_STOP_BUFFER * atr
+
+            if sl <= entry_mid:
+                return None
+
+            stop_distance = sl - entry_mid
+
+            risk_pct = stop_distance / entry_mid * 100
+
+            if risk_pct <= 0 or risk_pct > MAX_RISK_PCT:
+                return None
+
+            tp1 = entry_mid - TARGET_RR_RATIO * stop_distance
+
+            liquidity_target = float(setup.get("target", 0))
+
+            if 0 < liquidity_target < tp1:
+                tp2 = liquidity_target
+            else:
+                tp2 = entry_mid - 2.5 * stop_distance
+
+            tp2 = min(tp2, entry_mid - MIN_TP2_RR * stop_distance)
+            tp3 = min(
+                tp2 - 0.5 * stop_distance,
+                entry_mid - 3.0 * stop_distance,
+            )
+
+            if liquidity_df is not None and len(liquidity_df) >= 5:
+                recent_low = float(
+                    self._closed_slice(liquidity_df)["low"].tail(20).min()
+                )
+                if 0 < recent_low < tp2:
+                    tp3 = min(tp3, recent_low)
+
+        risk = self.calculate_risk_management(
+            entry_mid,
+            sl,
+            direction,
+            atr,
+        )
+
+        if not risk:
             return None
-
-        risk_amount = self.capital * self.risk_per_trade
-        position_size_units = risk_amount / stop_dist
-        sl_far = max(1e-8, sl - 0.50 * atr)
 
         return {
             "entry_low": entry_low,
             "entry_high": entry_high,
             "stop_loss": sl,
-            "stop_loss_far": sl_far,
             "tp1": tp1,
             "tp2": tp2,
             "tp3": tp3,
-            "risk_pct": round(risk_pct, 2),
-            "tp1_rr": round(tp1_rr, 2),
-            "tp2_rr": round((tp2 - entry_mid) / stop_dist, 2),
-            "tp3_rr": round((tp3 - entry_mid) / stop_dist, 2),
-            "risk_amount": round(risk_amount, 2),
-            "position_size_units": round(position_size_units, 4),
+            "risk_pct": risk["risk_pct"],
+            "risk_amount": risk["risk_amount"],
+            "position_size_units": risk["position_size_units"],
+            "tp1_rr": 2.0,
+            "tp2_rr": round(
+                abs(tp2 - entry_mid) / stop_distance, 2
+            ),
+            "tp3_rr": round(
+                abs(tp3 - entry_mid) / stop_distance, 2
+            ),
         }
+
+    # --------------------------------------------------------
+    # POSITION MONITORING
+    # --------------------------------------------------------
 
     def evaluate_open_position(
         self,
@@ -390,9 +848,14 @@ class StrategyEngine:
     ):
         try:
             side = str(direction or "LONG").upper()
+
             sl = float(stop_loss)
             curr = float(current_price)
-            tps = [float(x) for x in (take_profits or [])]
+
+            tps = [
+                float(x) for x in (take_profits or [])
+            ]
+
             tp1 = tps[0] if len(tps) > 0 else None
             tp2 = tps[1] if len(tps) > 1 else None
             tp3 = tps[2] if len(tps) > 2 else None
@@ -401,75 +864,70 @@ class StrategyEngine:
                 if curr >= sl:
                     return {
                         "action": "STOP_HIT",
-                        "message": "🛑 تم ضرب وقف الخسارة (SHORT)؛ إغلاق الصفقة وانتظار فرصة جديدة.",
+                        "message": "🛑 تم ضرب وقف الخسارة SHORT.",
                     }
-                if tp3 is not None and tp3 > 0 and curr <= tp3:
+
+                if tp3 and curr <= tp3:
                     return {
                         "action": "TP3_REACHED",
-                        "message": "🚀 تحقق الهدف الثالث (TP3) للـ SHORT؛ إغلاق كامل الصفقة وحجز الأرباح.",
+                        "message": "🚀 تحقق TP3 SHORT.",
                     }
-                if tp2 is not None and tp2 > 0 and curr <= tp2:
+
+                if tp2 and curr <= tp2:
                     return {
                         "action": "TP2_REACHED",
-                        "message": "🎯 تحقق الهدف الثاني (TP2) للـ SHORT؛ جني الجزء الأساسي ومتابعة المتبقي نحو TP3.",
+                        "message": "🎯 تحقق TP2 SHORT.",
                     }
-                if tp1 is not None and tp1 > 0 and curr <= tp1:
+
+                if tp1 and curr <= tp1:
                     return {
                         "action": "TP1_REACHED",
-                        "message": "🥇 تحقق الهدف الأول (TP1 - 2:1) للـ SHORT؛ انقل الوقف إلى Breakeven وتابع نحو TP2.",
+                        "message": "🥇 تحقق TP1 SHORT؛ انقل الوقف للتعادل.",
                     }
-                return {"action": "HOLD", "message": "⏳ صفقة SHORT قيد المتابعة نحو TP1."}
+
+                return {
+                    "action": "HOLD",
+                    "message": "⏳ صفقة SHORT قيد المتابعة.",
+                }
 
             if curr <= sl:
                 return {
                     "action": "STOP_HIT",
-                    "message": "🛑 تم ضرب وقف الخسارة؛ إغلاق الصفقة والانتظار لفرصة جديدة.",
+                    "message": "🛑 تم ضرب وقف الخسارة LONG.",
                 }
-            if tp3 is not None and tp3 > 0 and curr >= tp3:
+
+            if tp3 and curr >= tp3:
                 return {
                     "action": "TP3_REACHED",
-                    "message": "🚀 تحقق الهدف الثالث (TP3)؛ إغلاق كامل الصفقة وحجز الأرباح.",
+                    "message": "🚀 تحقق TP3 LONG.",
                 }
-            if tp2 is not None and tp2 > 0 and curr >= tp2:
+
+            if tp2 and curr >= tp2:
                 return {
                     "action": "TP2_REACHED",
-                    "message": "🎯 تحقق الهدف الثاني (TP2 / DOL)؛ جني الجزء الأساسي ومتابعة المتبقي نحو TP3.",
+                    "message": "🎯 تحقق TP2 LONG.",
                 }
-            if tp1 is not None and tp1 > 0 and curr >= tp1:
+
+            if tp1 and curr >= tp1:
                 return {
                     "action": "TP1_REACHED",
-                    "message": "🥇 تحقق الهدف الأول (TP1 - 2:1)؛ انقل الوقف إلى Breakeven وتابع نحو TP2.",
+                    "message": "🥇 تحقق TP1؛ انقل الوقف للتعادل.",
                 }
-            return {"action": "HOLD", "message": "⏳ الصفقة قيد المتابعة نحو TP1."}
+
+            return {
+                "action": "HOLD",
+                "message": "⏳ الصفقة قيد المتابعة.",
+            }
+
         except Exception:
-            return {"action": "HOLD", "message": "⏳ الصفقة قيد المتابعة."}
+            return {
+                "action": "HOLD",
+                "message": "⏳ الصفقة قيد المتابعة.",
+            }
 
-    def _make_neutral(
-        self,
-        reason="WAIT — NO TRADE: 4H Lower-Half + 15M BOS not confirmed",
-        score=0,
-        rsi=50,
-        atr=0,
-        details=None,
-    ):
-        return build_signal(
-            "NEUTRAL", 0, 0, 0, [], score, rsi, atr, reason, details or {}
-        )
-
-    def _decimals_for_price(self, price):
-        return (
-            10
-            if price < 0.0001
-            else 8
-            if price < 0.01
-            else 7
-            if price < 0.1
-            else 6
-            if price < 1
-            else 4
-            if price < 100
-            else 2
-        )
+    # --------------------------------------------------------
+    # MAIN ANALYSIS
+    # --------------------------------------------------------
 
     def analyze_market_structure(
         self,
@@ -484,160 +942,329 @@ class StrategyEngine:
         derivatives=None,
         symbol=None,
     ):
-        neutral = self._make_neutral()
-        eff_min_score = max(MIN_SCORE_FLOOR, int(self.min_score))
+        neutral = self._neutral(
+            "WAIT — No confirmed setup"
+        )
+
         try:
             daily = self.prepare_dataframe(ohlcv_daily)
             h4 = self.prepare_dataframe(ohlcv_4h)
             h1 = self.prepare_dataframe(ohlcv_1h)
             m15 = self.prepare_dataframe(ohlcv_15m)
+            weekly = self.prepare_dataframe(ohlcv_1w)
+            monthly = self.prepare_dataframe(ohlcv_1m)
 
-            primary_df = h4 if len(h4) >= 4 else (h1 if len(h1) >= 4 else daily)
-            if len(primary_df) < 3:
+            if len(h4) < 12 or len(h1) < 12 or len(m15) < 10:
                 return (
                     "NEUTRAL",
                     0.0,
-                    self._make_neutral("بيانات السعر غير كافية للفحص"),
+                    self._neutral(
+                        "بيانات غير كافية للتحليل متعدد الأطر"
+                    ),
                 )
 
-            ref_price = (
-                float(m15["close"].iloc[-1])
-                if len(m15) > 0
-                else (
-                    float(h1["close"].iloc[-1])
-                    if len(h1) > 0
-                    else (
-                        float(h4["close"].iloc[-1])
-                        if len(h4) > 0
-                        else float(daily["close"].iloc[-1])
+            daily_trend = self._trend(daily)
+            h4_trend = self._trend(h4)
+            h1_trend = self._trend(h1)
+
+            price_df = self._closed_slice(m15)
+            if price_df.empty:
+                return "NEUTRAL", 0.0, neutral
+
+            price = float(price_df["close"].iloc[-1])
+
+            atr_df = self._closed_slice(h4)
+            atr = float(
+                self.calculate_atr(atr_df).iloc[-1]
+            )
+
+            if price <= 0 or atr <= 0:
+                return (
+                    "NEUTRAL",
+                    0.0,
+                    self._neutral("سعر أو ATR غير صالح"),
+                )
+
+            volume = self._volume_metrics(
+                h1,
+                asset_type,
+            )
+
+            if not volume["ok"]:
+                return (
+                    "NEUTRAL",
+                    0.0,
+                    self._neutral(
+                        "HARD REJECTION: لا يوجد حجم تداول موثوق",
+                        score=10,
+                        atr=atr,
+                    ),
+                )
+
+            candidates = []
+
+            for direction in ("LONG", "SHORT"):
+                setup = self._detect_liquidity_setup(
+                    h4,
+                    direction,
+                )
+
+                bos = self._detect_bos(
+                    h1,
+                    direction,
+                )
+
+                entry = self._detect_15m_entry(
+                    m15,
+                    direction,
+                    setup["zone_low"],
+                    setup["zone_high"],
+                    bos["level"],
+                ) if setup["found"] and bos["found"] else {
+                    "ready": False,
+                    "in_zone": False,
+                    "retest": False,
+                    "price": price,
+                    "rsi": 50.0,
+                    "label": "Waiting for BOS and retest",
+                }
+
+                score = 0
+                confirmations = []
+
+                # Liquidity sweep + rejection: 25 points.
+                if setup["found"]:
+                    score += 25
+                    confirmations.append("Liquidity Sweep + Rejection")
+
+                # Daily trend: 15 points.
+                if daily_trend["direction"] == direction:
+                    score += 15
+                    confirmations.append("Daily Trend")
+
+                # 4H trend: 15 points.
+                if h4_trend["direction"] == direction:
+                    score += 15
+                    confirmations.append("4H Trend")
+
+                # Confirmed 1H BOS: 20 points.
+                if bos["found"]:
+                    score += 20
+                    confirmations.append("Confirmed 1H BOS")
+
+                # 15M pullback and retest: 20 points.
+                if entry["ready"]:
+                    score += 20
+                    confirmations.append("15M Pullback + Retest")
+
+                # Volume confirmation: 5 points.
+                if volume["rvol"] >= 1.2:
+                    score += 5
+                    confirmations.append("Volume Expansion")
+
+                # Avoid buying altcoins against a bearish BTC regime.
+                if (
+                    asset_type == "crypto"
+                    and direction == "LONG"
+                    and btc_bullish is False
+                ):
+                    score = min(score, 70)
+
+                # Avoid entries when 1H trend strongly opposes direction.
+                if (
+                    h1_trend["direction"] not in (direction, "NEUTRAL")
+                    and h1_trend["strength"] > 0
+                ):
+                    score -= 10
+
+                score = max(0, min(100, int(score)))
+
+                plan = None
+
+                if (
+                    score >= max(self.min_score, MIN_SCORE_FLOOR)
+                    and setup["found"]
+                    and bos["found"]
+                    and entry["ready"]
+                ):
+                    plan = self._build_plan(
+                        direction,
+                        price,
+                        atr,
+                        setup,
+                        h4,
                     )
-                )
+
+                candidates.append({
+                    "direction": direction,
+                    "score": score,
+                    "setup": setup,
+                    "bos": bos,
+                    "entry": entry,
+                    "plan": plan,
+                    "confirmations": confirmations,
+                })
+
+            candidates.sort(
+                key=lambda x: x["score"],
+                reverse=True,
             )
-            atr_df = h4 if len(h4) >= 5 else (h1 if len(h1) >= 5 else primary_df)
-            atr_val = float(self.calculate_atr(atr_df).iloc[-1])
-            if ref_price <= 0 or atr_val <= 0:
+
+            best = candidates[0]
+
+            diagnostics = {}
+
+            for item in candidates:
+                side = item["direction"]
+
+                diagnostics[side] = {
+                    "score": item["score"],
+                    "trend_1d": daily_trend["direction"],
+                    "trend_4h": h4_trend["direction"],
+                    "trend_1h": h1_trend["direction"],
+                    "liquidity": item["setup"]["label"],
+                    "bos": item["bos"]["label"],
+                    "entry": item["entry"]["label"],
+                    "volume": volume["label"],
+                    "confirmations": item["confirmations"],
+                }
+
+            if best["plan"] is None:
                 return (
                     "NEUTRAL",
                     0.0,
-                    self._make_neutral("قيمة السعر أو ATR غير صالحة"),
-                )
-
-            vol_info = self._volume_metrics(
-                h1 if len(h1) >= 5 else primary_df, asset_type=asset_type
-            )
-            setup_4h = self._detect_4h_setup(h4, h1)
-            m15_info = self._detect_15m_setup(
-                m15, h1, setup_4h["zone_low"], setup_4h["zone_high"]
-            )
-
-            regime = "🟢 BULLISH" if setup_4h["found"] else "🟡 NEUTRAL"
-            base_diag = {
-                "1m": f"Regime: {regime}",
-                "1w": setup_4h["label"],
-                "1d": f"BuyZone: [{setup_4h['zone_low']:.6f} - {setup_4h['zone_high']:.6f}] | {vol_info['label']}",
-                "15m": m15_info["label"],
-            }
-
-            if not vol_info["ok"]:
-                diag_rej = dict(base_diag, score=15)
-                return (
-                    "NEUTRAL",
-                    0.0,
-                    self._make_neutral(
-                        "HARD REJECTION: انعدام حجم التداول",
-                        score=15,
-                        rsi=m15_info["rsi_15m"],
-                        atr=atr_val,
+                    self._neutral(
+                        (
+                            f"WAIT — {best['direction']} "
+                            f"score={best['score']}/"
+                            f"{max(self.min_score, MIN_SCORE_FLOOR)} | "
+                            f"{best['entry']['label']}"
+                        ),
+                        score=best["score"],
+                        rsi=best["entry"]["rsi"],
+                        atr=atr,
                         details={
-                            "diagnostics": {"LONG": diag_rej, "SHORT": diag_rej},
-                            "best_candidate": f"4H-15M-BOS (15/{eff_min_score})",
+                            "diagnostics": diagnostics,
+                            "best_candidate": best["direction"],
+                            "signal_only": True,
                         },
                     ),
                 )
 
-            score = 0
-            if setup_4h["low_below_prev_low"]:
-                score += 25
-            if setup_4h["close_above_open"]:
-                score += 25
-            if m15_info["price_in_buy_zone"]:
-                score += 25
-            if m15_info["bos_break"]:
-                score += 25
-            score = int(min(100, max(0, score)))
+            plan = best["plan"]
+            direction = best["direction"]
 
-            if setup_4h["found"] and m15_info["ready"] and score >= eff_min_score:
-                plan = self._build_exact_plan(ref_price, atr_val, setup_4h)
-                if plan:
-                    decimals = self._decimals_for_price(ref_price)
-                    quality = "🔥 STRONG SETUP" if score >= 85 else "🟢 GOOD SETUP"
-                    reason_txt = (
-                        f"LONG (4H Low<PrevLow & Close>Open -> Lower Half Buy Zone + {m15_info['label']} -> 2:1 R:R / DOL)"
-                    )
-                    signal = build_signal(
-                        "LONG",
-                        round(plan["entry_low"], decimals),
-                        round(plan["entry_high"], decimals),
-                        round(plan["stop_loss"], decimals),
-                        [
-                            round(plan["tp1"], decimals),
-                            round(plan["tp2"], decimals),
-                            round(plan["tp3"], decimals),
-                        ],
-                        score,
-                        m15_info["rsi_15m"],
-                        atr_val,
-                        reason_txt,
-                        {
-                            "strategy_name": "4H_LOWER_HALF_15M_BOS",
-                            "quality": quality,
-                            "regime": regime,
-                            "entry_mode": "4H_LOWER_HALF_15M_BOS",
-                            "demand_candle": setup_4h["label"],
-                            "demand_patterns": ["4H Low<PrevLow", "4H Close>Open", m15_info["label"]],
-                            "tf_1d": "BULLISH" if setup_4h["found"] else "NEUTRAL",
-                            "tf_4h": "BULLISH" if setup_4h["found"] else "NEUTRAL",
-                            "tf_1h": "BULLISH" if m15_info["bos_break"] else "NEUTRAL",
-                            "tf_15m": "BULLISH" if m15_info["bos_break"] else "NEUTRAL",
-                            "rvol": vol_info["rvol"],
-                            "volume_label": vol_info["label"],
-                            "support": round(setup_4h["zone_low"], decimals),
-                            "resistance": round(plan["tp1"], decimals),
-                            "liquidity_pool": round(setup_4h["candle_low"], decimals),
-                            "supply_pool": round(setup_4h["dol_target"], decimals),
-                            "stop_loss_far": round(plan["stop_loss_far"], decimals),
-                            "tp1_rr": plan["tp1_rr"],
-                            "tp2_rr": plan["tp2_rr"],
-                            "tp3_rr": plan["tp3_rr"],
-                            "risk_pct": plan["risk_pct"],
-                            "risk_amount": plan["risk_amount"],
-                            "position_size_units": plan["position_size_units"],
-                            "anti_chase": True,
-                            "closed_confirmation": True,
-                            "signal_only": True,
-                            "1m_summary": base_diag["1m"],
-                            "1w_summary": base_diag["1w"],
-                            "1d_summary": base_diag["1d"],
-                            "15m_summary": base_diag["15m"],
-                        },
-                    )
-                    return "LONG", ref_price, signal
+            decimals = (
+                10 if price < 0.0001 else
+                8 if price < 0.01 else
+                7 if price < 0.1 else
+                6 if price < 1 else
+                4 if price < 100 else
+                2
+            )
 
-            diag_both = dict(base_diag, score=score)
+            quality = (
+                "STRONG SETUP"
+                if best["score"] >= 90
+                else "GOOD SETUP"
+            )
+
+            reason = (
+                f"{direction}: 4H Liquidity Sweep + "
+                f"1H Confirmed BOS + 15M Pullback Retest"
+            )
+
+            signal = build_signal(
+                direction,
+                round(plan["entry_low"], decimals),
+                round(plan["entry_high"], decimals),
+                round(plan["stop_loss"], decimals),
+                [
+                    round(plan["tp1"], decimals),
+                    round(plan["tp2"], decimals),
+                    round(plan["tp3"], decimals),
+                ],
+                best["score"],
+                best["entry"]["rsi"],
+                atr,
+                reason,
+                {
+                    "strategy_name": "V140_MULTI_TF_LIQUIDITY_STRUCTURE",
+                    "quality": quality,
+                    "asset_type": asset_type,
+                    "symbol": symbol or "",
+                    "direction": direction,
+                    "trend_1d": daily_trend["direction"],
+                    "trend_4h": h4_trend["direction"],
+                    "trend_1h": h1_trend["direction"],
+                    "liquidity_setup": best["setup"]["label"],
+                    "bos_confirmation": best["bos"]["label"],
+                    "entry_confirmation": best["entry"]["label"],
+                    "confirmations": best["confirmations"],
+                    "rvol": volume["rvol"],
+                    "volume_label": volume["label"],
+                    "support": round(
+                        best["setup"]["zone_low"],
+                        decimals,
+                    ),
+                    "resistance": round(
+                        best["setup"]["zone_high"],
+                        decimals,
+                    ),
+                    "liquidity_target": round(
+                        best["setup"]["target"],
+                        decimals,
+                    ),
+                    "tp1_rr": plan["tp1_rr"],
+                    "tp2_rr": plan["tp2_rr"],
+                    "tp3_rr": plan["tp3_rr"],
+                    "risk_pct": plan["risk_pct"],
+                    "risk_amount": plan["risk_amount"],
+                    "position_size_units": plan["position_size_units"],
+                    "stop_loss_far": round(
+                        plan["stop_loss"],
+                        decimals,
+                    ),
+                    "btc_bullish": bool(btc_bullish),
+                    "closed_confirmation": True,
+                    "anti_chase": True,
+                    "signal_only": True,
+                    "diagnostics": diagnostics,
+                },
+            )
+
+            return direction, price, signal
+
+        except Exception as exc:
+            logger.exception(
+                "V140 analysis error: %s",
+                exc,
+            )
+
             return (
                 "NEUTRAL",
                 0.0,
-                self._make_neutral(
-                    f"WAIT — NO TRADE: score={score}/{eff_min_score} ({base_diag['15m']})",
-                    score,
-                    m15_info["rsi_15m"],
-                    atr_val,
-                    {
-                        "diagnostics": {"LONG": diag_both, "SHORT": diag_both},
-                        "best_candidate": f"4H-15M-BOS ({score}/{eff_min_score})",
-                    },
+                self._neutral(
+                    f"Analysis error: {str(exc)[:120]}"
                 ),
             )
-        except Exception as exc:
-            logger.exception("Analysis error: %s", exc)
-            return "NEUTRAL", 0.0, neutral
+
+    # --------------------------------------------------------
+    # BACKWARD COMPATIBILITY
+    # --------------------------------------------------------
+
+    def analyze_multi_timeframe(
+        self,
+        ohlcv_daily,
+        ohlcv_4h=None,
+        ohlcv_1h=None,
+        ohlcv_15m=None,
+        **kwargs,
+    ):
+        return self.analyze_market_structure(
+            ohlcv_daily=ohlcv_daily,
+            ohlcv_4h=ohlcv_4h,
+            ohlcv_1h=ohlcv_1h,
+            ohlcv_15m=ohlcv_15m,
+            **kwargs,
+        )
