@@ -174,7 +174,6 @@ class StrategyEngine:
         if last_p <= 0:
             return {"score_long": 0.0, "score_short": 0.0, "summary": "TSMOM: N/A"}
 
-        # Horizons in bars (works across daily/intraday smoothly when full 12m isn't present)
         horizons = [
             ("1M", 21, 0.35),
             ("3M", 63, 0.30),
@@ -211,6 +210,66 @@ class StrategyEngine:
             "summary": " | ".join(parts) if parts else "TSMOM: NEUTRAL",
         }
 
+    def calculate_relative_strength(self, df_asset, benchmark_closes=None, btc_bullish=True, asset_type="crypto"):
+        """Real Relative Strength (RS) vs benchmark (BTC for crypto) over comparable lookbacks."""
+        if df_asset is None or len(df_asset) < 6:
+            return {"rs_long": 5.0, "rs_short": 5.0, "spread_pct": 0.0}
+
+        closes = df_asset["close"].astype(float).values
+        last_a = float(closes[-1])
+        if last_a <= 0:
+            return {"rs_long": 5.0, "rs_short": 5.0, "spread_pct": 0.0}
+
+        n = len(closes)
+        lookbacks = [b for b in (21, 10, 5) if n > b]
+        if not lookbacks:
+            lookbacks = [n - 1]
+
+        asset_rets = []
+        for lb in lookbacks:
+            prev_a = float(closes[-(lb + 1)])
+            if prev_a > 0:
+                asset_rets.append((last_a - prev_a) / prev_a)
+        asset_ret = float(np.mean(asset_rets)) if asset_rets else 0.0
+
+        bench_ret = None
+        if benchmark_closes is not None:
+            try:
+                b_arr = np.asarray(benchmark_closes, dtype=float)
+                b_arr = b_arr[np.isfinite(b_arr) & (b_arr > 0)]
+                if len(b_arr) >= 6:
+                    last_b = float(b_arr[-1])
+                    b_lbs = [b for b in (21, 10, 5) if len(b_arr) > b]
+                    if not b_lbs:
+                        b_lbs = [len(b_arr) - 1]
+                    b_rets = []
+                    for lb in b_lbs:
+                        prev_b = float(b_arr[-(lb + 1)])
+                        if prev_b > 0:
+                            b_rets.append((last_b - prev_b) / prev_b)
+                    if b_rets:
+                        bench_ret = float(np.mean(b_rets))
+            except Exception:
+                bench_ret = None
+
+        if bench_ret is None:
+            # Fallback when benchmark series is unavailable
+            if asset_type == "crypto":
+                bench_ret = 0.03 if btc_bullish else -0.03
+            else:
+                bench_ret = 0.015 if btc_bullish else -0.015
+
+        # Positive spread => asset outperforms benchmark; negative => lags/drops harder than benchmark
+        spread = asset_ret - bench_ret
+        rs_long = max(1.0, min(10.0, round(5.5 + spread * 22.0, 1)))
+        rs_short = max(1.0, min(10.0, round(5.5 - spread * 22.0, 1)))
+
+        return {
+            "rs_long": rs_long,
+            "rs_short": rs_short,
+            "spread_pct": round(spread * 100.0, 2),
+        }
+
     def analyze_market_structure_smc(self, df):
         """SMC structure: HH/HL, LH/LL, BOS, CHoCH, Liquidity Sweep, OB/FVG proximity."""
         if df is None or len(df) < 8:
@@ -241,7 +300,6 @@ class StrategyEngine:
         last_low = float(lows[-1])
         last_high = float(highs[-1])
 
-        # Swing highs & lows over last 12 closed bars
         sw_n = min(12, len(df) - 1)
         h1 = float(np.max(highs[-(sw_n + 1) : -(sw_n // 2 + 1)])) if sw_n >= 4 else prev_high
         h2 = float(np.max(highs[-(sw_n // 2 + 1) : -1])) if sw_n >= 4 else prev_high
@@ -259,7 +317,6 @@ class StrategyEngine:
         sweep_low = (last_low < prev_low) and (last_close > prev_low)
         sweep_high = (last_high > prev_high) and (last_close < prev_high)
 
-        # Bullish / Bearish Order Block candidate
         ob_zone = None
         for idx in range(len(df) - 2, max(0, len(df) - 10), -1):
             if closes[idx] < opens[idx] and closes[idx + 1] > highs[idx]:
@@ -269,7 +326,6 @@ class StrategyEngine:
                 ob_zone = (float(lows[idx]), float(highs[idx]))
                 break
 
-        # 3-candle FVG check on recent bars
         fvg_zone = None
         for idx in range(len(df) - 1, max(1, len(df) - 8), -1):
             if lows[idx] > highs[idx - 2]:
@@ -372,7 +428,6 @@ class StrategyEngine:
             e_low, e_high = e_high, e_low
         entry_ref = (e_low + e_high) / 2.0
 
-        # Adjust risk fraction by regime (reduce in High Volatility, cap within 0.5%..2%)
         eff_risk_pct = self.risk_per_trade * 100.0
         if regime == "High Volatility":
             eff_risk_pct = max(0.5, round(eff_risk_pct * 0.65, 2))
@@ -383,7 +438,6 @@ class StrategyEngine:
         if direction == "LONG":
             struct_sl = float(support) - 0.35 * atr if support and float(support) < entry_ref else entry_ref - 1.6 * atr
             atr_sl = entry_ref - 1.5 * atr
-            # Choose the more protective stop without becoming overly wide
             sl = max(struct_sl, entry_ref - 2.4 * atr) if struct_sl < entry_ref else atr_sl
             if sl >= entry_ref:
                 sl = entry_ref * 0.985
@@ -441,15 +495,14 @@ class StrategyEngine:
         adx_info,
         vol_info,
         tsmom_info,
+        rs_info,
         smc_info,
         regime,
-        btc_bullish=True,
-        asset_type="crypto",
     ):
         last_close = float(df_4h["close"].iloc[-1])
         donchian = self.calculate_donchian(df_4h, lengths=(20, 40, 55, 100))
 
-        # 1. Multi-timeframe trend (20 pts)
+        # 1. Multi-timeframe trend (20 pts) + 15M rebound guard
         mtf_pts = 0.0
         if direction == "LONG":
             w_ok = tf_1w["bias"] in ("BULLISH", "IMPROVING")
@@ -457,12 +510,13 @@ class StrategyEngine:
             h4_ok = tf_4h["bias"] in ("BULLISH", "IMPROVING")
             h1_ok = tf_1h["bias"] in ("BULLISH", "IMPROVING", "NEUTRAL")
             m15_ok = tf_15m["bias"] in ("BULLISH", "IMPROVING", "NEUTRAL")
+            m15_counter_rebound = tf_15m["bias"] in ("BEARISH", "WEAKENING")
             mtf_pts = (
                 (6.0 if w_ok else 0.0)
                 + (5.0 if d_ok else 0.0)
                 + (5.0 if h4_ok else 0.0)
                 + (2.5 if h1_ok else 0.0)
-                + (1.5 if m15_ok else 0.0)
+                + (1.5 if m15_ok else (-3.0 if m15_counter_rebound else 0.0))
             )
             core_trend_ok = w_ok and (d_ok or h4_ok)
         else:
@@ -471,14 +525,17 @@ class StrategyEngine:
             h4_ok = tf_4h["bias"] in ("BEARISH", "WEAKENING")
             h1_ok = tf_1h["bias"] in ("BEARISH", "WEAKENING", "NEUTRAL")
             m15_ok = tf_15m["bias"] in ("BEARISH", "WEAKENING", "NEUTRAL")
+            m15_counter_rebound = tf_15m["bias"] in ("BULLISH", "IMPROVING")
             mtf_pts = (
                 (6.0 if w_ok else 0.0)
                 + (5.0 if d_ok else 0.0)
                 + (5.0 if h4_ok else 0.0)
                 + (2.5 if h1_ok else 0.0)
-                + (1.5 if m15_ok else 0.0)
+                + (1.5 if m15_ok else (-3.0 if m15_counter_rebound else 0.0))
             )
             core_trend_ok = w_ok and (d_ok or h4_ok)
+
+        mtf_pts = max(0.0, min(20.0, mtf_pts))
 
         # 2. Donchian Combo Breakout & Retest (20 pts)
         dc_hits = 0
@@ -491,12 +548,10 @@ class StrategyEngine:
                 if last_close < ch["lower"] or (last_close <= ch["mid"] and tf_4h["bias"] == "BEARISH"):
                     dc_hits += 1
 
-        # Anti-chase check using ATR distance from DC20/40 breakout level
         ref_level = donchian[20]["upper"] if direction == "LONG" else donchian[20]["lower"]
         dist_atr = abs(last_close - ref_level) / max(atr_val, 1e-9)
         anti_chase_ok = dist_atr <= 2.2
 
-        # Retest check on 1H if available
         retest_ok = False
         if df_1h is not None and len(df_1h) >= 4 and ref_level > 0:
             lows_1h = df_1h["low"].tail(4)
@@ -526,9 +581,11 @@ class StrategyEngine:
         else:
             vol_pts += 2.0
 
+        obv_aligned = False
         if direction == "LONG":
             if obv_t == "RISING":
                 vol_pts += 4.5
+                obv_aligned = True
             elif obv_t == "FLAT":
                 vol_pts += 2.0
             if last_close >= vwap * 0.995:
@@ -536,6 +593,7 @@ class StrategyEngine:
         else:
             if obv_t == "FALLING":
                 vol_pts += 4.5
+                obv_aligned = True
             elif obv_t == "FLAT":
                 vol_pts += 2.0
             if last_close <= vwap * 1.005:
@@ -561,14 +619,8 @@ class StrategyEngine:
         adx_pts = min(10.0, round(adx_pts, 2))
 
         # 6. Relative Strength vs benchmark (10 pts)
-        rs_pts = 5.0
-        if asset_type == "crypto":
-            if direction == "LONG":
-                rs_pts = 8.5 if btc_bullish else 4.5
-            else:
-                rs_pts = 8.5 if not btc_bullish else 4.5
-        else:
-            rs_pts = 7.0 if core_trend_ok else 4.5
+        rs_pts = float(rs_info["rs_long"] if direction == "LONG" else rs_info["rs_short"])
+        rs_pts = max(0.0, min(10.0, round(rs_pts, 1)))
 
         # 7. Market Structure / SMC (10 pts)
         smc_pts = 3.0
@@ -591,15 +643,25 @@ class StrategyEngine:
         total_score = int(round(mtf_pts + dc_pts + ts_pts + vol_pts + adx_pts + rs_pts + smc_pts))
         total_score = max(0, min(100, total_score))
 
-        # Core condition check: avoid chasing extended move or trading against major trend without core alignment
-        hard_block = (not anti_chase_ok) or (not core_trend_ok and total_score < 85)
+        # ATOM-style protection: block when 15m rebounds against direction, or High Volatility lacks OBV/RVOL backing
+        block_reasons = []
+        if not anti_chase_ok:
+            block_reasons.append("Anti-Chase extended")
+        if m15_counter_rebound:
+            block_reasons.append("15M counter-rebound active")
+        if not core_trend_ok and total_score < 85:
+            block_reasons.append("Core trend misalignment")
         if regime == "Sideways" and adx_v < 16.0:
-            hard_block = True
+            block_reasons.append("Sideways weak ADX")
+        if regime == "High Volatility" and (not obv_aligned) and rvol < 0.85:
+            block_reasons.append("High Volatility weak OBV/RVOL")
 
+        hard_block = len(block_reasons) > 0
         mode = "BREAKOUT_RETEST" if retest_ok else ("DONCHIAN_BREAKOUT" if dc_hits >= 2 else "TREND_PULLBACK")
         return {
             "score": total_score,
             "hard_block": hard_block,
+            "block_reason": " | ".join(block_reasons),
             "anti_chase_ok": anti_chase_ok,
             "retest_ok": retest_ok,
             "entry_mode": mode,
@@ -625,6 +687,7 @@ class StrategyEngine:
         ohlcv_weekly=None,
         asset_type="crypto",
         btc_bullish=True,
+        btc_closes=None,
     ):
         df_1d = self._closed_df(self.prepare_dataframe(ohlcv_daily))
         df_4h = self._closed_df(self.prepare_dataframe(ohlcv_4h)) if ohlcv_4h else df_1d
@@ -648,6 +711,10 @@ class StrategyEngine:
         adx_info = self.calculate_adx(primary_df, 14)
         vol_info = self.calculate_obv_and_vwap(primary_df)
         tsmom_info = self.calculate_ts_momentum(df_1d if len(df_1d) >= 6 else primary_df)
+        rs_df = df_1d if len(df_1d) >= 6 else primary_df
+        rs_info = self.calculate_relative_strength(
+            rs_df, benchmark_closes=btc_closes, btc_bullish=btc_bullish, asset_type=asset_type
+        )
         smc_info = self.analyze_market_structure_smc(primary_df)
 
         regime = self.detect_market_regime(
@@ -658,7 +725,6 @@ class StrategyEngine:
             atr_pct,
         )
 
-        # Weekly bias: use explicit weekly bars if provided, otherwise approximate from 1D
         if ohlcv_weekly:
             tf_1w = self._tf_trend_state(ohlcv_weekly, "1W")
         else:
@@ -672,14 +738,12 @@ class StrategyEngine:
         long_eval = self._score_direction(
             "LONG",
             tf_1w, tf_1d, tf_4h, tf_1h, tf_15m,
-            primary_df, df_1h, atr_val, adx_info, vol_info, tsmom_info, smc_info, regime,
-            btc_bullish=btc_bullish, asset_type=asset_type,
+            primary_df, df_1h, atr_val, adx_info, vol_info, tsmom_info, rs_info, smc_info, regime,
         )
         short_eval = self._score_direction(
             "SHORT",
             tf_1w, tf_1d, tf_4h, tf_1h, tf_15m,
-            primary_df, df_1h, atr_val, adx_info, vol_info, tsmom_info, smc_info, regime,
-            btc_bullish=btc_bullish, asset_type=asset_type,
+            primary_df, df_1h, atr_val, adx_info, vol_info, tsmom_info, rs_info, smc_info, regime,
         )
 
         best_dir = "LONG" if long_eval["score"] >= short_eval["score"] else "SHORT"
@@ -696,11 +760,12 @@ class StrategyEngine:
             quality = "NO_TRADE"
 
         vol_label = f"RVOL {vol_info['rvol_20']}x | OBV {vol_info['obv_trend']}"
+        rs_summary = f"RSvsBTC:{rs_info['spread_pct']:+.1f}%"
         diagnostics = {
             "LONG": {
                 "1m": f"Regime: {regime} | ADX: {best_eval['adx']}",
                 "1w": f"{tf_1w['text']} | {tf_1d['text']} | {tf_4h['text']}",
-                "1d": f"{vol_label} | {tsmom_info['summary']}",
+                "1d": f"{vol_label} | {tsmom_info['summary']} | {rs_summary}",
                 "15m": f"{tf_1h['text']} | {tf_15m['text']} | Mode: {best_eval['entry_mode']}",
             }
         }
@@ -728,6 +793,7 @@ class StrategyEngine:
             "entry_mode": best_eval["entry_mode"],
             "volume_label": vol_label,
             "rvol": vol_info["rvol_20"],
+            "rs_spread_pct": rs_info["spread_pct"],
             "demand_candle": f"DC({best_eval['dc_hits']}/4) | SMC:{smc_info['structure']}",
             "liquidity_pool": smc_info["resistance"] if best_dir == "LONG" else smc_info["support"],
             "support": smc_info["support"],
@@ -746,11 +812,12 @@ class StrategyEngine:
         )
 
         if not eligible:
-            reason_note = (
-                "Anti-Chase / Core filter active"
-                if best_eval["hard_block"]
-                else f"Score {best_score}/100 below threshold {self.min_score}"
-            )
+            if best_eval["hard_block"]:
+                reason_note = best_eval["block_reason"] or "Filter guard active"
+            elif best_score < self.min_score:
+                reason_note = f"Score {best_score}/100 below threshold {self.min_score}"
+            else:
+                reason_note = f"Risk {rm['risk_pct']}% outside allowed range"
             return None, current_price, {
                 "direction": "WAIT",
                 "score": best_score,
@@ -791,6 +858,7 @@ class StrategyEngine:
         asset_type="crypto",
         ohlcv_15m=None,
         btc_bullish=True,
+        btc_closes=None,
     ):
         return self.analyze_multi_timeframe(
             ohlcv_daily=ohlcv_daily,
@@ -799,6 +867,7 @@ class StrategyEngine:
             ohlcv_15m=ohlcv_15m,
             asset_type=asset_type,
             btc_bullish=btc_bullish,
+            btc_closes=btc_closes,
         )
 
     def evaluate_open_position(
