@@ -1,18 +1,20 @@
+import json
+import logging
 import os
 import re
-import json
+import sqlite3
+import threading
 import time
 import uuid
 import warnings
-import threading
-import logging
-import sqlite3
 from collections import deque
+
 import ccxt
-import requests
 import pandas as pd
+import requests
 import yfinance as yf
 from flask import Flask, jsonify, request
+
 from analysis import StrategyEngine
 
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -822,6 +824,19 @@ def get_btc_bullish_status(force=False):
         return True
 
 
+def get_btc_closes(force=False):
+    try:
+        _, daily, _ = fetch_ohlcv("BTC/USDT:USDT", "1d", 80, use_cache=not force)
+        if not daily or len(daily) < 6:
+            return None
+        df_b = engine._closed_df(engine.prepare_dataframe(daily))
+        if df_b is None or len(df_b) < 6:
+            return None
+        return [float(x) for x in df_b["close"].tolist() if float(x) > 0]
+    except Exception:
+        return None
+
+
 def get_macro_long_regime(force=False):
     leaders = (
         ["BTC/USDT:USDT", "ETH/USDT:USDT", "SPY", "^GSPC"]
@@ -974,7 +989,9 @@ def analyze_symbol(
             return False, None
 
         use_cache = not manual
-        resolved, daily, asset_type = fetch_ohlcv(symbol_raw, "1d", 120, use_cache=use_cache)
+        resolved, daily, asset_type = fetch_ohlcv(
+            symbol_raw, "1d", 120, use_cache=use_cache
+        )
         if not resolved or not daily or len(daily) < 4:
             if manual:
                 tg_send(
@@ -1017,6 +1034,9 @@ def analyze_symbol(
         if btc_bullish is None:
             btc_bullish = get_btc_bullish_status(force=False)
 
+        btc_closes = (
+            get_btc_closes(force=False) if asset_type == "crypto" else None
+        )
         _inc_stat("scanned_pairs", 1)
         direction, price, signal = engine.analyze_multi_timeframe(
             ohlcv_daily=daily,
@@ -1025,6 +1045,7 @@ def analyze_symbol(
             ohlcv_15m=m15,
             asset_type=asset_type,
             btc_bullish=btc_bullish,
+            btc_closes=btc_closes,
         )
 
         market_tag = {
@@ -1126,7 +1147,9 @@ def analyze_symbol(
                     if asset_type == "crypto":
                         direction_counts["CRYPTO"] = direction_counts.get("CRYPTO", 0) + 1
                     else:
-                        direction_counts["EQUITY_FX"] = direction_counts.get("EQUITY_FX", 0) + 1
+                        direction_counts["EQUITY_FX"] = (
+                            direction_counts.get("EQUITY_FX", 0) + 1
+                        )
             return sent, signal
 
         if manual:
@@ -1135,7 +1158,7 @@ def analyze_symbol(
                 if signal
                 else "WAIT — NO TRADE"
             )
-            l_d = ((details.get("diagnostics") or {}).get("LONG") or {})
+            l_d = (details.get("diagnostics") or {}).get("LONG") or {}
             diag_text = (
                 f"• المرشح: {details.get('best_candidate', 'INST-V1')}\n"
                 f"• الحالة: {l_d.get('1m', 'N/A')}\n"
