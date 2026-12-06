@@ -60,7 +60,7 @@ _http_session.headers.update(
 
 BASE_MIN_SCORE = int(os.environ.get("MIN_SIGNAL_SCORE", "70"))
 MAX_ALLOWED_RISK_PCT = float(os.environ.get("MAX_RISK_PCT", "12.0"))
-ENABLE_NON_CRYPTO = os.environ.get("ENABLE_NON_CRYPTO", "true").strip().lower() in (
+ENABLE_NON_CRYPTO = os.environ.get("ENABLE_NON_CRYPTO", "false").strip().lower() in (
     "1",
     "true",
     "yes",
@@ -173,13 +173,13 @@ PRIORITY_SYMBOLS = [
     "PENDLE/USDT:USDT",
     "INJ/USDT:USDT",
     "TIA/USDT:USDT",
-    "SPY",
-    "QQQ",
-    "NVDA",
-    "TSLA",
-    "GC=F",
-    "EURUSD=X",
-    "^GSPC",
+    "AVAX/USDT:USDT",
+    "TRX/USDT:USDT",
+    "TON/USDT:USDT",
+    "ARB/USDT:USDT",
+    "OP/USDT:USDT",
+    "SEI/USDT:USDT",
+    "KAS/USDT:USDT",
 ]
 
 
@@ -453,7 +453,7 @@ def _get_hot_crypto_symbols(valid_crypto):
                 if q_vol > 0:
                     scored.append((chg * 10.0 + min(q_vol / 1e7, 50.0), sym))
             scored.sort(key=lambda x: x[0], reverse=True)
-            hot = [sym for _, sym in scored[:45]]
+            hot = [sym for _, sym in scored[:50]]
     except Exception as exc:
         logger.debug("Hot tickers rank fallback: %s", exc)
     return hot
@@ -893,11 +893,11 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "🔥 INSTITUTIONAL + EARLY BREAKOUT — V1.0"
+    title = "🔥 CRYPTO INSTITUTIONAL + EARLY — V1.0"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
-        else f"{title}\nبيانات الأسواق غير كافية حالياً"
+        else f"{title}\nبيانات العملات غير كافية حالياً"
     )
     return {"summary": summary, "ready_count": ready_count}
 
@@ -977,9 +977,9 @@ def monitor_tracked_positions(chat_id=None):
 
             d = decimals_for(current_price)
             msg = (
-                "🔥 <b>متابعة صفقة — INSTITUTIONAL + EARLY V1.0</b>\n"
+                "🔥 <b>متابعة صفقة — CRYPTO V1.0</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
+                f"💎 <b>العملة:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر الحالي:</b> <code>{format_num(current_price, d)}</code>\n"
                 f"📍 <b>الدخول المرجعي:</b> <code>{format_num(pos['entry_price'], d)}</code>\n"
                 f"🛑 <b>الوقف المحدّث:</b> <code>{format_num(new_sl, d)}</code>\n"
@@ -1022,7 +1022,7 @@ def analyze_symbol(
         if not resolved or not daily or len(daily) < 4:
             if manual:
                 tg_send(
-                    f"❌ الأصل <code>{symbol_raw}</code> غير متوفر أو بياناته غير كافية.",
+                    f"❌ العملة <code>{symbol_raw}</code> غير متوفرة أو بياناتها غير كافية.",
                     chat_id,
                 )
             return False, None
@@ -1080,7 +1080,7 @@ def analyze_symbol(
             "stock": "📈 Stocks / ETFs",
             "forex": "💱 Forex / Metals",
             "index": "🏦 Indices",
-        }.get(asset_type, "📊 Market")
+        }.get(asset_type, "🪙 Crypto")
         venue_tag = "BingX / Binance" if asset_type == "crypto" else "Market Feed"
         details = (signal or {}).get("details", {}) or {}
         sig_score = int((signal or {}).get("score", 0))
@@ -1140,7 +1140,7 @@ def analyze_symbol(
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🔥 <b>INSTITUTIONAL + EARLY V1.0 — {dir_badge}</b>\n"
+                f"🔥 <b>CRYPTO V1.0 — {dir_badge}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>Asset:</b> <code>{resolved}</code>\n"
                 f"🏷️ <b>Market:</b> {market_tag} | 🏦 <b>Venue:</b> {venue_tag}\n"
@@ -1187,7 +1187,7 @@ def analyze_symbol(
             )
             l_d = (details.get("diagnostics") or {}).get("LONG") or {}
             diag_text = (
-                f"• المرشح: {details.get('best_candidate', 'INST-EARLY')}\n"
+                f"• المرشح: {details.get('best_candidate', 'CRYPTO-EARLY')}\n"
                 f"• الحالة: {l_d.get('1m', 'N/A')}\n"
                 f"• الاتجاه: {l_d.get('1w', 'N/A')}\n"
                 f"• الحجم/الزخم: {l_d.get('1d', 'N/A')}\n"
@@ -1197,7 +1197,7 @@ def analyze_symbol(
                 f"⚪ <code>{resolved}</code>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                "📌 Institutional + Early Breakout System V1.0 (Signal Only)\n"
+                "📌 Crypto Institutional + Early Breakout V1.0 (Signal Only)\n"
                 "يدمج Trend + Early Breakout + Donchian + MTF + TSMOM + Volume + ADX + RS + SMC.\n\n"
                 f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
                 chat_id,
@@ -1226,7 +1226,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if chat_id:
             tg_send(
-                "🔥 جارٍ فحص الأسواق (Institutional + Early Breakout V1.0)...\n"
+                "🔥 جارٍ فحص سوق العملات الرقمية (Crypto Institutional + Early V1.0)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1260,14 +1260,14 @@ def run_full_scan(chat_id=None):
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "Institutional + Early scan complete: total=%s, found=%s, stats=%s",
+            "Crypto scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if chat_id:
             tg_send(
-                f"✅ انتهى الفحص الشامل.\n\n🔎 الأصول المفحوصة: {len(symbols)}\n🔥 فرص جاهزة: {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})",
+                f"✅ انتهى فحص العملات.\n\n🔎 العملات المفحوصة: {len(symbols)}\n🔥 فرص جاهزة: {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})",
                 chat_id,
             )
     except Exception as exc:
@@ -1285,11 +1285,11 @@ def background_auto_scheduler():
         try:
             if TELEGRAM_CHAT_ID:
                 logger.info(
-                    "Institutional + Early scheduler starting cycle (every %ss)",
+                    "Crypto scheduler starting cycle (every %ss)",
                     SCAN_INTERVAL_SECONDS,
                 )
                 run_full_scan()
-                logger.info("Institutional + Early scheduler finished cycle")
+                logger.info("Crypto scheduler finished cycle")
             else:
                 logger.warning("Scheduler skipped: TELEGRAM_CHAT_ID is empty")
         except Exception as exc:
@@ -1298,12 +1298,12 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "🔥 INSTITUTIONAL + EARLY BREAKOUT — V1.0\n━━━━━━━━━━━━━━━━━━\n\n"
+    "🔥 CRYPTO INSTITUTIONAL + EARLY — V1.0\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 يدمج Trend + Early Breakout + Donchian + MTF + TSMOM + Volume + ADX + RS + SMC\n"
-    "🧭 الأسواق: Crypto + Stocks/ETFs + Forex/Metals + Indices\n"
-    "📌 أرسل BTC أو ETH أو SOL أو SPY أو QQQ أو EURUSD أو ^GSPC\n"
-    "🔍 أرسل /scan لفحص الأسواق ومتابعة الصفقات.\n"
-    "🌐 أرسل /regime لملخص حالة السوق للقيادات.\n"
+    "🧭 التركيز الحالي: سوق العملات الرقمية (Crypto)\n"
+    "📌 أرسل BTC أو ETH أو SOL أو SUI أو أي عملة للفحص الفوري.\n"
+    "🔍 أرسل /scan لفحص العملات ومتابعة الصفقات.\n"
+    "🌐 أرسل /regime لملخص حالة السوق لقيادات الكريبتو.\n"
     "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
     "💚 أرسل /health للتحقق من حالة البوت.\n"
     "📌 Signal Only — لا يتم تنفيذ أي أمر تلقائيًا."
@@ -1328,14 +1328,14 @@ def handle_update(data):
         elif cmd == "/health":
             tg_send(
                 "🟢 <b>BOT ONLINE</b>\n"
-                "الاستراتيجية: <code>INSTITUTIONAL_EARLY_V1</code>\n"
-                "الاتجاهات: <code>LONG + SHORT</code> | Signal Only",
+                "الاستراتيجية: <code>CRYPTO_INSTITUTIONAL_EARLY_V1</code>\n"
+                "السوق: <code>CRYPTO ONLY</code> | الاتجاهات: <code>LONG + SHORT</code>",
                 chat_id,
             )
         elif cmd == "/regime":
             info = get_macro_long_regime(force=True)
             tg_send(
-                f"🔥 جاهزية السوق\n━━━━━━━━━━━━━━━━━━\n{info['summary']}",
+                f"🔥 جاهزية سوق العملات\n━━━━━━━━━━━━━━━━━━\n{info['summary']}",
                 chat_id,
             )
         elif cmd in ("/scan", "/gainers"):
@@ -1373,7 +1373,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "INSTITUTIONAL_EARLY_V1",
+            "strategy": "CRYPTO_INSTITUTIONAL_EARLY_V1",
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
             "stats": stats_snap,
         }
@@ -1400,7 +1400,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with INSTITUTIONAL_EARLY_V1.")
+    logger.info("Bot bootstrapped with CRYPTO_INSTITUTIONAL_EARLY_V1.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
