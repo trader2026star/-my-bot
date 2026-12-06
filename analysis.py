@@ -5,7 +5,7 @@ import pandas as pd
 
 
 class StrategyEngine:
-    """Institutional Trend & Momentum System (V1.0) — Signal-Only Engine."""
+    """Institutional Trend & Momentum System (V1.0 + Early Breakout Radar) — Signal-Only Engine."""
 
     def __init__(self, capital=10000.0, risk_per_trade=0.01, min_score=70):
         self.capital = float(capital) if capital and float(capital) > 0 else 10000.0
@@ -33,7 +33,6 @@ class StrategyEngine:
             df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
             df["volume"] = df["volume"].fillna(1000.0)
             df.loc[df["volume"] <= 0, "volume"] = 1000.0
-            # Valid OHLC bounds
             df["high"] = np.maximum.reduce([df["high"].values, df["open"].values, df["close"].values])
             df["low"] = np.minimum.reduce([df["low"].values, df["open"].values, df["close"].values])
             return df
@@ -118,7 +117,6 @@ class StrategyEngine:
             return out
         for l in lengths:
             w = max(2, min(int(l), len(df)))
-            # Prior window excluding current bar for breakout reference
             ref_df = df.iloc[:-1] if len(df) > w else df
             win = max(2, min(int(l), len(ref_df)))
             upper = float(ref_df["high"].tail(win).max())
@@ -166,7 +164,6 @@ class StrategyEngine:
         }
 
     def calculate_ts_momentum(self, df):
-        """Weighted Time Series Momentum across available lookback horizons (no future data)."""
         if df is None or len(df) < 5:
             return {"score_long": 0.0, "score_short": 0.0, "summary": "TSMOM: N/A"}
         close = df["close"].astype(float)
@@ -211,7 +208,6 @@ class StrategyEngine:
         }
 
     def calculate_relative_strength(self, df_asset, benchmark_closes=None, btc_bullish=True, asset_type="crypto"):
-        """Real Relative Strength (RS) vs benchmark (BTC for crypto) over comparable lookbacks."""
         if df_asset is None or len(df_asset) < 6:
             return {"rs_long": 5.0, "rs_short": 5.0, "spread_pct": 0.0}
 
@@ -253,13 +249,11 @@ class StrategyEngine:
                 bench_ret = None
 
         if bench_ret is None:
-            # Fallback when benchmark series is unavailable
             if asset_type == "crypto":
                 bench_ret = 0.03 if btc_bullish else -0.03
             else:
                 bench_ret = 0.015 if btc_bullish else -0.015
 
-        # Positive spread => asset outperforms benchmark; negative => lags/drops harder than benchmark
         spread = asset_ret - bench_ret
         rs_long = max(1.0, min(10.0, round(5.5 + spread * 22.0, 1)))
         rs_short = max(1.0, min(10.0, round(5.5 - spread * 22.0, 1)))
@@ -271,7 +265,6 @@ class StrategyEngine:
         }
 
     def analyze_market_structure_smc(self, df):
-        """SMC structure: HH/HL, LH/LL, BOS, CHoCH, Liquidity Sweep, OB/FVG proximity."""
         if df is None or len(df) < 8:
             return {
                 "structure": "NEUTRAL",
@@ -408,6 +401,50 @@ class StrategyEngine:
             return {"bias": "WEAKENING", "text": f"{label}:WEAK_BEAR", "points": 0.65}
         return {"bias": "NEUTRAL", "text": f"{label}:NEUT", "points": 0.25}
 
+    def _detect_early_breakout(self, direction, df_4h, df_1h, df_15m, vol_info, smc_info, regime):
+        """Early launch / breakout radar on 1H & 15M before full multi-week trend matures."""
+        if df_1h is None or len(df_1h) < 8:
+            return False, 0.0
+
+        c_1h = float(df_1h["close"].iloc[-1])
+        ema20_1h = float(self.calculate_ema(df_1h["close"], 20).iloc[-1])
+        high_20_1h = float(df_1h["high"].iloc[:-1].tail(min(20, len(df_1h) - 1)).max())
+        low_20_1h = float(df_1h["low"].iloc[:-1].tail(min(20, len(df_1h) - 1)).min())
+
+        m15_ok = False
+        if df_15m is not None and len(df_15m) >= 6:
+            c_15m = float(df_15m["close"].iloc[-1])
+            prev_15m = float(df_15m["close"].iloc[-2])
+            ema20_15m = float(self.calculate_ema(df_15m["close"], 20).iloc[-1])
+            if direction == "LONG":
+                m15_ok = (c_15m > prev_15m) and (c_15m >= ema20_15m * 0.995)
+            else:
+                m15_ok = (c_15m < prev_15m) and (c_15m <= ema20_15m * 1.005)
+        else:
+            m15_ok = True
+
+        rvol = float(vol_info.get("rvol_20") or 1.0)
+        obv_t = vol_info.get("obv_trend", "FLAT")
+        vol_surge = (rvol >= 1.25) or (rvol >= 1.05 and obv_t in ("RISING", "FALLING"))
+
+        if direction == "LONG":
+            breakout_or_pivot = (c_1h >= high_20_1h * 0.998) or (
+                c_1h > ema20_1h and (smc_info.get("bos_bull") or smc_info.get("choch_bull") or smc_info.get("sweep_low"))
+            )
+            obv_ok = obv_t in ("RISING", "FLAT")
+        else:
+            breakout_or_pivot = (c_1h <= low_20_1h * 1.002) or (
+                c_1h < ema20_1h and (smc_info.get("bos_bear") or smc_info.get("choch_bear") or smc_info.get("sweep_high"))
+            )
+            obv_ok = obv_t in ("FALLING", "FLAT")
+
+        squeeze_or_launch_ctx = regime in ("Accumulation", "Distribution", "Low Volatility", "Sideways", "Strong Bullish Trend", "Strong Bearish Trend", "High Volatility")
+        ready = bool(breakout_or_pivot and m15_ok and vol_surge and obv_ok and squeeze_or_launch_ctx)
+        bonus = 0.0
+        if ready:
+            bonus = 8.0 if rvol >= 1.4 else 5.5
+        return ready, bonus
+
     def calculate_risk_management(
         self,
         direction,
@@ -491,6 +528,7 @@ class StrategyEngine:
         tf_15m,
         df_4h,
         df_1h,
+        df_15m,
         atr_val,
         adx_info,
         vol_info,
@@ -501,9 +539,11 @@ class StrategyEngine:
     ):
         last_close = float(df_4h["close"].iloc[-1])
         donchian = self.calculate_donchian(df_4h, lengths=(20, 40, 55, 100))
+        early_ready, early_bonus = self._detect_early_breakout(
+            direction, df_4h, df_1h, df_15m, vol_info, smc_info, regime
+        )
 
         # 1. Multi-timeframe trend (20 pts) + 15M rebound guard
-        mtf_pts = 0.0
         if direction == "LONG":
             w_ok = tf_1w["bias"] in ("BULLISH", "IMPROVING")
             d_ok = tf_1d["bias"] in ("BULLISH", "IMPROVING")
@@ -512,13 +552,13 @@ class StrategyEngine:
             m15_ok = tf_15m["bias"] in ("BULLISH", "IMPROVING", "NEUTRAL")
             m15_counter_rebound = tf_15m["bias"] in ("BEARISH", "WEAKENING")
             mtf_pts = (
-                (6.0 if w_ok else 0.0)
-                + (5.0 if d_ok else 0.0)
-                + (5.0 if h4_ok else 0.0)
+                (6.0 if w_ok else (2.5 if early_ready else 0.0))
+                + (5.0 if d_ok else (2.5 if early_ready else 0.0))
+                + (5.0 if h4_ok else (2.5 if early_ready else 0.0))
                 + (2.5 if h1_ok else 0.0)
                 + (1.5 if m15_ok else (-3.0 if m15_counter_rebound else 0.0))
             )
-            core_trend_ok = w_ok and (d_ok or h4_ok)
+            core_trend_ok = (w_ok and (d_ok or h4_ok)) or (early_ready and (d_ok or h4_ok or h1_ok))
         else:
             w_ok = tf_1w["bias"] in ("BEARISH", "WEAKENING")
             d_ok = tf_1d["bias"] in ("BEARISH", "WEAKENING")
@@ -527,13 +567,13 @@ class StrategyEngine:
             m15_ok = tf_15m["bias"] in ("BEARISH", "WEAKENING", "NEUTRAL")
             m15_counter_rebound = tf_15m["bias"] in ("BULLISH", "IMPROVING")
             mtf_pts = (
-                (6.0 if w_ok else 0.0)
-                + (5.0 if d_ok else 0.0)
-                + (5.0 if h4_ok else 0.0)
+                (6.0 if w_ok else (2.5 if early_ready else 0.0))
+                + (5.0 if d_ok else (2.5 if early_ready else 0.0))
+                + (5.0 if h4_ok else (2.5 if early_ready else 0.0))
                 + (2.5 if h1_ok else 0.0)
                 + (1.5 if m15_ok else (-3.0 if m15_counter_rebound else 0.0))
             )
-            core_trend_ok = w_ok and (d_ok or h4_ok)
+            core_trend_ok = (w_ok and (d_ok or h4_ok)) or (early_ready and (d_ok or h4_ok or h1_ok))
 
         mtf_pts = max(0.0, min(20.0, mtf_pts))
 
@@ -542,15 +582,16 @@ class StrategyEngine:
         for length in (20, 40, 55, 100):
             ch = donchian[length]
             if direction == "LONG":
-                if last_close > ch["upper"] or (last_close >= ch["mid"] and tf_4h["bias"] == "BULLISH"):
+                if last_close > ch["upper"] or (last_close >= ch["mid"] and tf_4h["bias"] in ("BULLISH", "IMPROVING")):
                     dc_hits += 1
             else:
-                if last_close < ch["lower"] or (last_close <= ch["mid"] and tf_4h["bias"] == "BEARISH"):
+                if last_close < ch["lower"] or (last_close <= ch["mid"] and tf_4h["bias"] in ("BEARISH", "WEAKENING")):
                     dc_hits += 1
 
         ref_level = donchian[20]["upper"] if direction == "LONG" else donchian[20]["lower"]
         dist_atr = abs(last_close - ref_level) / max(atr_val, 1e-9)
-        anti_chase_ok = dist_atr <= 2.2
+        max_atr_dist = 3.2 if early_ready else 2.2
+        anti_chase_ok = dist_atr <= max_atr_dist
 
         retest_ok = False
         if df_1h is not None and len(df_1h) >= 4 and ref_level > 0:
@@ -562,12 +603,18 @@ class StrategyEngine:
             else:
                 retest_ok = (float(highs_1h.max()) >= ref_level * 0.992) and (c_1h <= ref_level * 1.005)
 
-        dc_pts = min(20.0, dc_hits * 3.5 + (4.0 if retest_ok else 1.5) + (2.0 if anti_chase_ok else -4.0))
+        dc_pts = min(
+            20.0,
+            dc_hits * 3.5
+            + (4.0 if retest_ok else 1.5)
+            + (2.0 if anti_chase_ok else -4.0)
+            + (early_bonus if early_ready and anti_chase_ok else 0.0),
+        )
         dc_pts = max(0.0, dc_pts)
 
         # 3. Time Series Momentum (15 pts)
         ts_raw = tsmom_info["score_long"] if direction == "LONG" else tsmom_info["score_short"]
-        ts_pts = round(max(0.0, min(15.0, ts_raw * 15.0)), 2)
+        ts_pts = round(max(0.0, min(15.0, ts_raw * 15.0 + (2.5 if early_ready else 0.0))), 2)
 
         # 4. Volume Expansion & Liquidity (15 pts)
         rvol = float(vol_info.get("rvol_20") or 1.0)
@@ -610,7 +657,7 @@ class StrategyEngine:
         elif adx_v >= 18.0:
             adx_pts += 4.5
         else:
-            adx_pts += 1.5
+            adx_pts += 3.5 if early_ready else 1.5
 
         if direction == "LONG" and p_di > m_di:
             adx_pts += 3.5
@@ -620,6 +667,8 @@ class StrategyEngine:
 
         # 6. Relative Strength vs benchmark (10 pts)
         rs_pts = float(rs_info["rs_long"] if direction == "LONG" else rs_info["rs_short"])
+        if early_ready and rs_pts < 5.5:
+            rs_pts = min(10.0, rs_pts + 2.0)
         rs_pts = max(0.0, min(10.0, round(rs_pts, 1)))
 
         # 7. Market Structure / SMC (10 pts)
@@ -643,7 +692,6 @@ class StrategyEngine:
         total_score = int(round(mtf_pts + dc_pts + ts_pts + vol_pts + adx_pts + rs_pts + smc_pts))
         total_score = max(0, min(100, total_score))
 
-        # ATOM-style protection: block when 15m rebounds against direction, or High Volatility lacks OBV/RVOL backing
         block_reasons = []
         if not anti_chase_ok:
             block_reasons.append("Anti-Chase extended")
@@ -651,19 +699,28 @@ class StrategyEngine:
             block_reasons.append("15M counter-rebound active")
         if not core_trend_ok and total_score < 85:
             block_reasons.append("Core trend misalignment")
-        if regime == "Sideways" and adx_v < 16.0:
+        if regime == "Sideways" and adx_v < 16.0 and not early_ready:
             block_reasons.append("Sideways weak ADX")
         if regime == "High Volatility" and (not obv_aligned) and rvol < 0.85:
             block_reasons.append("High Volatility weak OBV/RVOL")
 
         hard_block = len(block_reasons) > 0
-        mode = "BREAKOUT_RETEST" if retest_ok else ("DONCHIAN_BREAKOUT" if dc_hits >= 2 else "TREND_PULLBACK")
+        if early_ready and not hard_block:
+            mode = "EARLY_BREAKOUT"
+        elif retest_ok:
+            mode = "BREAKOUT_RETEST"
+        elif dc_hits >= 2:
+            mode = "DONCHIAN_BREAKOUT"
+        else:
+            mode = "TREND_PULLBACK"
+
         return {
             "score": total_score,
             "hard_block": hard_block,
             "block_reason": " | ".join(block_reasons),
             "anti_chase_ok": anti_chase_ok,
             "retest_ok": retest_ok,
+            "early_ready": early_ready,
             "entry_mode": mode,
             "dc_hits": dc_hits,
             "adx": round(adx_v, 1),
@@ -738,12 +795,12 @@ class StrategyEngine:
         long_eval = self._score_direction(
             "LONG",
             tf_1w, tf_1d, tf_4h, tf_1h, tf_15m,
-            primary_df, df_1h, atr_val, adx_info, vol_info, tsmom_info, rs_info, smc_info, regime,
+            primary_df, df_1h, df_15m, atr_val, adx_info, vol_info, tsmom_info, rs_info, smc_info, regime,
         )
         short_eval = self._score_direction(
             "SHORT",
             tf_1w, tf_1d, tf_4h, tf_1h, tf_15m,
-            primary_df, df_1h, atr_val, adx_info, vol_info, tsmom_info, rs_info, smc_info, regime,
+            primary_df, df_1h, df_15m, atr_val, adx_info, vol_info, tsmom_info, rs_info, smc_info, regime,
         )
 
         best_dir = "LONG" if long_eval["score"] >= short_eval["score"] else "SHORT"
@@ -799,7 +856,7 @@ class StrategyEngine:
             "support": smc_info["support"],
             "resistance": smc_info["resistance"],
             "supply_pool": rm["take_profits"][1],
-            "best_candidate": f"{best_dir}-INST-V1 ({best_score}/100)",
+            "best_candidate": f"{best_dir}-INST-EARLY ({best_score}/100)",
             "breakdown": best_eval["breakdown"],
             "diagnostics": diagnostics,
         }
@@ -830,8 +887,9 @@ class StrategyEngine:
             }
 
         bd = best_eval["breakdown"]
+        tag_mode = "EARLY_BREAKOUT" if best_eval["entry_mode"] == "EARLY_BREAKOUT" else "INSTITUTIONAL"
         reason_txt = (
-            f"Institutional {best_dir} [{quality}] in {regime} | "
+            f"{tag_mode} {best_dir} [{quality}] in {regime} | "
             f"MTF:{bd['mtf']}/20, DC:{bd['donchian']}/20, TSMOM:{bd['tsmom']}/15, "
             f"Vol:{bd['volume']}/15, ADX:{bd['adx']}/10, RS:{bd['rs']}/10, SMC:{bd['smc']}/10"
         )
