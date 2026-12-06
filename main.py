@@ -419,18 +419,44 @@ def ex_call(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
-def _prioritize_universe(symbols):
+def _prioritize_universe(symbols, hot_symbols=None):
     seen = set()
     ordered = []
     for p in PRIORITY_SYMBOLS:
         if p in symbols and p not in seen:
             ordered.append(p)
             seen.add(p)
+    if hot_symbols:
+        for h in hot_symbols:
+            if h in symbols and h not in seen:
+                ordered.append(h)
+                seen.add(h)
     for s in symbols:
         if s not in seen:
             ordered.append(s)
             seen.add(s)
     return ordered
+
+
+def _get_hot_crypto_symbols(valid_crypto):
+    hot = []
+    try:
+        tickers = ex_call(bingx.fetch_tickers)
+        if isinstance(tickers, dict):
+            scored = []
+            valid_set = set(valid_crypto)
+            for sym, t in tickers.items():
+                if sym not in valid_set or _is_excluded_crypto(sym):
+                    continue
+                chg = abs(float(t.get("percentage") or 0.0))
+                q_vol = float(t.get("quoteVolume") or 0.0)
+                if q_vol > 0:
+                    scored.append((chg * 10.0 + min(q_vol / 1e7, 50.0), sym))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            hot = [sym for _, sym in scored[:45]]
+    except Exception as exc:
+        logger.debug("Hot tickers rank fallback: %s", exc)
+    return hot
 
 
 def get_full_market_universe(auto_scan=False, manual_scan=False):
@@ -455,13 +481,14 @@ def get_full_market_universe(auto_scan=False, manual_scan=False):
                 logger.warning("load_markets fallback: %s", exc)
                 crypto = [s for s in PRIORITY_SYMBOLS if "/USDT:USDT" in s]
 
+            hot_syms = _get_hot_crypto_symbols(crypto)
             extra = (
                 US_STOCKS_AND_ETFS + FOREX_AND_METALS + INDICES_TICKERS
                 if ENABLE_NON_CRYPTO
                 else []
             )
             merged = sorted(set(crypto + extra))
-            cached = _prioritize_universe(merged) or [
+            cached = _prioritize_universe(merged, hot_symbols=hot_syms) or [
                 s for s in PRIORITY_SYMBOLS if "/USDT:USDT" in s
             ]
             with cache_lock:
@@ -866,7 +893,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "🔥 INSTITUTIONAL TREND & MOMENTUM — V1.0"
+    title = "🔥 INSTITUTIONAL + EARLY BREAKOUT — V1.0"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -950,7 +977,7 @@ def monitor_tracked_positions(chat_id=None):
 
             d = decimals_for(current_price)
             msg = (
-                "🔥 <b>متابعة صفقة — INSTITUTIONAL V1.0</b>\n"
+                "🔥 <b>متابعة صفقة — INSTITUTIONAL + EARLY V1.0</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر الحالي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1113,7 +1140,7 @@ def analyze_symbol(
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🔥 <b>INSTITUTIONAL V1.0 — {dir_badge}</b>\n"
+                f"🔥 <b>INSTITUTIONAL + EARLY V1.0 — {dir_badge}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>Asset:</b> <code>{resolved}</code>\n"
                 f"🏷️ <b>Market:</b> {market_tag} | 🏦 <b>Venue:</b> {venue_tag}\n"
@@ -1160,7 +1187,7 @@ def analyze_symbol(
             )
             l_d = (details.get("diagnostics") or {}).get("LONG") or {}
             diag_text = (
-                f"• المرشح: {details.get('best_candidate', 'INST-V1')}\n"
+                f"• المرشح: {details.get('best_candidate', 'INST-EARLY')}\n"
                 f"• الحالة: {l_d.get('1m', 'N/A')}\n"
                 f"• الاتجاه: {l_d.get('1w', 'N/A')}\n"
                 f"• الحجم/الزخم: {l_d.get('1d', 'N/A')}\n"
@@ -1170,8 +1197,8 @@ def analyze_symbol(
                 f"⚪ <code>{resolved}</code>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                "📌 Institutional Trend & Momentum System V1.0 (Signal Only)\n"
-                "يدمج Donchian + MTF Trend + TSMOM + Volume + ADX + RS + SMC + ATR.\n\n"
+                "📌 Institutional + Early Breakout System V1.0 (Signal Only)\n"
+                "يدمج Trend + Early Breakout + Donchian + MTF + TSMOM + Volume + ADX + RS + SMC.\n\n"
                 f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
                 chat_id,
             )
@@ -1199,7 +1226,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if chat_id:
             tg_send(
-                "🔥 جارٍ فحص الأسواق (Institutional Trend & Momentum V1.0)...\n"
+                "🔥 جارٍ فحص الأسواق (Institutional + Early Breakout V1.0)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1233,7 +1260,7 @@ def run_full_scan(chat_id=None):
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "Institutional scan complete: total=%s, found=%s, stats=%s",
+            "Institutional + Early scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
@@ -1258,11 +1285,11 @@ def background_auto_scheduler():
         try:
             if TELEGRAM_CHAT_ID:
                 logger.info(
-                    "Institutional scheduler starting cycle (every %ss)",
+                    "Institutional + Early scheduler starting cycle (every %ss)",
                     SCAN_INTERVAL_SECONDS,
                 )
                 run_full_scan()
-                logger.info("Institutional scheduler finished cycle")
+                logger.info("Institutional + Early scheduler finished cycle")
             else:
                 logger.warning("Scheduler skipped: TELEGRAM_CHAT_ID is empty")
         except Exception as exc:
@@ -1271,8 +1298,8 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "🔥 INSTITUTIONAL TREND & MOMENTUM — V1.0\n━━━━━━━━━━━━━━━━━━\n\n"
-    "📌 دمج Donchian + MTF Trend + TSMOM + Volume + ADX + RS + SMC + ATR\n"
+    "🔥 INSTITUTIONAL + EARLY BREAKOUT — V1.0\n━━━━━━━━━━━━━━━━━━\n\n"
+    "📌 يدمج Trend + Early Breakout + Donchian + MTF + TSMOM + Volume + ADX + RS + SMC\n"
     "🧭 الأسواق: Crypto + Stocks/ETFs + Forex/Metals + Indices\n"
     "📌 أرسل BTC أو ETH أو SOL أو SPY أو QQQ أو EURUSD أو ^GSPC\n"
     "🔍 أرسل /scan لفحص الأسواق ومتابعة الصفقات.\n"
@@ -1301,7 +1328,7 @@ def handle_update(data):
         elif cmd == "/health":
             tg_send(
                 "🟢 <b>BOT ONLINE</b>\n"
-                "الاستراتيجية: <code>INSTITUTIONAL_TREND_MOMENTUM_V1</code>\n"
+                "الاستراتيجية: <code>INSTITUTIONAL_EARLY_V1</code>\n"
                 "الاتجاهات: <code>LONG + SHORT</code> | Signal Only",
                 chat_id,
             )
@@ -1346,7 +1373,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "INSTITUTIONAL_TREND_MOMENTUM_V1",
+            "strategy": "INSTITUTIONAL_EARLY_V1",
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
             "stats": stats_snap,
         }
@@ -1373,7 +1400,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with INSTITUTIONAL_TREND_MOMENTUM_V1.")
+    logger.info("Bot bootstrapped with INSTITUTIONAL_EARLY_V1.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
