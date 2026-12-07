@@ -189,9 +189,16 @@ PRIORITY_SYMBOLS = [
 ]
 
 
-def _is_excluded_crypto(symbol):
-    up = str(symbol or "").upper()
+def _extract_base_symbol(symbol):
+    up = str(symbol or "").strip().upper()
     base = up.split(":")[0].split("/")[0]
+    if base.endswith("USDT") and len(base) > 4:
+        base = base[:-4]
+    return base
+
+
+def _is_excluded_crypto(symbol):
+    base = _extract_base_symbol(symbol)
     if any(base.startswith(p) for p in EXCLUDED_CRYPTO_PREFIXES):
         return True
     if base.startswith("NC") and any(base.endswith(s) for s in EXCLUDED_CRYPTO_SUFFIXES):
@@ -418,9 +425,9 @@ def get_active_positions(force_refresh=False):
 
 def _find_active_position(resolved):
     try:
-        base_sym = str(resolved or "").split("/")[0].upper()
+        base_sym = _extract_base_symbol(resolved)
         for pos in get_active_positions():
-            pos_base = str(pos.get("resolved") or "").split("/")[0].upper()
+            pos_base = _extract_base_symbol(pos.get("resolved"))
             if pos_base == base_sym:
                 return pos
         return None
@@ -647,10 +654,8 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=120, use_cache=True):
                 return cached
 
         is_crypto_pair = ("/" in sym) or (":USDT" in sym)
-        base = sym.split(":")[0].split("/")[0]
-        if base.endswith("USDT") and len(base) > 4:
-            base = base[:-4]
-        min_bars = 4 if timeframe in ("1w", "1m") else 4
+        base = _extract_base_symbol(sym)
+        min_bars = 4
         for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
             try:
                 bars = ex_call(bingx.fetch_ohlcv, c_sym, timeframe=timeframe, limit=limit)
@@ -907,7 +912,7 @@ def get_macro_long_regime(force=False):
                 continue
             d_lbl = _simple_trend_label(d_bars, "1D")
             h4_lbl = _simple_trend_label(h4_bars, "4H") if h4_bars else "4H: NEUTRAL"
-            short_name = resolved.split("/")[0]
+            short_name = _extract_base_symbol(resolved)
             if "BULLISH" in d_lbl:
                 icon = "🟢"
                 ready_count += 1
@@ -919,7 +924,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "🔥 CRYPTO INSTITUTIONAL + EARLY — STABLE V1.4"
+    title = "🔥 CRYPTO INSTITUTIONAL + SMC/FVG — STABLE V1.4"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -1000,7 +1005,9 @@ def monitor_tracked_positions(chat_id=None):
                 continue
 
             new_sl = float(pos["stop_loss"])
-            if action == "TP1_REACHED" and float(pos.get("entry_price") or 0.0) > 0:
+            if float(res.get("new_stop_loss") or 0.0) > 0:
+                new_sl = float(res["new_stop_loss"])
+            elif action == "TP1_REACHED" and float(pos.get("entry_price") or 0.0) > 0:
                 new_sl = float(pos["entry_price"])
 
             d = decimals_for(current_price)
@@ -1016,7 +1023,8 @@ def monitor_tracked_positions(chat_id=None):
                 f"🥉 <b>TP3:</b> <code>{format_num(pos['tp3'], d)}</code>\n\n"
                 f"{res.get('message', '')}"
             )
-            if tg_send(msg, chat_id):
+            target_chat = chat_id or TELEGRAM_CHAT_ID
+            if tg_send(msg, target_chat):
                 _inc_stat("guard_alerts_sent", 1)
             if action in ("STOP_HIT", "TP3_REACHED"):
                 db_query(
@@ -1060,36 +1068,12 @@ def analyze_symbol(
         h1 = _safe_secondary_tf(symbol_raw, "1h", 160, use_cache)
         m15 = _safe_secondary_tf(symbol_raw, "15m", 140, use_cache)
 
+        active_pos = None
         if manual:
             try:
                 active_pos = _find_active_position(resolved)
             except Exception:
                 active_pos = None
-            if active_pos:
-                entry_ref = float(active_pos.get("entry_price") or 0.0)
-                curr_p = (
-                    float(m15[-1][4])
-                    if m15
-                    else (
-                        float(h1[-1][4])
-                        if h1
-                        else (float(h4[-1][4]) if h4 else float(daily[-1][4]))
-                    )
-                )
-                d_pos = decimals_for(curr_p if curr_p > 0 else entry_ref)
-                tg_send(
-                    f"📌 <b>صفقة نشطة:</b> <code>{active_pos.get('resolved', resolved)}</code> ({active_pos.get('direction', 'LONG')})\n"
-                    "━━━━━━━━━━━━━━━━━━\n"
-                    f"💵 <b>السعر الحالي:</b> <code>{format_num(curr_p, d_pos)}</code>\n"
-                    f"📍 <b>الدخول:</b> <code>{format_num(entry_ref, d_pos)}</code>\n"
-                    f"🥇 <b>TP1:</b> <code>{format_num(active_pos.get('tp1'), d_pos)}</code>\n"
-                    f"🥈 <b>TP2:</b> <code>{format_num(active_pos.get('tp2'), d_pos)}</code>\n"
-                    f"🥉 <b>TP3:</b> <code>{format_num(active_pos.get('tp3'), d_pos)}</code>\n"
-                    f"🛑 <b>الوقف:</b> <code>{format_num(active_pos.get('stop_loss'), d_pos)}</code>\n"
-                    f"📊 <b>الحالة:</b> <code>{active_pos.get('last_action', 'NEW')}</code>",
-                    chat_id,
-                )
-                return True, None
 
         if btc_bullish is None:
             try:
@@ -1150,7 +1134,7 @@ def analyze_symbol(
                     ):
                         return False, signal
 
-            key = f"{resolved.split('/')[0]}:{direction}"
+            key = f"{_extract_base_symbol(resolved)}:{direction}"
             now_ts = time.time()
             with cache_lock:
                 last_sent = _sent_signals_cache.get(key, 0)
@@ -1176,10 +1160,16 @@ def analyze_symbol(
 
             dir_badge = "🟢 LONG (شراء)" if direction == "LONG" else "🔴 SHORT (بيع)"
             invalidation_txt = (
-                f"إغلاق واضح أسفل <code>{format_num(signal.get('stop_loss'), d)}</code> أو فشل بنية الاتجاه/إعادة الاختبار."
+                f"إغلاق واضح أسفل <code>{format_num(signal.get('stop_loss'), d)}</code> أو فشل بنية الاتجاه / FVG / إعادة الاختبار."
                 if direction == "LONG"
-                else f"إغلاق واضح أعلى <code>{format_num(signal.get('stop_loss'), d)}</code> أو فشل بنية الاتجاه/إعادة الاختبار."
+                else f"إغلاق واضح أعلى <code>{format_num(signal.get('stop_loss'), d)}</code> أو فشل بنية الاتجاه / FVG / إعادة الاختبار."
             )
+
+            pos_note = ""
+            if manual and active_pos:
+                pos_note = (
+                    f"\n📌 <b>تنبيه: توجد صفقة نشطة بالفعل</b> (<code>{active_pos.get('direction')}</code> | دخول: <code>{format_num(active_pos.get('entry_price'), d)}</code> | وقف: <code>{format_num(active_pos.get('stop_loss'), d)}</code>)\n"
+                )
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1194,8 +1184,10 @@ def analyze_symbol(
                 f"<code>{details.get('tf_1h', 'N/A')}</code> | <code>{details.get('tf_15m', 'N/A')}</code>\n"
                 f"📊 <b>Mode:</b> <code>{details.get('entry_mode', 'DONCHIAN_BREAKOUT')}</code> | "
                 f"📊 <b>Vol:</b> <code>{details.get('volume_label', 'Normal')}</code>\n"
+                f"🧩 <b>Structure:</b> <code>{details.get('demand_candle', 'N/A')}</code>\n"
                 f"🏦 <b>Support:</b> <code>{format_num(details.get('support'), d)}</code> | "
-                f"🚧 <b>Resistance:</b> <code>{format_num(details.get('resistance'), d)}</code>\n\n"
+                f"🚧 <b>Resistance:</b> <code>{format_num(details.get('resistance'), d)}</code>\n"
+                f"{pos_note}\n"
                 f"📍 <b>Entry Zone:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code>\n"
                 f"🛑 <b>Stop Loss:</b> <code>{format_num(signal.get('stop_loss'), d)}</code> (Risk <code>{details.get('risk_pct', 0)}%</code>)\n"
                 f"🎯 <b>TP1:</b> <code>{format_num(tps[0], d)}</code> ({rr_tp1})\n"
@@ -1223,23 +1215,31 @@ def analyze_symbol(
             return sent, signal
 
         if manual:
-            reason = (
-                (signal or {}).get("reason") or "WAIT — NO TRADE"
-            )
+            reason = (signal or {}).get("reason") or "WAIT — NO TRADE"
             l_d = (details.get("diagnostics") or {}).get("LONG") or {}
             diag_text = (
                 f"• المرشح: {details.get('best_candidate', 'CRYPTO-STABLE')}\n"
                 f"• الحالة: {l_d.get('1m', 'N/A')}\n"
                 f"• الاتجاه: {l_d.get('1w', 'N/A')}\n"
                 f"• الحجم/الزخم: {l_d.get('1d', 'N/A')}\n"
-                f"• التنفيذ: {l_d.get('15m', 'N/A')}"
+                f"• التنفيذ: {l_d.get('15m', 'N/A')}\n"
+                f"• الهيكل/SMC: {details.get('demand_candle', 'N/A')}"
             )
+            pos_block = ""
+            if active_pos:
+                d_pos = decimals_for(price or active_pos.get("entry_price"))
+                pos_block = (
+                    f"\n📌 <b>صفقة نشطة:</b> <code>{active_pos.get('direction')}</code> | "
+                    f"دخول: <code>{format_num(active_pos.get('entry_price'), d_pos)}</code> | "
+                    f"وقف: <code>{format_num(active_pos.get('stop_loss'), d_pos)}</code> | "
+                    f"حالة: <code>{active_pos.get('last_action', 'NEW')}</code>\n"
+                )
             tg_send(
                 f"⚪ <code>{resolved}</code>\n"
                 f"<code>{reason}</code>\n"
+                f"{pos_block}"
                 "━━━━━━━━━━━━━━━━━━\n"
-                "📌 Crypto Institutional + Early Breakout Stable V1.4 (Signal Only)\n"
-                "يدمج Trend + Early Breakout + Donchian + MTF + TSMOM + Volume + ADX + RS + SMC.\n\n"
+                "📌 Crypto Institutional + SMC/FVG + Early Breakout Stable V1.4 (Signal Only)\n\n"
                 f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
                 chat_id,
             )
@@ -1271,7 +1271,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if chat_id:
             tg_send(
-                "🔥 جارٍ فحص سوق العملات الرقمية (Crypto Institutional + Early Stable V1.4)...\n"
+                "🔥 جارٍ فحص سوق العملات الرقمية (Crypto Institutional + SMC/FVG + Early Stable V1.4)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1290,7 +1290,7 @@ def run_full_scan(chat_id=None):
             try:
                 ok, _ = analyze_symbol(
                     sym,
-                    chat_id=None,
+                    chat_id=chat_id,
                     manual=False,
                     direction_counts=direction_counts,
                     btc_bullish=btc_bullish,
@@ -1343,8 +1343,8 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "🔥 CRYPTO INSTITUTIONAL + EARLY — STABLE V1.4\n━━━━━━━━━━━━━━━━━━\n\n"
-    "📌 يدمج Trend + Early Breakout + Donchian + MTF + TSMOM + Volume + ADX + RS + SMC\n"
+    "🔥 CRYPTO INSTITUTIONAL + SMC/FVG + EARLY — STABLE V1.4\n━━━━━━━━━━━━━━━━━━\n\n"
+    "📌 يدمج Trend + Early Breakout + Donchian + MTF + TSMOM + Volume + ADX + RS + SMC/FVG\n"
     "🧭 التركيز الحالي: سوق العملات الرقمية (Crypto)\n"
     "📌 أرسل BTC أو ETH أو SOL أو SUI أو أي عملة للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص العملات ومتابعة الصفقات.\n"
@@ -1373,7 +1373,7 @@ def handle_update(data):
         elif cmd == "/health":
             tg_send(
                 "🟢 <b>BOT ONLINE</b>\n"
-                "الاستراتيجية: <code>CRYPTO_INSTITUTIONAL_EARLY_STABLE_V1_4</code>\n"
+                "الاستراتيجية: <code>CRYPTO_INSTITUTIONAL_SMC_EARLY_STABLE_V1_4</code>\n"
                 "السوق: <code>CRYPTO ONLY</code> | الاتجاهات: <code>LONG + SHORT</code>",
                 chat_id,
             )
@@ -1418,7 +1418,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "CRYPTO_INSTITUTIONAL_EARLY_STABLE_V1_4",
+            "strategy": "CRYPTO_INSTITUTIONAL_SMC_EARLY_STABLE_V1_4",
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
             "stats": stats_snap,
         }
@@ -1445,7 +1445,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with CRYPTO_INSTITUTIONAL_EARLY_STABLE_V1_4.")
+    logger.info("Bot bootstrapped with CRYPTO_INSTITUTIONAL_SMC_EARLY_STABLE_V1_4.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
