@@ -4,7 +4,7 @@ import pandas as pd
 
 
 class StrategyEngine:
-    """Institutional Trend & Momentum System (Stable V1.4 + Selective Early Breakout) — Signal-Only Engine."""
+    """Institutional Trend, SMC/FVG & Momentum System — Signal-Only Engine."""
 
     def __init__(
         self,
@@ -288,6 +288,10 @@ class StrategyEngine:
                 "sweep_high": False,
                 "support": float(df["low"].min()) if df is not None and not df.empty else 0.0,
                 "resistance": float(df["high"].max()) if df is not None and not df.empty else 0.0,
+                "bull_ob_zone": None,
+                "bear_ob_zone": None,
+                "bull_fvg_zone": None,
+                "bear_fvg_zone": None,
                 "ob_zone": None,
                 "fvg_zone": None,
             }
@@ -324,22 +328,24 @@ class StrategyEngine:
         sweep_low = (last_low < prev_low - min_move * 0.35) and (last_close > prev_low)
         sweep_high = (last_high > prev_high + min_move * 0.35) and (last_close < prev_high)
 
-        ob_zone = None
-        for idx in range(len(df) - 2, max(0, len(df) - 10), -1):
-            if closes[idx] < opens[idx] and closes[idx + 1] > highs[idx]:
-                ob_zone = (float(lows[idx]), float(highs[idx]))
-                break
-            if closes[idx] > opens[idx] and closes[idx + 1] < lows[idx]:
-                ob_zone = (float(lows[idx]), float(highs[idx]))
+        bull_ob_zone = None
+        bear_ob_zone = None
+        for idx in range(len(df) - 2, max(0, len(df) - 12), -1):
+            if bull_ob_zone is None and closes[idx] < opens[idx] and closes[idx + 1] > highs[idx]:
+                bull_ob_zone = (float(lows[idx]), float(highs[idx]))
+            if bear_ob_zone is None and closes[idx] > opens[idx] and closes[idx + 1] < lows[idx]:
+                bear_ob_zone = (float(lows[idx]), float(highs[idx]))
+            if bull_ob_zone and bear_ob_zone:
                 break
 
-        fvg_zone = None
-        for idx in range(len(df) - 1, max(1, len(df) - 8), -1):
-            if lows[idx] > highs[idx - 2]:
-                fvg_zone = (float(highs[idx - 2]), float(lows[idx]))
-                break
-            if highs[idx] < lows[idx - 2]:
-                fvg_zone = (float(highs[idx]), float(lows[idx - 2]))
+        bull_fvg_zone = None
+        bear_fvg_zone = None
+        for idx in range(len(df) - 1, max(1, len(df) - 10), -1):
+            if bull_fvg_zone is None and lows[idx] > highs[idx - 2]:
+                bull_fvg_zone = (float(highs[idx - 2]), float(lows[idx]))
+            if bear_fvg_zone is None and highs[idx] < lows[idx - 2]:
+                bear_fvg_zone = (float(highs[idx]), float(lows[idx - 2]))
+            if bull_fvg_zone and bear_fvg_zone:
                 break
 
         if hh_hl or bos_bull or choch_bull:
@@ -348,6 +354,9 @@ class StrategyEngine:
             structure = "BEARISH_SMC"
         else:
             structure = "RANGE_SMC"
+
+        ob_zone = bull_ob_zone if structure == "BULLISH_SMC" else (bear_ob_zone or bull_ob_zone)
+        fvg_zone = bull_fvg_zone if structure == "BULLISH_SMC" else (bear_fvg_zone or bull_fvg_zone)
 
         return {
             "structure": structure,
@@ -359,6 +368,10 @@ class StrategyEngine:
             "sweep_high": bool(sweep_high),
             "support": prev_low,
             "resistance": prev_high,
+            "bull_ob_zone": bull_ob_zone,
+            "bear_ob_zone": bear_ob_zone,
+            "bull_fvg_zone": bull_fvg_zone,
+            "bear_fvg_zone": bear_fvg_zone,
             "ob_zone": ob_zone,
             "fvg_zone": fvg_zone,
         }
@@ -416,7 +429,7 @@ class StrategyEngine:
         return {"bias": "NEUTRAL", "text": f"{label}:NEUT", "points": 0.25}
 
     def _detect_early_breakout(self, direction, df_4h, df_1h, df_15m, vol_info, smc_info, regime):
-        """Selective early launch radar on 1H & 15M backed by confirmed breakout + volume + OBV alignment."""
+        """Selective early launch radar on 1H & 15M backed by confirmed breakout/CHoCH + volume + OBV alignment."""
         if df_1h is None or len(df_1h) < 8:
             return False, 0.0
 
@@ -442,12 +455,12 @@ class StrategyEngine:
 
         if direction == "LONG":
             breakout_or_pivot = (c_1h >= high_20_1h * 1.001) or (
-                c_1h > ema20_1h and (smc_info.get("bos_bull") or smc_info.get("choch_bull"))
+                c_1h > ema20_1h and (smc_info.get("bos_bull") or smc_info.get("choch_bull") or smc_info.get("sweep_low"))
             )
             obv_ok = obv_t == "RISING"
         else:
             breakout_or_pivot = (c_1h <= low_20_1h * 0.999) or (
-                c_1h < ema20_1h and (smc_info.get("bos_bear") or smc_info.get("choch_bear"))
+                c_1h < ema20_1h and (smc_info.get("bos_bear") or smc_info.get("choch_bear") or smc_info.get("sweep_high"))
             )
             obv_ok = obv_t == "FALLING"
 
@@ -463,6 +476,33 @@ class StrategyEngine:
         bonus = 7.0 if (ready and rvol >= 1.55) else (5.0 if ready else 0.0)
         return ready, bonus
 
+    def _zone_entry_bounds(self, direction, price, atr, smc_info):
+        """Refine entry band using relevant OB / FVG zone when close to current price."""
+        default_low = price - 0.18 * atr
+        default_high = price + 0.18 * atr
+        if not smc_info:
+            return default_low, default_high
+
+        zones = []
+        if direction == "LONG":
+            for z in (smc_info.get("bull_fvg_zone"), smc_info.get("bull_ob_zone")):
+                if z and len(z) == 2:
+                    z_low, z_high = min(float(z[0]), float(z[1])), max(float(z[0]), float(z[1]))
+                    if z_high <= price * 1.01 and z_low >= price * 0.95:
+                        zones.append((z_low, z_high))
+        else:
+            for z in (smc_info.get("bear_fvg_zone"), smc_info.get("bear_ob_zone")):
+                if z and len(z) == 2:
+                    z_low, z_high = min(float(z[0]), float(z[1])), max(float(z[0]), float(z[1]))
+                    if z_low >= price * 0.99 and z_high <= price * 1.05:
+                        zones.append((z_low, z_high))
+
+        if not zones:
+            return default_low, default_high
+
+        best_low, best_high = zones[0]
+        return min(best_low, price), max(best_high, price * 0.999)
+
     def calculate_risk_management(
         self,
         direction,
@@ -473,12 +513,19 @@ class StrategyEngine:
         regime,
         entry_low=None,
         entry_high=None,
+        smc_info=None,
     ):
         price = float(current_price)
         atr = max(float(atr_val or 0.0), price * 0.003)
 
-        e_low = float(entry_low) if entry_low and float(entry_low) > 0 else price - 0.18 * atr
-        e_high = float(entry_high) if entry_high and float(entry_high) > 0 else price + 0.18 * atr
+        if entry_low is None or entry_high is None:
+            auto_low, auto_high = self._zone_entry_bounds(direction, price, atr, smc_info)
+            e_low = float(entry_low) if entry_low and float(entry_low) > 0 else auto_low
+            e_high = float(entry_high) if entry_high and float(entry_high) > 0 else auto_high
+        else:
+            e_low = float(entry_low)
+            e_high = float(entry_high)
+
         if e_low > e_high:
             e_low, e_high = e_high, e_low
         entry_ref = (e_low + e_high) / 2.0
@@ -559,14 +606,17 @@ class StrategyEngine:
         rs_info,
         smc_info,
         regime,
+        donchian=None,
     ):
         last_close = float(df_4h["close"].iloc[-1])
-        donchian = self.calculate_donchian(df_4h, lengths=(20, 40, 55, 100))
+        if donchian is None:
+            donchian = self.calculate_donchian(df_4h, lengths=(20, 40, 55, 100))
+
         early_ready, early_bonus = self._detect_early_breakout(
             direction, df_4h, df_1h, df_15m, vol_info, smc_info, regime
         )
 
-        # 1. Multi-timeframe trend (20 pts) + 1H/15M execution alignment
+        # 1. Multi-timeframe trend (20 pts) + HTF/LTF alignment (4H/1D bias + 1H/15M execution)
         if direction == "LONG":
             w_ok = tf_1w["bias"] in ("BULLISH", "IMPROVING")
             d_ok = tf_1d["bias"] in ("BULLISH", "IMPROVING")
@@ -575,14 +625,6 @@ class StrategyEngine:
             h1_opposed = tf_1h["bias"] in ("BEARISH", "WEAKENING")
             m15_ok = tf_15m["bias"] in ("BULLISH", "IMPROVING", "NEUTRAL")
             m15_counter_rebound = tf_15m["bias"] in ("BEARISH", "WEAKENING")
-            mtf_pts = (
-                (6.0 if w_ok else (2.5 if early_ready else 0.0))
-                + (5.0 if d_ok else (2.5 if early_ready else 0.0))
-                + (5.0 if h4_ok else (2.5 if early_ready else 0.0))
-                + (2.5 if h1_ok else (-2.0 if h1_opposed else 1.0))
-                + (1.5 if m15_ok else (-3.0 if m15_counter_rebound else 0.0))
-            )
-            core_trend_ok = ((w_ok and (d_ok or h4_ok)) or (early_ready and (d_ok or h4_ok or h1_ok))) and not h1_opposed
         else:
             w_ok = tf_1w["bias"] in ("BEARISH", "WEAKENING")
             d_ok = tf_1d["bias"] in ("BEARISH", "WEAKENING")
@@ -591,15 +633,15 @@ class StrategyEngine:
             h1_opposed = tf_1h["bias"] in ("BULLISH", "IMPROVING")
             m15_ok = tf_15m["bias"] in ("BEARISH", "WEAKENING", "NEUTRAL")
             m15_counter_rebound = tf_15m["bias"] in ("BULLISH", "IMPROVING")
-            mtf_pts = (
-                (6.0 if w_ok else (2.5 if early_ready else 0.0))
-                + (5.0 if d_ok else (2.5 if early_ready else 0.0))
-                + (5.0 if h4_ok else (2.5 if early_ready else 0.0))
-                + (2.5 if h1_ok else (-2.0 if h1_opposed else 1.0))
-                + (1.5 if m15_ok else (-3.0 if m15_counter_rebound else 0.0))
-            )
-            core_trend_ok = ((w_ok and (d_ok or h4_ok)) or (early_ready and (d_ok or h4_ok or h1_ok))) and not h1_opposed
 
+        mtf_pts = (
+            (6.0 if w_ok else (2.5 if early_ready else 0.0))
+            + (5.0 if d_ok else (2.5 if early_ready else 0.0))
+            + (5.0 if h4_ok else (2.5 if early_ready else 0.0))
+            + (2.5 if h1_ok else (-2.0 if h1_opposed else 1.0))
+            + (1.5 if m15_ok else (-3.0 if m15_counter_rebound else 0.0))
+        )
+        core_trend_ok = ((w_ok and (d_ok or h4_ok)) or (early_ready and (d_ok or h4_ok or h1_ok))) and not h1_opposed
         mtf_pts = max(0.0, min(20.0, mtf_pts))
 
         # 2. Donchian Combo Breakout & Retest (20 pts)
@@ -705,22 +747,36 @@ class StrategyEngine:
             rs_pts = min(10.0, rs_pts + 1.5)
         rs_pts = max(0.0, min(10.0, round(rs_pts, 1)))
 
-        # 7. Market Structure / SMC (10 pts)
-        smc_pts = 2.5
+        # 7. Market Structure / SMC + FVG + OB (10 pts)
+        smc_pts = 2.0
+        has_fvg = False
+        has_ob = False
         if direction == "LONG":
             if smc_info["structure"] == "BULLISH_SMC":
-                smc_pts += 4.0
+                smc_pts += 3.5
             if smc_info["bos_bull"] or smc_info["choch_bull"]:
-                smc_pts += 2.5
+                smc_pts += 2.0
             if smc_info["sweep_low"]:
                 smc_pts += 1.0
+            if smc_info.get("bull_fvg_zone") is not None:
+                has_fvg = True
+                smc_pts += 0.75
+            if smc_info.get("bull_ob_zone") is not None:
+                has_ob = True
+                smc_pts += 0.75
         else:
             if smc_info["structure"] == "BEARISH_SMC":
-                smc_pts += 4.0
+                smc_pts += 3.5
             if smc_info["bos_bear"] or smc_info["choch_bear"]:
-                smc_pts += 2.5
+                smc_pts += 2.0
             if smc_info["sweep_high"]:
                 smc_pts += 1.0
+            if smc_info.get("bear_fvg_zone") is not None:
+                has_fvg = True
+                smc_pts += 0.75
+            if smc_info.get("bear_ob_zone") is not None:
+                has_ob = True
+                smc_pts += 0.75
         smc_pts = min(10.0, round(smc_pts, 2))
 
         total_score = int(round(mtf_pts + dc_pts + ts_pts + vol_pts + adx_pts + rs_pts + smc_pts))
@@ -745,6 +801,8 @@ class StrategyEngine:
         hard_block = len(block_reasons) > 0
         if early_ready and not hard_block:
             mode = "EARLY_BREAKOUT"
+        elif retest_ok and (has_fvg or has_ob):
+            mode = "SMC_FVG_RETEST"
         elif retest_ok:
             mode = "BREAKOUT_RETEST"
         elif dc_hits >= 2:
@@ -818,6 +876,7 @@ class StrategyEngine:
 
         adx_info = self.calculate_adx(primary_df, 14)
         vol_info = self.calculate_obv_and_vwap(primary_df)
+        donchian = self.calculate_donchian(primary_df, lengths=(20, 40, 55, 100))
         tsmom_info = self.calculate_ts_momentum(df_1d if len(df_1d) >= 6 else primary_df)
         rs_df = df_1d if len(df_1d) >= 6 else primary_df
         rs_info = self.calculate_relative_strength(
@@ -837,11 +896,7 @@ class StrategyEngine:
             atr_pct,
         )
 
-        if ohlcv_weekly:
-            tf_1w = self._tf_trend_state(ohlcv_weekly, "1W")
-        else:
-            tf_1w = self._tf_trend_state(ohlcv_daily, "1W")
-
+        tf_1w = self._tf_trend_state(ohlcv_weekly if ohlcv_weekly else ohlcv_daily, "1W")
         tf_1d = self._tf_trend_state(ohlcv_daily, "1D")
         tf_4h = self._tf_trend_state(ohlcv_4h if ohlcv_4h else ohlcv_daily, "4H")
         tf_1h = self._tf_trend_state(ohlcv_1h if ohlcv_1h else (ohlcv_4h or ohlcv_daily), "1H")
@@ -851,11 +906,13 @@ class StrategyEngine:
             "LONG",
             tf_1w, tf_1d, tf_4h, tf_1h, tf_15m,
             primary_df, df_1h, df_15m, atr_val, adx_info, vol_info, tsmom_info, rs_info, smc_info, regime,
+            donchian=donchian,
         )
         short_eval = self._score_direction(
             "SHORT",
             tf_1w, tf_1d, tf_4h, tf_1h, tf_15m,
             primary_df, df_1h, df_15m, atr_val, adx_info, vol_info, tsmom_info, rs_info, smc_info, regime,
+            donchian=donchian,
         )
 
         best_dir = "LONG" if long_eval["score"] >= short_eval["score"] else "SHORT"
@@ -889,6 +946,7 @@ class StrategyEngine:
             support=smc_info["support"],
             resistance=smc_info["resistance"],
             regime=regime,
+            smc_info=smc_info,
         )
 
         details = {
@@ -945,7 +1003,7 @@ class StrategyEngine:
             }
 
         bd = best_eval["breakdown"]
-        tag_mode = "EARLY_BREAKOUT" if best_eval["entry_mode"] == "EARLY_BREAKOUT" else "INSTITUTIONAL"
+        tag_mode = "EARLY_BREAKOUT" if best_eval["entry_mode"] == "EARLY_BREAKOUT" else best_eval["entry_mode"]
         reason_txt = (
             f"{tag_mode} {best_dir} [{quality}] in {regime} | "
             f"MTF:{bd['mtf']}/20, DC:{bd['donchian']}/20, TSMOM:{bd['tsmom']}/15, "
@@ -996,6 +1054,7 @@ class StrategyEngine:
         candles_15m=None,
     ):
         side = str(direction or "LONG").upper()
+        ep = float(entry_price or 0.0)
         cp = float(current_price or 0.0)
         sl = float(stop_loss or 0.0)
         tps = list(take_profits or [])
@@ -1006,23 +1065,25 @@ class StrategyEngine:
         if cp <= 0:
             return {"action": "HOLD", "message": "⏳ بانتظار تحديث السعر."}
 
+        be_sl = ep if ep > 0 else sl
+
         if side == "LONG":
             if sl > 0 and cp <= sl:
-                return {"action": "STOP_HIT", "message": "🛑 تم ضرب وقف الخسارة وإغلاق متابعة الصفقة."}
+                return {"action": "STOP_HIT", "new_stop_loss": sl, "message": "🛑 تم ضرب وقف الخسارة وإغلاق متابعة الصفقة."}
             if tp3 > 0 and cp >= tp3:
-                return {"action": "TP3_REACHED", "message": "🥉 تم تحقيق الهدف الثالث (TP3) بالكامل."}
+                return {"action": "TP3_REACHED", "new_stop_loss": tp2 if tp2 > 0 else be_sl, "message": "🥉 تم تحقيق الهدف الثالث (TP3) بالكامل."}
             if tp2 > 0 and cp >= tp2:
-                return {"action": "TP2_REACHED", "message": "🥈 تم تحقيق الهدف الثاني (TP2) وتفعيل تتبع الوقف."}
+                return {"action": "TP2_REACHED", "new_stop_loss": tp1 if tp1 > 0 else be_sl, "message": "🥈 تم تحقيق الهدف الثاني (TP2) وتفعيل تتبع الوقف."}
             if tp1 > 0 and cp >= tp1:
-                return {"action": "TP1_REACHED", "message": "🥇 تم تحقيق الهدف الأول (TP1) ونقل الوقف إلى نقطة الدخول (Breakeven)."}
+                return {"action": "TP1_REACHED", "move_to_breakeven": True, "new_stop_loss": be_sl, "message": "🥇 تم تحقيق الهدف الأول (TP1) ونقل الوقف إلى نقطة الدخول (Breakeven)."}
         else:
             if sl > 0 and cp >= sl:
-                return {"action": "STOP_HIT", "message": "🛑 تم ضرب وقف الخسارة وإغلاق متابعة الصفقة."}
+                return {"action": "STOP_HIT", "new_stop_loss": sl, "message": "🛑 تم ضرب وقف الخسارة وإغلاق متابعة الصفقة."}
             if tp3 > 0 and cp <= tp3:
-                return {"action": "TP3_REACHED", "message": "🥉 تم تحقيق الهدف الثالث (TP3) بالكامل."}
+                return {"action": "TP3_REACHED", "new_stop_loss": tp2 if tp2 > 0 else be_sl, "message": "🥉 تم تحقيق الهدف الثالث (TP3) بالكامل."}
             if tp2 > 0 and cp <= tp2:
-                return {"action": "TP2_REACHED", "message": "🥈 تم تحقيق الهدف الثاني (TP2) وتفعيل تتبع الوقف."}
+                return {"action": "TP2_REACHED", "new_stop_loss": tp1 if tp1 > 0 else be_sl, "message": "🥈 تم تحقيق الهدف الثاني (TP2) وتفعيل تتبع الوقف."}
             if tp1 > 0 and cp <= tp1:
-                return {"action": "TP1_REACHED", "message": "🥇 تم تحقيق الهدف الأول (TP1) ونقل الوقف إلى نقطة الدخول (Breakeven)."}
+                return {"action": "TP1_REACHED", "move_to_breakeven": True, "new_stop_loss": be_sl, "message": "🥇 تم تحقيق الهدف الأول (TP1) ونقل الوقف إلى نقطة الدخول (Breakeven)."}
 
-        return {"action": "HOLD", "message": "⏳ الصفقة قيد المتابعة."}
+        return {"action": "HOLD", "new_stop_loss": sl, "message": "⏳ الصفقة قيد المتابعة."}
