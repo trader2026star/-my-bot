@@ -525,4 +525,506 @@ class StrategyEngine:
         risk_pct = round((risk_per_unit / max(entry_ref, 1e-9)) * 100.0, 2)
         risk_amount_usd = self.capital * (eff_risk_pct / 100.0)
         units = risk_amount_usd / max(risk_per_unit, 1e-9)
-        pos_units_str = f"{units:.4f}" if units < 10 else f
+        pos_units_str = f"{units:.4f}" if units < 10 else f"{units:.2f}"
+
+        return {
+            "entry_low": round(e_low, 8),
+            "entry_high": round(e_high, 8),
+            "entry_price": round(entry_ref, 8),
+            "stop_loss": round(sl, 8),
+            "stop_loss_far": round(max(far_sl, 0.0), 8),
+            "take_profits": [round(max(tp1, 0.0), 8), round(max(tp2, 0.0), 8), round(max(tp3, 0.0), 8)],
+            "risk_pct": risk_pct,
+            "effective_risk_budget_pct": eff_risk_pct,
+            "position_size_units": pos_units_str,
+        }
+
+    def _score_direction(
+        self,
+        direction,
+        tf_1w,
+        tf_1d,
+        tf_4h,
+        tf_1h,
+        tf_15m,
+        df_4h,
+        df_1h,
+        df_15m,
+        atr_val,
+        adx_info,
+        vol_info,
+        tsmom_info,
+        rs_info,
+        smc_info,
+        regime,
+    ):
+        last_close = float(df_4h["close"].iloc[-1])
+        donchian = self.calculate_donchian(df_4h, lengths=(20, 40, 55, 100))
+        early_ready, early_bonus = self._detect_early_breakout(
+            direction, df_4h, df_1h, df_15m, vol_info, smc_info, regime
+        )
+
+        # 1. Multi-timeframe trend (20 pts) + 1H/15M execution alignment
+        if direction == "LONG":
+            w_ok = tf_1w["bias"] in ("BULLISH", "IMPROVING")
+            d_ok = tf_1d["bias"] in ("BULLISH", "IMPROVING")
+            h4_ok = tf_4h["bias"] in ("BULLISH", "IMPROVING")
+            h1_ok = tf_1h["bias"] in ("BULLISH", "IMPROVING")
+            h1_opposed = tf_1h["bias"] in ("BEARISH", "WEAKENING")
+            m15_ok = tf_15m["bias"] in ("BULLISH", "IMPROVING", "NEUTRAL")
+            m15_counter_rebound = tf_15m["bias"] in ("BEARISH", "WEAKENING")
+            mtf_pts = (
+                (6.0 if w_ok else (2.5 if early_ready else 0.0))
+                + (5.0 if d_ok else (2.5 if early_ready else 0.0))
+                + (5.0 if h4_ok else (2.5 if early_ready else 0.0))
+                + (2.5 if h1_ok else (-2.0 if h1_opposed else 1.0))
+                + (1.5 if m15_ok else (-3.0 if m15_counter_rebound else 0.0))
+            )
+            core_trend_ok = ((w_ok and (d_ok or h4_ok)) or (early_ready and (d_ok or h4_ok or h1_ok))) and not h1_opposed
+        else:
+            w_ok = tf_1w["bias"] in ("BEARISH", "WEAKENING")
+            d_ok = tf_1d["bias"] in ("BEARISH", "WEAKENING")
+            h4_ok = tf_4h["bias"] in ("BEARISH", "WEAKENING")
+            h1_ok = tf_1h["bias"] in ("BEARISH", "WEAKENING")
+            h1_opposed = tf_1h["bias"] in ("BULLISH", "IMPROVING")
+            m15_ok = tf_15m["bias"] in ("BEARISH", "WEAKENING", "NEUTRAL")
+            m15_counter_rebound = tf_15m["bias"] in ("BULLISH", "IMPROVING")
+            mtf_pts = (
+                (6.0 if w_ok else (2.5 if early_ready else 0.0))
+                + (5.0 if d_ok else (2.5 if early_ready else 0.0))
+                + (5.0 if h4_ok else (2.5 if early_ready else 0.0))
+                + (2.5 if h1_ok else (-2.0 if h1_opposed else 1.0))
+                + (1.5 if m15_ok else (-3.0 if m15_counter_rebound else 0.0))
+            )
+            core_trend_ok = ((w_ok and (d_ok or h4_ok)) or (early_ready and (d_ok or h4_ok or h1_ok))) and not h1_opposed
+
+        mtf_pts = max(0.0, min(20.0, mtf_pts))
+
+        # 2. Donchian Combo Breakout & Retest (20 pts)
+        dc_hits = 0
+        for length in (20, 40, 55, 100):
+            ch = donchian[length]
+            if direction == "LONG":
+                if last_close > ch["upper"] or (last_close >= ch["mid"] and tf_4h["bias"] in ("BULLISH", "IMPROVING")):
+                    dc_hits += 1
+            else:
+                if last_close < ch["lower"] or (last_close <= ch["mid"] and tf_4h["bias"] in ("BEARISH", "WEAKENING")):
+                    dc_hits += 1
+
+        ref_level = donchian[20]["upper"] if direction == "LONG" else donchian[20]["lower"]
+        dist_atr = abs(last_close - ref_level) / max(atr_val, 1e-9)
+        max_atr_dist = 2.8 if early_ready else 2.2
+        anti_chase_ok = dist_atr <= max_atr_dist
+
+        retest_ok = False
+        if df_1h is not None and len(df_1h) >= 4 and ref_level > 0:
+            lows_1h = df_1h["low"].tail(4)
+            highs_1h = df_1h["high"].tail(4)
+            c_1h = float(df_1h["close"].iloc[-1])
+            if direction == "LONG":
+                retest_ok = (float(lows_1h.min()) <= ref_level * 1.008) and (c_1h >= ref_level * 0.995)
+            else:
+                retest_ok = (float(highs_1h.max()) >= ref_level * 0.992) and (c_1h <= ref_level * 1.005)
+
+        dc_pts = min(
+            20.0,
+            dc_hits * 3.5
+            + (4.0 if retest_ok else 1.5)
+            + (2.0 if anti_chase_ok else -4.0)
+            + (early_bonus if early_ready and anti_chase_ok else 0.0),
+        )
+        dc_pts = max(0.0, dc_pts)
+
+        # 3. Time Series Momentum (15 pts)
+        ts_raw = tsmom_info["score_long"] if direction == "LONG" else tsmom_info["score_short"]
+        ts_pts = round(max(0.0, min(15.0, ts_raw * 15.0 + (2.0 if early_ready else 0.0))), 2)
+
+        # 4. Volume Expansion & Liquidity (15 pts)
+        rvol = float(vol_info.get("rvol_20") or 1.0)
+        obv_t = vol_info.get("obv_trend", "FLAT")
+        vwap = float(vol_info.get("vwap") or last_close)
+        vol_pts = 0.0
+        if rvol >= 1.35:
+            vol_pts += 7.0
+        elif rvol >= 1.05:
+            vol_pts += 4.5
+        elif rvol >= 0.75:
+            vol_pts += 2.5
+        else:
+            vol_pts += 0.5
+
+        obv_aligned = False
+        obv_opposed = False
+        if direction == "LONG":
+            if obv_t == "RISING":
+                vol_pts += 4.5
+                obv_aligned = True
+            elif obv_t == "FALLING":
+                obv_opposed = True
+                vol_pts -= 2.0
+            else:
+                vol_pts += 1.5
+            if last_close >= vwap * 0.995:
+                vol_pts += 3.5
+        else:
+            if obv_t == "FALLING":
+                vol_pts += 4.5
+                obv_aligned = True
+            elif obv_t == "RISING":
+                obv_opposed = True
+                vol_pts -= 2.0
+            else:
+                vol_pts += 1.5
+            if last_close <= vwap * 1.005:
+                vol_pts += 3.5
+        vol_pts = max(0.0, min(15.0, round(vol_pts, 2)))
+
+        # 5. ADX & Trend Strength (10 pts)
+        adx_v = float(adx_info["adx"].iloc[-1])
+        p_di = float(adx_info["plus_di"].iloc[-1])
+        m_di = float(adx_info["minus_di"].iloc[-1])
+        adx_pts = 0.0
+        if adx_v >= 24.0:
+            adx_pts += 6.5
+        elif adx_v >= 18.0:
+            adx_pts += 4.5
+        else:
+            adx_pts += 3.0 if early_ready else 1.5
+
+        if direction == "LONG" and p_di > m_di:
+            adx_pts += 3.5
+        elif direction == "SHORT" and m_di > p_di:
+            adx_pts += 3.5
+        adx_pts = min(10.0, round(adx_pts, 2))
+
+        # 6. Relative Strength vs benchmark (10 pts)
+        rs_pts = float(rs_info["rs_long"] if direction == "LONG" else rs_info["rs_short"])
+        if early_ready and rs_pts < 5.5:
+            rs_pts = min(10.0, rs_pts + 1.5)
+        rs_pts = max(0.0, min(10.0, round(rs_pts, 1)))
+
+        # 7. Market Structure / SMC (10 pts)
+        smc_pts = 2.5
+        if direction == "LONG":
+            if smc_info["structure"] == "BULLISH_SMC":
+                smc_pts += 4.0
+            if smc_info["bos_bull"] or smc_info["choch_bull"]:
+                smc_pts += 2.5
+            if smc_info["sweep_low"]:
+                smc_pts += 1.0
+        else:
+            if smc_info["structure"] == "BEARISH_SMC":
+                smc_pts += 4.0
+            if smc_info["bos_bear"] or smc_info["choch_bear"]:
+                smc_pts += 2.5
+            if smc_info["sweep_high"]:
+                smc_pts += 1.0
+        smc_pts = min(10.0, round(smc_pts, 2))
+
+        total_score = int(round(mtf_pts + dc_pts + ts_pts + vol_pts + adx_pts + rs_pts + smc_pts))
+        total_score = max(0, min(100, total_score))
+
+        block_reasons = []
+        if not anti_chase_ok:
+            block_reasons.append("Anti-Chase extended")
+        if m15_counter_rebound:
+            block_reasons.append("15M counter-rebound active")
+        if h1_opposed and not early_ready:
+            block_reasons.append("1H trend opposed")
+        if not core_trend_ok and total_score < 85:
+            block_reasons.append("Core trend misalignment")
+        if obv_opposed and rvol < 0.85 and not early_ready:
+            block_reasons.append("Opposed OBV with weak RVOL")
+        if regime == "Sideways" and adx_v < 16.0 and not early_ready:
+            block_reasons.append("Sideways weak ADX")
+        if regime == "High Volatility" and (not obv_aligned) and rvol < 0.90:
+            block_reasons.append("High Volatility weak OBV/RVOL")
+
+        hard_block = len(block_reasons) > 0
+        if early_ready and not hard_block:
+            mode = "EARLY_BREAKOUT"
+        elif retest_ok:
+            mode = "BREAKOUT_RETEST"
+        elif dc_hits >= 2:
+            mode = "DONCHIAN_BREAKOUT"
+        else:
+            mode = "TREND_PULLBACK"
+
+        highlights = []
+        if total_score >= 80:
+            highlights.append("سكور مرتفع")
+        if early_ready:
+            highlights.append("انطلاق مبكر بحجم")
+        if obv_aligned and rvol >= 1.05:
+            highlights.append("سيولة وOBV داعمان")
+        if d_ok and h4_ok:
+            highlights.append("توافق يومي و4 ساعات")
+        if not highlights:
+            highlights.append("إعداد مكتمل الشروط")
+
+        return {
+            "score": total_score,
+            "hard_block": hard_block,
+            "block_reason": " | ".join(block_reasons),
+            "anti_chase_ok": anti_chase_ok,
+            "retest_ok": retest_ok,
+            "early_ready": early_ready,
+            "obv_aligned": obv_aligned,
+            "obv_opposed": obv_opposed,
+            "rvol": rvol,
+            "highlight_note": " + ".join(highlights[:3]),
+            "entry_mode": mode,
+            "dc_hits": dc_hits,
+            "adx": round(adx_v, 1),
+            "breakdown": {
+                "mtf": round(mtf_pts, 1),
+                "donchian": round(dc_pts, 1),
+                "tsmom": ts_pts,
+                "volume": vol_pts,
+                "adx": adx_pts,
+                "rs": round(rs_pts, 1),
+                "smc": smc_pts,
+            },
+        }
+
+    def analyze_multi_timeframe(
+        self,
+        ohlcv_daily,
+        ohlcv_4h=None,
+        ohlcv_1h=None,
+        ohlcv_15m=None,
+        ohlcv_weekly=None,
+        asset_type="crypto",
+        btc_bullish=True,
+        btc_closes=None,
+    ):
+        df_1d = self._closed_df(self.prepare_dataframe(ohlcv_daily))
+        df_4h = self._closed_df(self.prepare_dataframe(ohlcv_4h)) if ohlcv_4h else df_1d
+        df_1h = self._closed_df(self.prepare_dataframe(ohlcv_1h)) if ohlcv_1h else df_4h
+        df_15m = self._closed_df(self.prepare_dataframe(ohlcv_15m)) if ohlcv_15m else df_1h
+
+        primary_df = df_4h if (df_4h is not None and len(df_4h) >= 8) else df_1d
+        if primary_df is None or len(primary_df) < 5:
+            return None, 0.0, {
+                "direction": "WAIT",
+                "score": 0,
+                "reason": "WAIT — NO TRADE (بيانات غير كافية)",
+                "details": {"risk_pct": 0.0, "diagnostics": {"LONG": {}}},
+            }
+
+        current_price = float(primary_df["close"].iloc[-1])
+        atr_series = self.calculate_atr(primary_df, 14)
+        atr_val = float(atr_series.iloc[-1] or (current_price * 0.01))
+        atr_pct = (atr_val / max(current_price, 1e-9)) * 100.0
+
+        adx_info = self.calculate_adx(primary_df, 14)
+        vol_info = self.calculate_obv_and_vwap(primary_df)
+        tsmom_info = self.calculate_ts_momentum(df_1d if len(df_1d) >= 6 else primary_df)
+        rs_df = df_1d if len(df_1d) >= 6 else primary_df
+        rs_info = self.calculate_relative_strength(
+            rs_df,
+            df_4h_asset=df_4h,
+            benchmark_closes=btc_closes,
+            btc_bullish=btc_bullish,
+            asset_type=asset_type,
+        )
+        smc_info = self.analyze_market_structure_smc(primary_df, atr_val=atr_val)
+
+        regime = self.detect_market_regime(
+            primary_df,
+            float(adx_info["adx"].iloc[-1]),
+            float(adx_info["plus_di"].iloc[-1]),
+            float(adx_info["minus_di"].iloc[-1]),
+            atr_pct,
+        )
+
+        if ohlcv_weekly:
+            tf_1w = self._tf_trend_state(ohlcv_weekly, "1W")
+        else:
+            tf_1w = self._tf_trend_state(ohlcv_daily, "1W")
+
+        tf_1d = self._tf_trend_state(ohlcv_daily, "1D")
+        tf_4h = self._tf_trend_state(ohlcv_4h if ohlcv_4h else ohlcv_daily, "4H")
+        tf_1h = self._tf_trend_state(ohlcv_1h if ohlcv_1h else (ohlcv_4h or ohlcv_daily), "1H")
+        tf_15m = self._tf_trend_state(ohlcv_15m if ohlcv_15m else (ohlcv_1h or ohlcv_4h or ohlcv_daily), "15M")
+
+        long_eval = self._score_direction(
+            "LONG",
+            tf_1w, tf_1d, tf_4h, tf_1h, tf_15m,
+            primary_df, df_1h, df_15m, atr_val, adx_info, vol_info, tsmom_info, rs_info, smc_info, regime,
+        )
+        short_eval = self._score_direction(
+            "SHORT",
+            tf_1w, tf_1d, tf_4h, tf_1h, tf_15m,
+            primary_df, df_1h, df_15m, atr_val, adx_info, vol_info, tsmom_info, rs_info, smc_info, regime,
+        )
+
+        best_dir = "LONG" if long_eval["score"] >= short_eval["score"] else "SHORT"
+        best_eval = long_eval if best_dir == "LONG" else short_eval
+        best_score = best_eval["score"]
+
+        if best_score >= 85:
+            quality = "VERY_STRONG"
+        elif best_score >= 80:
+            quality = "STRONG"
+        elif best_score >= 70:
+            quality = "WATCH_CONFIRMED"
+        else:
+            quality = "NO_TRADE"
+
+        vol_label = f"RVOL {vol_info['rvol_20']}x | OBV {vol_info['obv_trend']}"
+        rs_summary = f"RSvsBTC:{rs_info['spread_pct']:+.1f}%"
+        diagnostics = {
+            "LONG": {
+                "1m": f"Regime: {regime} | ADX: {best_eval['adx']}",
+                "1w": f"{tf_1w['text']} | {tf_1d['text']} | {tf_4h['text']}",
+                "1d": f"{vol_label} | {tsmom_info['summary']} | {rs_summary}",
+                "15m": f"{tf_1h['text']} | {tf_15m['text']} | Mode: {best_eval['entry_mode']}",
+            }
+        }
+
+        rm = self.calculate_risk_management(
+            direction=best_dir,
+            current_price=current_price,
+            atr_val=atr_val,
+            support=smc_info["support"],
+            resistance=smc_info["resistance"],
+            regime=regime,
+        )
+
+        details = {
+            "risk_pct": rm["risk_pct"],
+            "effective_risk_budget_pct": rm["effective_risk_budget_pct"],
+            "position_size_units": rm["position_size_units"],
+            "stop_loss_far": rm["stop_loss_far"],
+            "quality": quality,
+            "regime": regime,
+            "tf_1d": tf_1d["text"],
+            "tf_4h": tf_4h["text"],
+            "tf_1h": tf_1h["text"],
+            "tf_15m": tf_15m["text"],
+            "entry_mode": best_eval["entry_mode"],
+            "volume_label": vol_label,
+            "rvol": vol_info["rvol_20"],
+            "obv_aligned": best_eval["obv_aligned"],
+            "obv_opposed": best_eval["obv_opposed"],
+            "early_ready": best_eval["early_ready"],
+            "highlight_note": best_eval["highlight_note"],
+            "rs_spread_pct": rs_info["spread_pct"],
+            "demand_candle": f"DC({best_eval['dc_hits']}/4) | SMC:{smc_info['structure']}",
+            "liquidity_pool": smc_info["resistance"] if best_dir == "LONG" else smc_info["support"],
+            "support": smc_info["support"],
+            "resistance": smc_info["resistance"],
+            "supply_pool": rm["take_profits"][1],
+            "best_candidate": f"{best_dir}-INST-V1.3 ({best_score}/100)",
+            "breakdown": best_eval["breakdown"],
+            "diagnostics": diagnostics,
+        }
+
+        eligible = (
+            best_score >= self.min_score
+            and not best_eval["hard_block"]
+            and rm["risk_pct"] > 0
+            and rm["risk_pct"] <= 12.0
+        )
+
+        if not eligible:
+            if best_eval["hard_block"]:
+                reason_note = best_eval["block_reason"] or "Filter guard active"
+            elif best_score < self.min_score:
+                reason_note = f"Score {best_score}/100 below threshold {self.min_score}"
+            else:
+                reason_note = f"Risk {rm['risk_pct']}% outside allowed range"
+            return None, current_price, {
+                "direction": "WAIT",
+                "score": best_score,
+                "entry_low": rm["entry_low"],
+                "entry_high": rm["entry_high"],
+                "stop_loss": rm["stop_loss"],
+                "take_profits": rm["take_profits"],
+                "reason": f"WAIT — NO TRADE ({reason_note} | {regime})",
+                "details": details,
+            }
+
+        bd = best_eval["breakdown"]
+        tag_mode = "EARLY_BREAKOUT" if best_eval["entry_mode"] == "EARLY_BREAKOUT" else "INSTITUTIONAL"
+        reason_txt = (
+            f"{tag_mode} {best_dir} [{quality}] in {regime} | "
+            f"MTF:{bd['mtf']}/20, DC:{bd['donchian']}/20, TSMOM:{bd['tsmom']}/15, "
+            f"Vol:{bd['volume']}/15, ADX:{bd['adx']}/10, RS:{bd['rs']}/10, SMC:{bd['smc']}/10"
+        )
+
+        signal = {
+            "signal_id": uuid.uuid4().hex[:16],
+            "direction": best_dir,
+            "score": best_score,
+            "entry_low": rm["entry_low"],
+            "entry_high": rm["entry_high"],
+            "entry_price": rm["entry_price"],
+            "stop_loss": rm["stop_loss"],
+            "take_profits": rm["take_profits"],
+            "reason": reason_txt,
+            "details": details,
+        }
+        return best_dir, current_price, signal
+
+    def analyze_market_structure(
+        self,
+        ohlcv_daily,
+        ohlcv_4h=None,
+        ohlcv_1h=None,
+        asset_type="crypto",
+        ohlcv_15m=None,
+        btc_bullish=True,
+        btc_closes=None,
+    ):
+        return self.analyze_multi_timeframe(
+            ohlcv_daily=ohlcv_daily,
+            ohlcv_4h=ohlcv_4h,
+            ohlcv_1h=ohlcv_1h,
+            ohlcv_15m=ohlcv_15m,
+            asset_type=asset_type,
+            btc_bullish=btc_bullish,
+            btc_closes=btc_closes,
+        )
+
+    def evaluate_open_position(
+        self,
+        direction,
+        entry_price,
+        stop_loss,
+        take_profits,
+        current_price,
+        candles_15m=None,
+    ):
+        side = str(direction or "LONG").upper()
+        cp = float(current_price or 0.0)
+        sl = float(stop_loss or 0.0)
+        tps = list(take_profits or [])
+        while len(tps) < 3:
+            tps.append(0.0)
+        tp1, tp2, tp3 = float(tps[0] or 0.0), float(tps[1] or 0.0), float(tps[2] or 0.0)
+
+        if cp <= 0:
+            return {"action": "HOLD", "message": "⏳ بانتظار تحديث السعر."}
+
+        if side == "LONG":
+            if sl > 0 and cp <= sl:
+                return {"action": "STOP_HIT", "message": "🛑 تم ضرب وقف الخسارة وإغلاق متابعة الصفقة."}
+            if tp3 > 0 and cp >= tp3:
+                return {"action": "TP3_REACHED", "message": "🥉 تم تحقيق الهدف الثالث (TP3) بالكامل."}
+            if tp2 > 0 and cp >= tp2:
+                return {"action": "TP2_REACHED", "message": "🥈 تم تحقيق الهدف الثاني (TP2) وتفعيل تتبع الوقف."}
+            if tp1 > 0 and cp >= tp1:
+                return {"action": "TP1_REACHED", "message": "🥇 تم تحقيق الهدف الأول (TP1) ونقل الوقف إلى نقطة الدخول (Breakeven)."}
+        else:
+            if sl > 0 and cp >= sl:
+                return {"action": "STOP_HIT", "message": "🛑 تم ضرب وقف الخسارة وإغلاق متابعة الصفقة."}
+            if tp3 > 0 and cp <= tp3:
+                return {"action": "TP3_REACHED", "message": "🥉 تم تحقيق الهدف الثالث (TP3) بالكامل."}
+            if tp2 > 0 and cp <= tp2:
+                return {"action": "TP2_REACHED", "message": "🥈 تم تحقيق الهدف الثاني (TP2) وتفعيل تتبع الوقف."}
+            if tp1 > 0 and cp <= tp1:
+                return {"action": "TP1_REACHED", "message": "🥇 تم تحقيق الهدف الأول (TP1) ونقل الوقف إلى نقطة الدخول (Breakeven)."}
+
+        return {"action": "HOLD", "message": "⏳ الصفقة قيد المتابعة."}
