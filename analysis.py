@@ -4,9 +4,17 @@ import pandas as pd
 
 
 class StrategyEngine:
-    """Institutional Trend & Momentum System (V1.2 + Refined SMC/RS/MTF/Early Breakout) — Signal-Only Engine."""
+    """Institutional Trend & Momentum System (V1.3 + Selective Early Breakout) — Signal-Only Engine."""
 
-    def __init__(self, capital=10000.0, risk_per_trade=0.01, min_score=70, max_stop_pct=5.5):
+    def __init__(
+        self,
+        capital=10000.0,
+        risk_per_trade=0.01,
+        min_score=70,
+        max_stop_pct=5.5,
+        auto_min_score=78,
+        max_auto_risk_pct=6.0,
+    ):
         self.capital = float(capital) if capital and float(capital) > 0 else 10000.0
         risk_val = float(risk_per_trade) if risk_per_trade else 0.01
         if risk_val > 0.02:
@@ -16,6 +24,10 @@ class StrategyEngine:
         self.risk_per_trade = risk_val
         self.min_score = int(min_score) if min_score is not None else 70
         self.max_stop_pct = float(max_stop_pct) if max_stop_pct and float(max_stop_pct) > 1.0 else 5.5
+        self.auto_min_score = int(auto_min_score) if auto_min_score is not None else 78
+        self.max_auto_risk_pct = (
+            float(max_auto_risk_pct) if max_auto_risk_pct and float(max_auto_risk_pct) > 1.0 else 6.0
+        )
 
     def prepare_dataframe(self, ohlcv):
         cols = ["timestamp", "open", "high", "low", "close", "volume"]
@@ -738,6 +750,18 @@ class StrategyEngine:
         else:
             mode = "TREND_PULLBACK"
 
+        highlights = []
+        if total_score >= 80:
+            highlights.append("سكور مرتفع")
+        if early_ready:
+            highlights.append("انطلاق مبكر بحجم")
+        if obv_aligned and rvol >= 1.05:
+            highlights.append("سيولة وOBV داعمان")
+        if d_ok and h4_ok:
+            highlights.append("توافق يومي و4 ساعات")
+        if not highlights:
+            highlights.append("إعداد مكتمل الشروط")
+
         return {
             "score": total_score,
             "hard_block": hard_block,
@@ -745,6 +769,10 @@ class StrategyEngine:
             "anti_chase_ok": anti_chase_ok,
             "retest_ok": retest_ok,
             "early_ready": early_ready,
+            "obv_aligned": obv_aligned,
+            "obv_opposed": obv_opposed,
+            "rvol": rvol,
+            "highlight_note": " + ".join(highlights[:3]),
             "entry_mode": mode,
             "dc_hits": dc_hits,
             "adx": round(adx_v, 1),
@@ -878,13 +906,17 @@ class StrategyEngine:
             "entry_mode": best_eval["entry_mode"],
             "volume_label": vol_label,
             "rvol": vol_info["rvol_20"],
+            "obv_aligned": best_eval["obv_aligned"],
+            "obv_opposed": best_eval["obv_opposed"],
+            "early_ready": best_eval["early_ready"],
+            "highlight_note": best_eval["highlight_note"],
             "rs_spread_pct": rs_info["spread_pct"],
             "demand_candle": f"DC({best_eval['dc_hits']}/4) | SMC:{smc_info['structure']}",
             "liquidity_pool": smc_info["resistance"] if best_dir == "LONG" else smc_info["support"],
             "support": smc_info["support"],
             "resistance": smc_info["resistance"],
             "supply_pool": rm["take_profits"][1],
-            "best_candidate": f"{best_dir}-INST-V1.2 ({best_score}/100)",
+            "best_candidate": f"{best_dir}-INST-V1.3 ({best_score}/100)",
             "breakdown": best_eval["breakdown"],
             "diagnostics": diagnostics,
         }
