@@ -4,7 +4,7 @@ import pandas as pd
 
 
 class StrategyEngine:
-    """Institutional Trend & Momentum System (V1.3 + Selective Early Breakout) — Signal-Only Engine."""
+    """Institutional Trend & Momentum System (Stable V1.4 + Selective Early Breakout) — Signal-Only Engine."""
 
     def __init__(
         self,
@@ -12,8 +12,8 @@ class StrategyEngine:
         risk_per_trade=0.01,
         min_score=70,
         max_stop_pct=5.5,
-        auto_min_score=78,
-        max_auto_risk_pct=6.0,
+        auto_min_score=74,
+        max_auto_risk_pct=6.5,
     ):
         self.capital = float(capital) if capital and float(capital) > 0 else 10000.0
         risk_val = float(risk_per_trade) if risk_per_trade else 0.01
@@ -24,9 +24,9 @@ class StrategyEngine:
         self.risk_per_trade = risk_val
         self.min_score = int(min_score) if min_score is not None else 70
         self.max_stop_pct = float(max_stop_pct) if max_stop_pct and float(max_stop_pct) > 1.0 else 5.5
-        self.auto_min_score = int(auto_min_score) if auto_min_score is not None else 78
+        self.auto_min_score = int(auto_min_score) if auto_min_score is not None else 74
         self.max_auto_risk_pct = (
-            float(max_auto_risk_pct) if max_auto_risk_pct and float(max_auto_risk_pct) > 1.0 else 6.0
+            float(max_auto_risk_pct) if max_auto_risk_pct and float(max_auto_risk_pct) > 1.0 else 6.5
         )
 
     def prepare_dataframe(self, ohlcv):
@@ -43,6 +43,8 @@ class StrategyEngine:
                 df[c] = pd.to_numeric(df[c], errors="coerce")
             df["timestamp"] = pd.to_numeric(df["timestamp"], errors="coerce")
             df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+            if df.empty:
+                return pd.DataFrame(columns=cols)
             df["volume"] = df["volume"].fillna(1000.0)
             df.loc[df["volume"] <= 0, "volume"] = 1000.0
             df["high"] = np.maximum.reduce([df["high"].values, df["open"].values, df["close"].values])
@@ -60,12 +62,12 @@ class StrategyEngine:
         return df.copy().reset_index(drop=True)
 
     def calculate_ema(self, series, period):
-        s = pd.to_numeric(series, errors="coerce")
+        s = pd.to_numeric(series, errors="coerce").ffill().fillna(0.0)
         p = max(1, int(period))
         return s.ewm(span=p, adjust=False).mean()
 
     def calculate_sma(self, series, period):
-        s = pd.to_numeric(series, errors="coerce")
+        s = pd.to_numeric(series, errors="coerce").ffill().fillna(0.0)
         p = max(1, int(period))
         return s.rolling(window=p, min_periods=1).mean()
 
@@ -124,7 +126,7 @@ class StrategyEngine:
         out = {}
         if df is None or df.empty:
             for l in lengths:
-                out[l] = {"upper": 0.0, "lower": 0.0, "mid": 0.0}
+                out[int(l)] = {"upper": 0.0, "lower": 0.0, "mid": 0.0}
             return out
         for l in lengths:
             w = max(2, min(int(l), len(df)))
@@ -750,18 +752,6 @@ class StrategyEngine:
         else:
             mode = "TREND_PULLBACK"
 
-        highlights = []
-        if total_score >= 80:
-            highlights.append("سكور مرتفع")
-        if early_ready:
-            highlights.append("انطلاق مبكر بحجم")
-        if obv_aligned and rvol >= 1.05:
-            highlights.append("سيولة وOBV داعمان")
-        if d_ok and h4_ok:
-            highlights.append("توافق يومي و4 ساعات")
-        if not highlights:
-            highlights.append("إعداد مكتمل الشروط")
-
         return {
             "score": total_score,
             "hard_block": hard_block,
@@ -772,7 +762,6 @@ class StrategyEngine:
             "obv_aligned": obv_aligned,
             "obv_opposed": obv_opposed,
             "rvol": rvol,
-            "highlight_note": " + ".join(highlights[:3]),
             "entry_mode": mode,
             "dc_hits": dc_hits,
             "adx": round(adx_v, 1),
@@ -813,8 +802,18 @@ class StrategyEngine:
             }
 
         current_price = float(primary_df["close"].iloc[-1])
+        if not np.isfinite(current_price) or current_price <= 0:
+            return None, 0.0, {
+                "direction": "WAIT",
+                "score": 0,
+                "reason": "WAIT — NO TRADE (سعر غير صالح)",
+                "details": {"risk_pct": 0.0, "diagnostics": {"LONG": {}}},
+            }
+
         atr_series = self.calculate_atr(primary_df, 14)
         atr_val = float(atr_series.iloc[-1] or (current_price * 0.01))
+        if not np.isfinite(atr_val) or atr_val <= 0:
+            atr_val = current_price * 0.01
         atr_pct = (atr_val / max(current_price, 1e-9)) * 100.0
 
         adx_info = self.calculate_adx(primary_df, 14)
@@ -909,14 +908,13 @@ class StrategyEngine:
             "obv_aligned": best_eval["obv_aligned"],
             "obv_opposed": best_eval["obv_opposed"],
             "early_ready": best_eval["early_ready"],
-            "highlight_note": best_eval["highlight_note"],
             "rs_spread_pct": rs_info["spread_pct"],
             "demand_candle": f"DC({best_eval['dc_hits']}/4) | SMC:{smc_info['structure']}",
             "liquidity_pool": smc_info["resistance"] if best_dir == "LONG" else smc_info["support"],
             "support": smc_info["support"],
             "resistance": smc_info["resistance"],
             "supply_pool": rm["take_profits"][1],
-            "best_candidate": f"{best_dir}-INST-V1.3 ({best_score}/100)",
+            "best_candidate": f"{best_dir}-INST-STABLE ({best_score}/100)",
             "breakdown": best_eval["breakdown"],
             "diagnostics": diagnostics,
         }
