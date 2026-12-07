@@ -60,6 +60,8 @@ _http_session.headers.update(
 
 BASE_MIN_SCORE = int(os.environ.get("MIN_SIGNAL_SCORE", "70"))
 MAX_ALLOWED_RISK_PCT = float(os.environ.get("MAX_RISK_PCT", "12.0"))
+AUTO_MIN_SCORE = int(os.environ.get("AUTO_MIN_SCORE", "78"))
+MAX_AUTO_RISK_PCT = float(os.environ.get("MAX_AUTO_RISK_PCT", "6.0"))
 ENABLE_NON_CRYPTO = os.environ.get("ENABLE_NON_CRYPTO", "false").strip().lower() in (
     "1",
     "true",
@@ -69,7 +71,11 @@ BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
 BOT_RISK_PER_TRADE = float(os.environ.get("BOT_RISK_PER_TRADE", "0.01"))
 
 engine = StrategyEngine(
-    capital=BOT_CAPITAL, risk_per_trade=BOT_RISK_PER_TRADE, min_score=BASE_MIN_SCORE
+    capital=BOT_CAPITAL,
+    risk_per_trade=BOT_RISK_PER_TRADE,
+    min_score=BASE_MIN_SCORE,
+    auto_min_score=AUTO_MIN_SCORE,
+    max_auto_risk_pct=MAX_AUTO_RISK_PCT,
 )
 
 db_lock = threading.RLock()
@@ -202,13 +208,22 @@ def _passes_strict_filters(direction, signal, details, manual=False):
         score = int(signal.get("score") or 0)
     except Exception:
         score = 0
-    if score < BASE_MIN_SCORE:
+    if score < AUTO_MIN_SCORE:
         return False
     try:
         risk_pct = float(details.get("risk_pct") or 0.0)
     except Exception:
         risk_pct = 999.0
-    if risk_pct <= 0 or risk_pct > MAX_ALLOWED_RISK_PCT:
+    if risk_pct <= 0 or risk_pct > min(MAX_ALLOWED_RISK_PCT, MAX_AUTO_RISK_PCT):
+        return False
+    rvol = float(details.get("rvol") or 0.0)
+    early_ready = bool(details.get("early_ready"))
+    obv_opposed = bool(details.get("obv_opposed"))
+    if obv_opposed and not early_ready:
+        return False
+    if early_ready and rvol < 1.30:
+        return False
+    if not early_ready and rvol < 0.85:
         return False
     return True
 
@@ -893,7 +908,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "🔥 CRYPTO INSTITUTIONAL + EARLY — V1.0"
+    title = "🔥 CRYPTO INSTITUTIONAL + EARLY — V1.3"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -977,7 +992,7 @@ def monitor_tracked_positions(chat_id=None):
 
             d = decimals_for(current_price)
             msg = (
-                "🔥 <b>متابعة صفقة — CRYPTO V1.0</b>\n"
+                "🔥 <b>متابعة صفقة — CRYPTO V1.3</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>العملة:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر الحالي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1140,12 +1155,13 @@ def analyze_symbol(
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🔥 <b>CRYPTO V1.0 — {dir_badge}</b>\n"
+                f"🔥 <b>CRYPTO V1.3 — {dir_badge}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>Asset:</b> <code>{resolved}</code>\n"
                 f"🏷️ <b>Market:</b> {market_tag} | 🏦 <b>Venue:</b> {venue_tag}\n"
                 f"💰 <b>Current Price:</b> <code>{format_num(price, d)}</code>\n"
                 f"⭐ <b>Score:</b> <code>{sig_score}/100</code> ({details.get('quality', 'STRONG')})\n"
+                f"✨ <b>لماذا تستحق الانتباه:</b> <code>{details.get('highlight_note', 'إعداد مكتمل الشروط')}</code>\n"
                 f"📈 <b>Regime:</b> <code>{details.get('regime', 'Sideways')}</code>\n"
                 f"<code>{details.get('tf_1d', 'N/A')}</code> | <code>{details.get('tf_4h', 'N/A')}</code> | "
                 f"<code>{details.get('tf_1h', 'N/A')}</code> | <code>{details.get('tf_15m', 'N/A')}</code>\n"
@@ -1187,7 +1203,7 @@ def analyze_symbol(
             )
             l_d = (details.get("diagnostics") or {}).get("LONG") or {}
             diag_text = (
-                f"• المرشح: {details.get('best_candidate', 'CRYPTO-EARLY')}\n"
+                f"• المرشح: {details.get('best_candidate', 'CRYPTO-V1.3')}\n"
                 f"• الحالة: {l_d.get('1m', 'N/A')}\n"
                 f"• الاتجاه: {l_d.get('1w', 'N/A')}\n"
                 f"• الحجم/الزخم: {l_d.get('1d', 'N/A')}\n"
@@ -1197,7 +1213,7 @@ def analyze_symbol(
                 f"⚪ <code>{resolved}</code>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                "📌 Crypto Institutional + Early Breakout V1.0 (Signal Only)\n"
+                "📌 Crypto Institutional + Early Breakout V1.3 (Signal Only)\n"
                 "يدمج Trend + Early Breakout + Donchian + MTF + TSMOM + Volume + ADX + RS + SMC.\n\n"
                 f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
                 chat_id,
@@ -1226,7 +1242,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if chat_id:
             tg_send(
-                "🔥 جارٍ فحص سوق العملات الرقمية (Crypto Institutional + Early V1.0)...\n"
+                "🔥 جارٍ فحص سوق العملات الرقمية (Crypto Institutional + Early V1.3)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1298,7 +1314,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "🔥 CRYPTO INSTITUTIONAL + EARLY — V1.0\n━━━━━━━━━━━━━━━━━━\n\n"
+    "🔥 CRYPTO INSTITUTIONAL + EARLY — V1.3\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 يدمج Trend + Early Breakout + Donchian + MTF + TSMOM + Volume + ADX + RS + SMC\n"
     "🧭 التركيز الحالي: سوق العملات الرقمية (Crypto)\n"
     "📌 أرسل BTC أو ETH أو SOL أو SUI أو أي عملة للفحص الفوري.\n"
@@ -1328,7 +1344,7 @@ def handle_update(data):
         elif cmd == "/health":
             tg_send(
                 "🟢 <b>BOT ONLINE</b>\n"
-                "الاستراتيجية: <code>CRYPTO_INSTITUTIONAL_EARLY_V1</code>\n"
+                "الاستراتيجية: <code>CRYPTO_INSTITUTIONAL_EARLY_V1_3</code>\n"
                 "السوق: <code>CRYPTO ONLY</code> | الاتجاهات: <code>LONG + SHORT</code>",
                 chat_id,
             )
@@ -1373,7 +1389,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "CRYPTO_INSTITUTIONAL_EARLY_V1",
+            "strategy": "CRYPTO_INSTITUTIONAL_EARLY_V1_3",
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
             "stats": stats_snap,
         }
@@ -1400,7 +1416,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with CRYPTO_INSTITUTIONAL_EARLY_V1.")
+    logger.info("Bot bootstrapped with CRYPTO_INSTITUTIONAL_EARLY_V1_3.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
