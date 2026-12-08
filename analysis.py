@@ -11,7 +11,7 @@ class StrategyEngine:
         capital=10000.0,
         risk_per_trade=0.01,
         min_score=70,
-        max_stop_pct=5.5,
+        max_stop_pct=4.5,
         auto_min_score=74,
         max_auto_risk_pct=6.5,
     ):
@@ -23,7 +23,7 @@ class StrategyEngine:
             risk_val = 0.005
         self.risk_per_trade = risk_val
         self.min_score = int(min_score) if min_score is not None else 70
-        self.max_stop_pct = float(max_stop_pct) if max_stop_pct and float(max_stop_pct) > 1.0 else 5.5
+        self.max_stop_pct = float(max_stop_pct) if max_stop_pct and float(max_stop_pct) > 1.0 else 4.5
         self.auto_min_score = int(auto_min_score) if auto_min_score is not None else 74
         self.max_auto_risk_pct = (
             float(max_auto_risk_pct) if max_auto_risk_pct and float(max_auto_risk_pct) > 1.0 else 6.5
@@ -288,6 +288,8 @@ class StrategyEngine:
                 "sweep_high": False,
                 "support": float(df["low"].min()) if df is not None and not df.empty else 0.0,
                 "resistance": float(df["high"].max()) if df is not None and not df.empty else 0.0,
+                "swing_low": float(df["low"].min()) if df is not None and not df.empty else 0.0,
+                "swing_high": float(df["high"].max()) if df is not None and not df.empty else 0.0,
                 "bull_ob_zone": None,
                 "bear_ob_zone": None,
                 "bull_fvg_zone": None,
@@ -316,6 +318,9 @@ class StrategyEngine:
         h2 = float(np.max(highs[-(sw_n // 2 + 1) : -1])) if sw_n >= 4 else prev_high
         l1 = float(np.min(lows[-(sw_n + 1) : -(sw_n // 2 + 1)])) if sw_n >= 4 else prev_low
         l2 = float(np.min(lows[-(sw_n // 2 + 1) : -1])) if sw_n >= 4 else prev_low
+
+        swing_low = min(prev_low, l2, last_low)
+        swing_high = max(prev_high, h2, last_high)
 
         hh_hl = (h2 > h1 + min_move * 0.5) and (l2 > l1 + min_move * 0.5)
         lh_ll = (h2 < h1 - min_move * 0.5) and (l2 < l1 - min_move * 0.5)
@@ -368,6 +373,8 @@ class StrategyEngine:
             "sweep_high": bool(sweep_high),
             "support": prev_low,
             "resistance": prev_high,
+            "swing_low": swing_low,
+            "swing_high": swing_high,
             "bull_ob_zone": bull_ob_zone,
             "bear_ob_zone": bear_ob_zone,
             "bull_fvg_zone": bull_fvg_zone,
@@ -478,8 +485,8 @@ class StrategyEngine:
 
     def _zone_entry_bounds(self, direction, price, atr, smc_info):
         """Refine entry band using relevant OB / FVG zone when close to current price."""
-        default_low = price - 0.18 * atr
-        default_high = price + 0.18 * atr
+        default_low = price - 0.22 * atr
+        default_high = price + 0.22 * atr
         if not smc_info:
             return default_low, default_high
 
@@ -488,13 +495,13 @@ class StrategyEngine:
             for z in (smc_info.get("bull_fvg_zone"), smc_info.get("bull_ob_zone")):
                 if z and len(z) == 2:
                     z_low, z_high = min(float(z[0]), float(z[1])), max(float(z[0]), float(z[1]))
-                    if z_high <= price * 1.01 and z_low >= price * 0.95:
+                    if z_high <= price * 1.015 and z_low >= price * 0.94:
                         zones.append((z_low, z_high))
         else:
             for z in (smc_info.get("bear_fvg_zone"), smc_info.get("bear_ob_zone")):
                 if z and len(z) == 2:
                     z_low, z_high = min(float(z[0]), float(z[1])), max(float(z[0]), float(z[1]))
-                    if z_low >= price * 0.99 and z_high <= price * 1.05:
+                    if z_low >= price * 0.985 and z_high <= price * 1.06:
                         zones.append((z_low, z_high))
 
         if not zones:
@@ -515,8 +522,9 @@ class StrategyEngine:
         entry_high=None,
         smc_info=None,
     ):
+        """Place stop loss behind structure/liquidity buffer to reduce premature stop-outs."""
         price = float(current_price)
-        atr = max(float(atr_val or 0.0), price * 0.003)
+        atr = max(float(atr_val or 0.0), price * 0.0035)
 
         if entry_low is None or entry_high is None:
             auto_low, auto_high = self._zone_entry_bounds(direction, price, atr, smc_info)
@@ -538,38 +546,46 @@ class StrategyEngine:
             eff_risk_pct = max(0.5, round(eff_risk_pct * 0.80, 2))
         eff_risk_pct = min(2.0, max(0.5, eff_risk_pct))
 
+        swing_low = float((smc_info or {}).get("swing_low") or 0.0)
+        swing_high = float((smc_info or {}).get("swing_high") or 0.0)
+        liquidity_buffer = 0.45 * atr if regime == "High Volatility" else 0.35 * atr
+
         if direction == "LONG":
-            struct_sl = float(support) - 0.25 * atr if support and float(support) < entry_ref else entry_ref - 1.3 * atr
-            atr_sl = entry_ref - 1.35 * atr
-            sl = max(struct_sl, atr_sl)
+            ref_low = min([v for v in (support, swing_low) if v and float(v) < entry_ref] or [entry_ref - 1.5 * atr])
+            struct_sl = float(ref_low) - liquidity_buffer
+            atr_sl = entry_ref - (1.65 * atr)
+            # Choose the safer (lower) stop between structural/liquidity buffer and ATR stop
+            sl = min(struct_sl, atr_sl)
             if sl >= entry_ref:
-                sl = entry_ref * 0.985
+                sl = entry_ref * 0.982
             if (entry_ref - sl) > max_stop_dist:
                 sl = entry_ref - max_stop_dist
-            risk_per_unit = max(entry_ref - sl, price * 0.002)
+            risk_per_unit = max(entry_ref - sl, price * 0.0025)
 
             tp1 = entry_ref + 1.5 * risk_per_unit
             tp2 = entry_ref + 2.5 * risk_per_unit
             if resistance and float(resistance) > tp1 * 1.03:
-                tp2 = min(float(resistance) * 0.995, entry_ref + 3.5 * risk_per_unit)
+                tp2 = min(float(resistance) * 0.994, entry_ref + 3.5 * risk_per_unit)
             tp3 = max(tp2 + 1.2 * risk_per_unit, entry_ref + 4.0 * risk_per_unit)
-            far_sl = min(sl - 0.65 * atr, float(support) - 0.75 * atr) if support else sl - 0.65 * atr
+            safe_sl = min(sl - 0.55 * atr, float(ref_low) - 0.80 * atr)
         else:
-            struct_sl = float(resistance) + 0.25 * atr if resistance and float(resistance) > entry_ref else entry_ref + 1.3 * atr
-            atr_sl = entry_ref + 1.35 * atr
-            sl = min(struct_sl, atr_sl)
+            ref_high = max([v for v in (resistance, swing_high) if v and float(v) > entry_ref] or [entry_ref + 1.5 * atr])
+            struct_sl = float(ref_high) + liquidity_buffer
+            atr_sl = entry_ref + (1.65 * atr)
+            # Choose the safer (higher) stop between structural/liquidity buffer and ATR stop
+            sl = max(struct_sl, atr_sl)
             if sl <= entry_ref:
-                sl = entry_ref * 1.015
+                sl = entry_ref * 1.018
             if (sl - entry_ref) > max_stop_dist:
                 sl = entry_ref + max_stop_dist
-            risk_per_unit = max(sl - entry_ref, price * 0.002)
+            risk_per_unit = max(sl - entry_ref, price * 0.0025)
 
             tp1 = entry_ref - 1.5 * risk_per_unit
             tp2 = entry_ref - 2.5 * risk_per_unit
             if support and float(support) < tp1 * 0.97:
-                tp2 = max(float(support) * 1.005, entry_ref - 3.5 * risk_per_unit)
+                tp2 = max(float(support) * 1.006, entry_ref - 3.5 * risk_per_unit)
             tp3 = min(tp2 - 1.2 * risk_per_unit, entry_ref - 4.0 * risk_per_unit)
-            far_sl = max(sl + 0.65 * atr, float(resistance) + 0.75 * atr) if resistance else sl + 0.65 * atr
+            safe_sl = max(sl + 0.55 * atr, float(ref_high) + 0.80 * atr)
 
         risk_pct = round((risk_per_unit / max(entry_ref, 1e-9)) * 100.0, 2)
         risk_amount_usd = self.capital * (eff_risk_pct / 100.0)
@@ -581,7 +597,7 @@ class StrategyEngine:
             "entry_high": round(e_high, 8),
             "entry_price": round(entry_ref, 8),
             "stop_loss": round(sl, 8),
-            "stop_loss_far": round(max(far_sl, 0.0), 8),
+            "stop_loss_far": round(max(safe_sl, 0.0), 8),
             "take_profits": [round(max(tp1, 0.0), 8), round(max(tp2, 0.0), 8), round(max(tp3, 0.0), 8)],
             "risk_pct": risk_pct,
             "effective_risk_budget_pct": eff_risk_pct,
@@ -657,7 +673,7 @@ class StrategyEngine:
 
         ref_level = donchian[20]["upper"] if direction == "LONG" else donchian[20]["lower"]
         dist_atr = abs(last_close - ref_level) / max(atr_val, 1e-9)
-        max_atr_dist = 2.8 if early_ready else 2.2
+        max_atr_dist = 2.6 if early_ready else 2.0
         anti_chase_ok = dist_atr <= max_atr_dist
 
         retest_ok = False
@@ -747,13 +763,17 @@ class StrategyEngine:
             rs_pts = min(10.0, rs_pts + 1.5)
         rs_pts = max(0.0, min(10.0, round(rs_pts, 1)))
 
-        # 7. Market Structure / SMC + FVG + OB (10 pts)
+        # 7. Market Structure / SMC + FVG + OB (10 pts) with direction alignment penalty
         smc_pts = 2.0
         has_fvg = False
         has_ob = False
+        struct_aligned = False
         if direction == "LONG":
             if smc_info["structure"] == "BULLISH_SMC":
                 smc_pts += 3.5
+                struct_aligned = True
+            elif smc_info["structure"] == "BEARISH_SMC":
+                smc_pts -= 1.5
             if smc_info["bos_bull"] or smc_info["choch_bull"]:
                 smc_pts += 2.0
             if smc_info["sweep_low"]:
@@ -767,6 +787,9 @@ class StrategyEngine:
         else:
             if smc_info["structure"] == "BEARISH_SMC":
                 smc_pts += 3.5
+                struct_aligned = True
+            elif smc_info["structure"] == "BULLISH_SMC":
+                smc_pts -= 1.5
             if smc_info["bos_bear"] or smc_info["choch_bear"]:
                 smc_pts += 2.0
             if smc_info["sweep_high"]:
@@ -777,7 +800,7 @@ class StrategyEngine:
             if smc_info.get("bear_ob_zone") is not None:
                 has_ob = True
                 smc_pts += 0.75
-        smc_pts = min(10.0, round(smc_pts, 2))
+        smc_pts = max(0.0, min(10.0, round(smc_pts, 2)))
 
         total_score = int(round(mtf_pts + dc_pts + ts_pts + vol_pts + adx_pts + rs_pts + smc_pts))
         total_score = max(0, min(100, total_score))
@@ -819,6 +842,7 @@ class StrategyEngine:
             "early_ready": early_ready,
             "obv_aligned": obv_aligned,
             "obv_opposed": obv_opposed,
+            "struct_aligned": struct_aligned,
             "rvol": rvol,
             "entry_mode": mode,
             "dc_hits": dc_hits,
@@ -930,6 +954,7 @@ class StrategyEngine:
 
         vol_label = f"RVOL {vol_info['rvol_20']}x | OBV {vol_info['obv_trend']}"
         rs_summary = f"RSvsBTC:{rs_info['spread_pct']:+.1f}%"
+        smc_tag = f"{smc_info['structure']}({'ALIGNED' if best_eval['struct_aligned'] else 'MIXED'})"
         diagnostics = {
             "LONG": {
                 "1m": f"Regime: {regime} | ADX: {best_eval['adx']}",
@@ -966,13 +991,14 @@ class StrategyEngine:
             "obv_aligned": best_eval["obv_aligned"],
             "obv_opposed": best_eval["obv_opposed"],
             "early_ready": best_eval["early_ready"],
+            "anti_chase_ok": best_eval["anti_chase_ok"],
             "rs_spread_pct": rs_info["spread_pct"],
-            "demand_candle": f"DC({best_eval['dc_hits']}/4) | SMC:{smc_info['structure']}",
+            "demand_candle": f"DC({best_eval['dc_hits']}/4) | SMC:{smc_tag}",
             "liquidity_pool": smc_info["resistance"] if best_dir == "LONG" else smc_info["support"],
             "support": smc_info["support"],
             "resistance": smc_info["resistance"],
             "supply_pool": rm["take_profits"][1],
-            "best_candidate": f"{best_dir}-INST-STABLE ({best_score}/100)",
+            "best_candidate": f"{best_dir}-INST-SAFE ({best_score}/100)",
             "breakdown": best_eval["breakdown"],
             "diagnostics": diagnostics,
         }
