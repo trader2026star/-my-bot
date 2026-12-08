@@ -62,6 +62,7 @@ BASE_MIN_SCORE = int(os.environ.get("MIN_SIGNAL_SCORE", "70"))
 MAX_ALLOWED_RISK_PCT = float(os.environ.get("MAX_RISK_PCT", "12.0"))
 AUTO_MIN_SCORE = int(os.environ.get("AUTO_MIN_SCORE", "74"))
 MAX_AUTO_RISK_PCT = float(os.environ.get("MAX_AUTO_RISK_PCT", "6.5"))
+MAX_STOP_PCT = float(os.environ.get("MAX_STOP_PCT", "4.5"))
 ENABLE_NON_CRYPTO = os.environ.get("ENABLE_NON_CRYPTO", "false").strip().lower() in (
     "1",
     "true",
@@ -74,6 +75,7 @@ engine = StrategyEngine(
     capital=BOT_CAPITAL,
     risk_per_trade=BOT_RISK_PER_TRADE,
     min_score=BASE_MIN_SCORE,
+    max_stop_pct=MAX_STOP_PCT,
     auto_min_score=AUTO_MIN_SCORE,
     max_auto_risk_pct=MAX_AUTO_RISK_PCT,
 )
@@ -99,7 +101,7 @@ _sent_signals_cache = {}
 _active_pos_cache = {"items": [], "ts": 0.0}
 _btc_regime_cache = {"bullish": True, "ts": 0.0}
 _ohlcv_cache = {}
-OHLCV_CACHE_TTL_SECONDS = 300
+OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "120"))
 
 SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "3600"))
 MAX_TOTAL_SIGNALS_PER_SCAN = 15
@@ -110,7 +112,7 @@ MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "110"))
 MAX_MANUAL_SCAN_SYMBOLS = int(os.environ.get("MAX_MANUAL_SCAN_SYMBOLS", "160"))
 MAX_TRACKED_POSITIONS = 25
 POSITION_TTL_SECONDS = 86400 * 30
-SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "900"))
+SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "600"))
 
 EXCLUDED_CRYPTO_PREFIXES = ("NCSK",)
 EXCLUDED_CRYPTO_SUFFIXES = ("2USD", "2CHF", "2EUR", "2GBP", "2JPY")
@@ -1044,6 +1046,28 @@ def monitor_tracked_positions(chat_id=None):
             )
 
 
+def _entry_chase_note(direction, price, entry_low, entry_high):
+    try:
+        p = float(price or 0.0)
+        lo = float(entry_low or 0.0)
+        hi = float(entry_high or 0.0)
+        if p <= 0 or lo <= 0 or hi <= 0:
+            return ""
+        if lo <= p <= hi:
+            return "🟢 السعر حالياً داخل منطقة الدخول المحددة."
+        if direction == "LONG" and p > hi:
+            diff_pct = ((p - hi) / max(hi, 1e-9)) * 100.0
+            if diff_pct >= 2.0:
+                return f"⚠️ السعر أعلى من منطقة الدخول بـ {diff_pct:.1f}% — تجنّب المطاردة وانتظر تراجع أو إعادة اختبار."
+        if direction == "SHORT" and p < lo:
+            diff_pct = ((lo - p) / max(lo, 1e-9)) * 100.0
+            if diff_pct >= 2.0:
+                return f"⚠️ السعر أقل من منطقة الدخول بـ {diff_pct:.1f}% — تجنّب المطاردة وانتظر ارتداد لمنطقة الدخول."
+        return ""
+    except Exception:
+        return ""
+
+
 def analyze_symbol(
     symbol_raw, chat_id=None, manual=False, direction_counts=None, btc_bullish=None
 ):
@@ -1165,11 +1189,17 @@ def analyze_symbol(
                 else f"إغلاق واضح أعلى <code>{format_num(signal.get('stop_loss'), d)}</code> أو فشل بنية الاتجاه / FVG / إعادة الاختبار."
             )
 
-            pos_note = ""
+            chase_note = _entry_chase_note(
+                direction, price, signal.get("entry_low"), signal.get("entry_high")
+            )
+            extra_notes = []
             if manual and active_pos:
-                pos_note = (
-                    f"\n📌 <b>تنبيه: توجد صفقة نشطة بالفعل</b> (<code>{active_pos.get('direction')}</code> | دخول: <code>{format_num(active_pos.get('entry_price'), d)}</code> | وقف: <code>{format_num(active_pos.get('stop_loss'), d)}</code>)\n"
+                extra_notes.append(
+                    f"📌 <b>تنبيه: توجد صفقة نشطة بالفعل</b> (<code>{active_pos.get('direction')}</code> | دخول: <code>{format_num(active_pos.get('entry_price'), d)}</code> | وقف: <code>{format_num(active_pos.get('stop_loss'), d)}</code>)"
                 )
+            if chase_note:
+                extra_notes.append(chase_note)
+            notes_block = ("\n" + "\n".join(extra_notes) + "\n") if extra_notes else "\n"
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1186,8 +1216,8 @@ def analyze_symbol(
                 f"📊 <b>Vol:</b> <code>{details.get('volume_label', 'Normal')}</code>\n"
                 f"🧩 <b>Structure:</b> <code>{details.get('demand_candle', 'N/A')}</code>\n"
                 f"🏦 <b>Support:</b> <code>{format_num(details.get('support'), d)}</code> | "
-                f"🚧 <b>Resistance:</b> <code>{format_num(details.get('resistance'), d)}</code>\n"
-                f"{pos_note}\n"
+                f"🚧 <b>Resistance:</b> <code>{format_num(details.get('resistance'), d)}</code>"
+                f"{notes_block}"
                 f"📍 <b>Entry Zone:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code>\n"
                 f"🛑 <b>Stop Loss:</b> <code>{format_num(signal.get('stop_loss'), d)}</code> (Risk <code>{details.get('risk_pct', 0)}%</code>)\n"
                 f"🎯 <b>TP1:</b> <code>{format_num(tps[0], d)}</code> ({rr_tp1})\n"
@@ -1228,11 +1258,14 @@ def analyze_symbol(
             pos_block = ""
             if active_pos:
                 d_pos = decimals_for(price or active_pos.get("entry_price"))
+                rebound_tip = ""
+                if "15M counter-rebound" in str(reason):
+                    rebound_tip = "\n💡 <b>التوجيه:</b> انتظر انتهاء ارتداد 15m المعاكس وراقب السعر قرب منطقة الدخول والوقف المحددين."
                 pos_block = (
                     f"\n📌 <b>صفقة نشطة:</b> <code>{active_pos.get('direction')}</code> | "
                     f"دخول: <code>{format_num(active_pos.get('entry_price'), d_pos)}</code> | "
                     f"وقف: <code>{format_num(active_pos.get('stop_loss'), d_pos)}</code> | "
-                    f"حالة: <code>{active_pos.get('last_action', 'NEW')}</code>\n"
+                    f"حالة: <code>{active_pos.get('last_action', 'NEW')}</code>{rebound_tip}\n"
                 )
             tg_send(
                 f"⚪ <code>{resolved}</code>\n"
