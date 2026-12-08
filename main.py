@@ -1068,6 +1068,23 @@ def _entry_chase_note(direction, price, entry_low, entry_high):
         return ""
 
 
+def _build_zone_basis_line(details):
+    zone_source = str((details or {}).get("zone_source") or "ATR_STRUCTURE")
+    labels_ar = {
+        "BULL_FVG+OB_CONFLUENCE": "تداخل FVG + Order Block صاعد (قوي)",
+        "BULL_FVG": "فجوة سعرية صاعدة (Bullish FVG)",
+        "BULL_OB": "بلوك أوامر شرائي (Bullish OB)",
+        "BEAR_FVG+OB_CONFLUENCE": "تداخل FVG + Order Block هابط (قوي)",
+        "BEAR_FVG": "فجوة سعرية هابطة (Bearish FVG)",
+        "BEAR_OB": "بلوك أوامر بيعي (Bearish OB)",
+        "DISCOUNT_MID": "منتصف الخصم السعري (Discount Mid)",
+        "PREMIUM_MID": "منتصف العلاوة السعرية (Premium Mid)",
+        "ATR_STRUCTURE": "هيكل السعر و ATR",
+    }
+    ar_desc = labels_ar.get(zone_source, zone_source)
+    return f"🧭 <b>Zone Basis:</b> <code>{zone_source}</code> ({ar_desc})\n"
+
+
 def analyze_symbol(
     symbol_raw, chat_id=None, manual=False, direction_counts=None, btc_bullish=None
 ):
@@ -1200,6 +1217,7 @@ def analyze_symbol(
             if chase_note:
                 extra_notes.append(chase_note)
             notes_block = ("\n" + "\n".join(extra_notes) + "\n") if extra_notes else "\n"
+            zone_basis_line = _build_zone_basis_line(details)
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1219,6 +1237,7 @@ def analyze_symbol(
                 f"🚧 <b>Resistance:</b> <code>{format_num(details.get('resistance'), d)}</code>"
                 f"{notes_block}"
                 f"📍 <b>Entry Zone:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code>\n"
+                f"{zone_basis_line}"
                 f"🛑 <b>Stop Loss:</b> <code>{format_num(signal.get('stop_loss'), d)}</code> (Risk <code>{details.get('risk_pct', 0)}%</code>)\n"
                 f"🎯 <b>TP1:</b> <code>{format_num(tps[0], d)}</code> ({rr_tp1})\n"
                 f"🎯 <b>TP2:</b> <code>{format_num(tps[1], d)}</code> ({rr_tp2})\n"
