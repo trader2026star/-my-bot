@@ -4,7 +4,7 @@ import pandas as pd
 
 
 class StrategyEngine:
-    """Institutional Trend, SMC/FVG, Volume-Structure & Momentum System — Signal-Only Engine."""
+    """Institutional Trend, SMC/FVG, Volume-Structure & Early Ignition System — Signal-Only Engine."""
 
     def __init__(
         self,
@@ -484,6 +484,49 @@ class StrategyEngine:
             return {"bias": "WEAKENING", "text": f"{label}:WEAK_BEAR", "points": 0.65}
         return {"bias": "NEUTRAL", "text": f"{label}:NEUT", "points": 0.25}
 
+    def _detect_early_ignition(self, df_4h, df_1h, df_15m, vol_info, smc_info, atr_val):
+        """Detect coins right at the start of an upward move before a large extended pump."""
+        if df_1h is None or len(df_1h) < 8:
+            return False, 0.0
+
+        closes_1h = df_1h["close"].astype(float)
+        c_1h = float(closes_1h.iloc[-1])
+        prev_c_1h = float(closes_1h.iloc[-2])
+        ema20_1h = float(self.calculate_ema(closes_1h, 20).iloc[-1])
+
+        lookback_pump = min(6, len(closes_1h) - 1)
+        base_6 = float(closes_1h.iloc[-(lookback_pump + 1)])
+        recent_pump_pct = ((c_1h - base_6) / max(base_6, 1e-9)) * 100.0
+        if recent_pump_pct > 8.5:
+            return False, 0.0
+
+        atr_1h_series = self.calculate_atr(df_1h, 14)
+        atr_1h = max(float(atr_1h_series.iloc[-1] or 0.0), c_1h * 0.004)
+        if (c_1h - ema20_1h) > 1.55 * atr_1h:
+            return False, 0.0
+
+        high_15_1h = float(df_1h["high"].iloc[:-1].tail(min(15, len(df_1h) - 1)).max())
+        structure_spark = bool(
+            smc_info.get("choch_bull")
+            or smc_info.get("sweep_low")
+            or smc_info.get("consolidation_break_bull")
+            or (smc_info.get("bos_bull") and c_1h <= high_15_1h * 1.025)
+        )
+
+        m15_spark = True
+        if df_15m is not None and len(df_15m) >= 5:
+            c_15 = float(df_15m["close"].iloc[-1])
+            prev_15 = float(df_15m["close"].iloc[-2])
+            m15_spark = (c_15 > prev_15) and (c_15 >= float(df_15m["open"].iloc[-1]) * 0.999)
+
+        rvol = float(vol_info.get("rvol_20") or 1.0)
+        obv_ok = (vol_info.get("obv_trend") == "RISING") or bool(vol_info.get("healthy_pullback_vol"))
+        vol_spark = rvol >= 1.25
+
+        spark_ok = bool(structure_spark and m15_spark and vol_spark and obv_ok and (c_1h > prev_c_1h))
+        bonus = 9.0 if (spark_ok and rvol >= 1.50) else (6.5 if spark_ok else 0.0)
+        return spark_ok, bonus
+
     def _detect_early_breakout(self, direction, df_4h, df_1h, df_15m, vol_info, smc_info, regime):
         """Selective early launch radar on 1H & 15M backed by confirmed breakout/CHoCH + volume + OBV alignment."""
         if df_1h is None or len(df_1h) < 8:
@@ -801,9 +844,18 @@ class StrategyEngine:
         if donchian is None:
             donchian = self.calculate_donchian(df_4h, lengths=(20, 40, 55, 100))
 
+        ignition_ready, ignition_bonus = (
+            self._detect_early_ignition(df_4h, df_1h, df_15m, vol_info, smc_info, atr_val)
+            if direction == "LONG"
+            else (False, 0.0)
+        )
+
         early_ready, early_bonus = self._detect_early_breakout(
             direction, df_4h, df_1h, df_15m, vol_info, smc_info, regime
         )
+        if ignition_ready:
+            early_ready = True
+            early_bonus = max(early_bonus, ignition_bonus)
 
         if direction == "LONG":
             w_ok = tf_1w["bias"] in ("BULLISH", "IMPROVING")
@@ -845,7 +897,7 @@ class StrategyEngine:
         ref_level = donchian[20]["upper"] if direction == "LONG" else donchian[20]["lower"]
         dist_atr = abs(last_close - ref_level) / max(atr_val, 1e-9)
         if direction == "LONG":
-            max_atr_dist = 1.75 if early_ready else 1.50
+            max_atr_dist = 1.65 if ignition_ready else (1.75 if early_ready else 1.50)
         else:
             max_atr_dist = 2.6 if early_ready else 2.0
         anti_chase_ok = dist_atr <= max_atr_dist
@@ -995,14 +1047,23 @@ class StrategyEngine:
         total_score = int(round(mtf_pts + dc_pts + ts_pts + vol_pts + adx_pts + rs_pts + smc_pts))
         total_score = max(0, min(100, total_score))
 
+        already_pumped_long = False
+        if direction == "LONG" and df_1h is not None and len(df_1h) >= 7:
+            c1 = float(df_1h["close"].iloc[-1])
+            c6 = float(df_1h["close"].iloc[-7])
+            if ((c1 - c6) / max(c6, 1e-9)) * 100.0 > 9.0 and not ignition_ready:
+                already_pumped_long = True
+
         block_reasons = []
+        if already_pumped_long:
+            block_reasons.append("Already extended pump (waiting early base)")
         if not anti_chase_ok:
             block_reasons.append("Anti-Chase extended")
         if m15_counter_rebound:
             block_reasons.append("15M counter-rebound active")
         if h1_opposed and not early_ready:
             block_reasons.append("1H trend opposed")
-        if not core_trend_ok and total_score < 85:
+        if not core_trend_ok and total_score < 85 and not ignition_ready:
             block_reasons.append("Core trend misalignment")
         if obv_opposed and rvol < 0.85 and not early_ready:
             block_reasons.append("Opposed OBV with weak RVOL")
@@ -1010,11 +1071,13 @@ class StrategyEngine:
             block_reasons.append("Heavy sell volume warning")
         if regime == "Sideways" and adx_v < 16.0 and not early_ready:
             block_reasons.append("Sideways weak ADX")
-        if regime == "High Volatility" and (not obv_aligned) and rvol < 0.90:
+        if regime == "High Volatility" and (not obv_aligned) and rvol < 0.90 and not ignition_ready:
             block_reasons.append("High Volatility weak OBV/RVOL")
 
         hard_block = len(block_reasons) > 0
-        if early_ready and not hard_block:
+        if ignition_ready and not hard_block:
+            mode = "IGNITION_START"
+        elif early_ready and not hard_block:
             mode = "EARLY_BREAKOUT"
         elif smc_info.get("consolidation_break_bull") and direction == "LONG":
             mode = "CONSOLIDATION_BREAK"
@@ -1034,6 +1097,7 @@ class StrategyEngine:
             "anti_chase_ok": anti_chase_ok,
             "retest_ok": retest_ok,
             "early_ready": early_ready,
+            "ignition_ready": ignition_ready,
             "obv_aligned": obv_aligned,
             "obv_opposed": obv_opposed,
             "struct_aligned": struct_aligned,
@@ -1189,6 +1253,7 @@ class StrategyEngine:
             "obv_aligned": best_eval["obv_aligned"],
             "obv_opposed": best_eval["obv_opposed"],
             "early_ready": best_eval["early_ready"],
+            "ignition_ready": best_eval["ignition_ready"],
             "anti_chase_ok": best_eval["anti_chase_ok"],
             "rs_spread_pct": rs_info["spread_pct"],
             "demand_candle": f"DC({best_eval['dc_hits']}/4) | SMC:{smc_tag}",
@@ -1201,8 +1266,9 @@ class StrategyEngine:
             "diagnostics": diagnostics,
         }
 
+        min_req_score = (self.min_score - 2) if best_eval["ignition_ready"] else self.min_score
         eligible = (
-            best_score >= self.min_score
+            best_score >= min_req_score
             and not best_eval["hard_block"]
             and rm["risk_pct"] > 0
             and rm["risk_pct"] <= 12.0
@@ -1211,8 +1277,8 @@ class StrategyEngine:
         if not eligible:
             if best_eval["hard_block"]:
                 reason_note = best_eval["block_reason"] or "Filter guard active"
-            elif best_score < self.min_score:
-                reason_note = f"Score {best_score}/100 below threshold {self.min_score}"
+            elif best_score < min_req_score:
+                reason_note = f"Score {best_score}/100 below threshold {min_req_score}"
             else:
                 reason_note = f"Risk {rm['risk_pct']}% outside allowed range"
             return None, current_price, {
@@ -1228,7 +1294,7 @@ class StrategyEngine:
             }
 
         bd = best_eval["breakdown"]
-        tag_mode = "EARLY_BREAKOUT" if best_eval["entry_mode"] == "EARLY_BREAKOUT" else best_eval["entry_mode"]
+        tag_mode = best_eval["entry_mode"]
         reason_txt = (
             f"{tag_mode} {best_dir} [{quality}] in {regime} | Zone:{rm['zone_source']} | "
             f"MTF:{bd['mtf']}/20, DC:{bd['donchian']}/20, TSMOM:{bd['tsmom']}/15, "
