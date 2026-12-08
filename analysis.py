@@ -1140,4 +1140,280 @@ class StrategyEngine:
             "obv_opposed": obv_opposed,
             "struct_aligned": struct_aligned,
             "rvol": rvol,
-            "entry_mode":
+            "entry_mode": mode,
+            "dc_hits": dc_hits,
+            "adx": round(adx_v, 1),
+            "breakdown": {
+                "mtf": round(mtf_pts, 1),
+                "donchian": round(dc_pts, 1),
+                "tsmom": ts_pts,
+                "volume": vol_pts,
+                "adx": adx_pts,
+                "rs": round(rs_pts, 1),
+                "smc": smc_pts,
+            },
+        }
+
+    def analyze_multi_timeframe(
+        self,
+        ohlcv_daily,
+        ohlcv_4h=None,
+        ohlcv_1h=None,
+        ohlcv_15m=None,
+        ohlcv_weekly=None,
+        asset_type="crypto",
+        btc_bullish=True,
+        btc_closes=None,
+    ):
+        df_1d = self._closed_df(self.prepare_dataframe(ohlcv_daily))
+        df_4h = self._closed_df(self.prepare_dataframe(ohlcv_4h)) if ohlcv_4h else df_1d
+        df_1h = self._closed_df(self.prepare_dataframe(ohlcv_1h)) if ohlcv_1h else df_4h
+        df_15m = self._closed_df(self.prepare_dataframe(ohlcv_15m)) if ohlcv_15m else df_1h
+
+        primary_df = df_4h if (df_4h is not None and len(df_4h) >= 8) else df_1d
+        if primary_df is None or len(primary_df) < 5:
+            return None, 0.0, {
+                "direction": "WAIT",
+                "score": 0,
+                "reason": "WAIT — NO TRADE (بيانات غير كافية)",
+                "details": {"risk_pct": 0.0, "diagnostics": {"LONG": {}}},
+            }
+
+        current_price = float(primary_df["close"].iloc[-1])
+        if not np.isfinite(current_price) or current_price <= 0:
+            return None, 0.0, {
+                "direction": "WAIT",
+                "score": 0,
+                "reason": "WAIT — NO TRADE (سعر غير صالح)",
+                "details": {"risk_pct": 0.0, "diagnostics": {"LONG": {}}},
+            }
+
+        atr_series = self.calculate_atr(primary_df, 14)
+        atr_val = float(atr_series.iloc[-1] or (current_price * 0.01))
+        if not np.isfinite(atr_val) or atr_val <= 0:
+            atr_val = current_price * 0.01
+        atr_pct = (atr_val / max(current_price, 1e-9)) * 100.0
+
+        adx_info = self.calculate_adx(primary_df, 14)
+        vol_info = self.calculate_obv_and_vwap(primary_df)
+        donchian = self.calculate_donchian(primary_df, lengths=(20, 40, 55, 100))
+        tsmom_info = self.calculate_ts_momentum(df_1d if len(df_1d) >= 6 else primary_df)
+        rs_df = df_1d if len(df_1d) >= 6 else primary_df
+        rs_info = self.calculate_relative_strength(
+            rs_df,
+            df_4h_asset=df_4h,
+            benchmark_closes=btc_closes,
+            btc_bullish=btc_bullish,
+            asset_type=asset_type,
+        )
+        smc_info = self.analyze_market_structure_smc(primary_df, atr_val=atr_val)
+
+        regime = self.detect_market_regime(
+            primary_df,
+            float(adx_info["adx"].iloc[-1]),
+            float(adx_info["plus_di"].iloc[-1]),
+            float(adx_info["minus_di"].iloc[-1]),
+            atr_pct,
+        )
+
+        tf_1w = self._tf_trend_state(ohlcv_weekly if ohlcv_weekly else ohlcv_daily, "1W")
+        tf_1d = self._tf_trend_state(ohlcv_daily, "1D")
+        tf_4h = self._tf_trend_state(ohlcv_4h if ohlcv_4h else ohlcv_daily, "4H")
+        tf_1h = self._tf_trend_state(ohlcv_1h if ohlcv_1h else (ohlcv_4h or ohlcv_daily), "1H")
+        tf_15m = self._tf_trend_state(ohlcv_15m if ohlcv_15m else (ohlcv_1h or ohlcv_4h or ohlcv_daily), "15M")
+
+        long_eval = self._score_direction(
+            "LONG",
+            tf_1w, tf_1d, tf_4h, tf_1h, tf_15m,
+            primary_df, df_1h, df_15m, atr_val, adx_info, vol_info, tsmom_info, rs_info, smc_info, regime,
+            donchian=donchian,
+        )
+        short_eval = self._score_direction(
+            "SHORT",
+            tf_1w, tf_1d, tf_4h, tf_1h, tf_15m,
+            primary_df, df_1h, df_15m, atr_val, adx_info, vol_info, tsmom_info, rs_info, smc_info, regime,
+            donchian=donchian,
+        )
+
+        best_dir = "LONG" if long_eval["score"] >= short_eval["score"] else "SHORT"
+        best_eval = long_eval if best_dir == "LONG" else short_eval
+        best_score = best_eval["score"]
+
+        if best_score >= 85:
+            quality = "VERY_STRONG"
+        elif best_score >= 80:
+            quality = "STRONG"
+        elif best_score >= 70:
+            quality = "WATCH_CONFIRMED"
+        else:
+            quality = "NO_TRADE"
+
+        vol_extra = " | PB_VOL_OK" if vol_info.get("healthy_pullback_vol") else (" | HEAVY_SELL" if vol_info.get("heavy_sell_vol") else "")
+        vol_label = f"RVOL {vol_info['rvol_20']}x | OBV {vol_info['obv_trend']}{vol_extra}"
+        rs_summary = f"RSvsBTC:{rs_info['spread_pct']:+.1f}%"
+        smc_tag = f"{smc_info['structure']}({'ALIGNED' if best_eval['struct_aligned'] else 'MIXED'})"
+        diagnostics = {
+            "LONG": {
+                "1m": f"Regime: {regime} | ADX: {best_eval['adx']}",
+                "1w": f"{tf_1w['text']} | {tf_1d['text']} | {tf_4h['text']}",
+                "1d": f"{vol_label} | {tsmom_info['summary']} | {rs_summary}",
+                "15m": f"{tf_1h['text']} | {tf_15m['text']} | Mode: {best_eval['entry_mode']}",
+            }
+        }
+
+        rm = self.calculate_risk_management(
+            direction=best_dir,
+            current_price=current_price,
+            atr_val=atr_val,
+            support=smc_info["support"],
+            resistance=smc_info["resistance"],
+            regime=regime,
+            smc_info=smc_info,
+            df_1h=df_1h,
+            df_15m=df_15m,
+        )
+
+        details = {
+            "risk_pct": rm["risk_pct"],
+            "effective_risk_budget_pct": rm["effective_risk_budget_pct"],
+            "position_size_units": rm["position_size_units"],
+            "stop_loss_far": rm["stop_loss_far"],
+            "zone_source": rm["zone_source"],
+            "quality": quality,
+            "regime": regime,
+            "tf_1d": tf_1d["text"],
+            "tf_4h": tf_4h["text"],
+            "tf_1h": tf_1h["text"],
+            "tf_15m": tf_15m["text"],
+            "entry_mode": best_eval["entry_mode"],
+            "volume_label": vol_label,
+            "rvol": vol_info["rvol_20"],
+            "obv_aligned": best_eval["obv_aligned"],
+            "obv_opposed": best_eval["obv_opposed"],
+            "early_ready": best_eval["early_ready"],
+            "ignition_ready": best_eval["ignition_ready"],
+            "anti_chase_ok": best_eval["anti_chase_ok"],
+            "rs_spread_pct": rs_info["spread_pct"],
+            "demand_candle": f"DC({best_eval['dc_hits']}/4) | SMC:{smc_tag}",
+            "liquidity_pool": smc_info["resistance"] if best_dir == "LONG" else smc_info["support"],
+            "support": smc_info["support"],
+            "resistance": smc_info["resistance"],
+            "supply_pool": rm["take_profits"][1],
+            "best_candidate": f"{best_dir}-INST-SAFE ({best_score}/100)",
+            "breakdown": best_eval["breakdown"],
+            "diagnostics": diagnostics,
+        }
+
+        min_req_score = (self.min_score - 2) if best_eval["ignition_ready"] else self.min_score
+        eligible = (
+            best_score >= min_req_score
+            and not best_eval["hard_block"]
+            and rm["risk_pct"] > 0
+            and rm["risk_pct"] <= 12.0
+        )
+
+        if not eligible:
+            if best_eval["hard_block"]:
+                reason_note = best_eval["block_reason"] or "Filter guard active"
+            elif best_score < min_req_score:
+                reason_note = f"Score {best_score}/100 below threshold {min_req_score}"
+            else:
+                reason_note = f"Risk {rm['risk_pct']}% outside allowed range"
+            return None, current_price, {
+                "direction": "WAIT",
+                "score": best_score,
+                "entry_low": rm["entry_low"],
+                "entry_high": rm["entry_high"],
+                "zone_source": rm["zone_source"],
+                "stop_loss": rm["stop_loss"],
+                "take_profits": rm["take_profits"],
+                "reason": f"WAIT — NO TRADE ({reason_note} | {regime})",
+                "details": details,
+            }
+
+        bd = best_eval["breakdown"]
+        tag_mode = best_eval["entry_mode"]
+        reason_txt = (
+            f"{tag_mode} {best_dir} [{quality}] in {regime} | Zone:{rm['zone_source']} | "
+            f"MTF:{bd['mtf']}/20, DC:{bd['donchian']}/20, TSMOM:{bd['tsmom']}/15, "
+            f"Vol:{bd['volume']}/15, ADX:{bd['adx']}/10, RS:{bd['rs']}/10, SMC:{bd['smc']}/10"
+        )
+
+        signal = {
+            "signal_id": uuid.uuid4().hex[:16],
+            "direction": best_dir,
+            "score": best_score,
+            "entry_low": rm["entry_low"],
+            "entry_high": rm["entry_high"],
+            "entry_price": rm["entry_price"],
+            "zone_source": rm["zone_source"],
+            "stop_loss": rm["stop_loss"],
+            "take_profits": rm["take_profits"],
+            "reason": reason_txt,
+            "details": details,
+        }
+        return best_dir, current_price, signal
+
+    def analyze_market_structure(
+        self,
+        ohlcv_daily,
+        ohlcv_4h=None,
+        ohlcv_1h=None,
+        asset_type="crypto",
+        ohlcv_15m=None,
+        btc_bullish=True,
+        btc_closes=None,
+    ):
+        return self.analyze_multi_timeframe(
+            ohlcv_daily=ohlcv_daily,
+            ohlcv_4h=ohlcv_4h,
+            ohlcv_1h=ohlcv_1h,
+            ohlcv_15m=ohlcv_15m,
+            asset_type=asset_type,
+            btc_bullish=btc_bullish,
+            btc_closes=btc_closes,
+        )
+
+    def evaluate_open_position(
+        self,
+        direction,
+        entry_price,
+        stop_loss,
+        take_profits,
+        current_price,
+        candles_15m=None,
+    ):
+        side = str(direction or "LONG").upper()
+        ep = float(entry_price or 0.0)
+        cp = float(current_price or 0.0)
+        sl = float(stop_loss or 0.0)
+        tps = list(take_profits or [])
+        while len(tps) < 3:
+            tps.append(0.0)
+        tp1, tp2, tp3 = float(tps[0] or 0.0), float(tps[1] or 0.0), float(tps[2] or 0.0)
+
+        if cp <= 0:
+            return {"action": "HOLD", "message": "⏳ بانتظار تحديث السعر."}
+
+        be_sl = ep if ep > 0 else sl
+
+        if side == "LONG":
+            if sl > 0 and cp <= sl:
+                return {"action": "STOP_HIT", "new_stop_loss": sl, "message": "🛑 تم ضرب وقف الخسارة وإغلاق متابعة الصفقة."}
+            if tp3 > 0 and cp >= tp3:
+                return {"action": "TP3_REACHED", "new_stop_loss": tp2 if tp2 > 0 else be_sl, "message": "🥉 تم تحقيق الهدف الثالث (TP3) بالكامل."}
+            if tp2 > 0 and cp >= tp2:
+                return {"action": "TP2_REACHED", "new_stop_loss": tp1 if tp1 > 0 else be_sl, "message": "🥈 تم تحقيق الهدف الثاني (TP2) وتفعيل تتبع الوقف."}
+            if tp1 > 0 and cp >= tp1:
+                return {"action": "TP1_REACHED", "move_to_breakeven": True, "new_stop_loss": be_sl, "message": "🥇 تم تحقيق الهدف الأول (TP1) ونقل الوقف إلى نقطة الدخول (Breakeven)."}
+        else:
+            if sl > 0 and cp >= sl:
+                return {"action": "STOP_HIT", "new_stop_loss": sl, "message": "🛑 تم ضرب وقف الخسارة وإغلاق متابعة الصفقة."}
+            if tp3 > 0 and cp <= tp3:
+                return {"action": "TP3_REACHED", "new_stop_loss": tp2 if tp2 > 0 else be_sl, "message": "🥉 تم تحقيق الهدف الثالث (TP3) بالكامل."}
+            if tp2 > 0 and cp <= tp2:
+                return {"action": "TP2_REACHED", "new_stop_loss": tp1 if tp1 > 0 else be_sl, "message": "🥈 تم تحقيق الهدف الثاني (TP2) وتفعيل تتبع الوقف."}
+            if tp1 > 0 and cp <= tp1:
+                return {"action": "TP1_REACHED", "move_to_breakeven": True, "new_stop_loss": be_sl, "message": "🥇 تم تحقيق الهدف الأول (TP1) ونقل الوقف إلى نقطة الدخول (Breakeven)."}
+
+        return {"action": "HOLD", "new_stop_loss": sl, "message": "⏳ الصفقة قيد المتابعة."}
