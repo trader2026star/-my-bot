@@ -4,7 +4,7 @@ import pandas as pd
 
 
 class StrategyEngine:
-    """Institutional Trend, SMC/FVG & Momentum System — Signal-Only Engine."""
+    """Institutional Trend, SMC/FVG, Volume-Structure & Momentum System — Signal-Only Engine."""
 
     def __init__(
         self,
@@ -143,8 +143,16 @@ class StrategyEngine:
 
     def calculate_obv_and_vwap(self, df):
         if df is None or df.empty:
-            return {"obv_trend": "FLAT", "vwap": 0.0, "rvol_20": 1.0, "rvol_50": 1.0}
+            return {
+                "obv_trend": "FLAT",
+                "vwap": 0.0,
+                "rvol_20": 1.0,
+                "rvol_50": 1.0,
+                "healthy_pullback_vol": False,
+                "heavy_sell_vol": False,
+            }
         close = df["close"].astype(float)
+        open_p = df["open"].astype(float)
         vol = df["volume"].astype(float).replace(0, 1.0)
         typical = ((df["high"] + df["low"] + df["close"]) / 3.0).astype(float)
 
@@ -167,6 +175,22 @@ class StrategyEngine:
         rvol_20 = round(curr_vol / max(sma20, 1e-9), 2)
         rvol_50 = round(curr_vol / max(sma50, 1e-9), 2)
 
+        # Volume structure from image 1: low-volume pullback + high-volume bullish bar vs heavy selloff
+        healthy_pullback_vol = False
+        heavy_sell_vol = False
+        if len(df) >= 4:
+            red_vols = [
+                float(vol.iloc[i])
+                for i in range(len(df) - 4, len(df) - 1)
+                if float(close.iloc[i]) < float(open_p.iloc[i])
+            ]
+            last_is_green = float(close.iloc[-1]) > float(open_p.iloc[-1])
+            last_is_red = float(close.iloc[-1]) < float(open_p.iloc[-1])
+            if red_vols and (np.mean(red_vols) < sma20 * 0.90) and (last_is_green and curr_vol >= sma20 * 1.10):
+                healthy_pullback_vol = True
+            if last_is_red and curr_vol >= sma20 * 1.45:
+                heavy_sell_vol = True
+
         return {
             "obv_trend": obv_trend,
             "vwap": vwap,
@@ -174,6 +198,8 @@ class StrategyEngine:
             "rvol_50": rvol_50,
             "sma20": sma20,
             "sma50": sma50,
+            "healthy_pullback_vol": healthy_pullback_vol,
+            "heavy_sell_vol": heavy_sell_vol,
         }
 
     def calculate_ts_momentum(self, df):
@@ -286,6 +312,8 @@ class StrategyEngine:
                 "choch_bear": False,
                 "sweep_low": False,
                 "sweep_high": False,
+                "consolidation_break_bull": False,
+                "discount_mid": None,
                 "support": float(df["low"].min()) if df is not None and not df.empty else 0.0,
                 "resistance": float(df["high"].max()) if df is not None and not df.empty else 0.0,
                 "swing_low": float(df["low"].min()) if df is not None and not df.empty else 0.0,
@@ -333,6 +361,23 @@ class StrategyEngine:
         sweep_low = (last_low < prev_low - min_move * 0.35) and (last_close > prev_low)
         sweep_high = (last_high > prev_high + min_move * 0.35) and (last_close < prev_high)
 
+        # Consolidation compression followed by breakout (Image 3)
+        consolidation_break_bull = False
+        if len(df) >= 10:
+            box_high = float(np.max(highs[-9:-2]))
+            box_low = float(np.min(lows[-9:-2]))
+            box_span_pct = ((box_high - box_low) / max(last_close, 1e-9)) * 100.0
+            if box_span_pct <= 4.5 and float(closes[-2]) > box_high and last_close >= box_high * 0.996:
+                consolidation_break_bull = True
+
+        # Lower-half / discount zone from last swing or candle range (Images 4-10)
+        discount_mid = None
+        if len(df) >= 3:
+            c_prev_low = float(lows[-2])
+            c_prev_high = float(highs[-2])
+            if c_prev_high > c_prev_low:
+                discount_mid = c_prev_low + 0.5 * (c_prev_high - c_prev_low)
+
         bull_ob_zone = None
         bear_ob_zone = None
         for idx in range(len(df) - 2, max(0, len(df) - 12), -1):
@@ -353,7 +398,7 @@ class StrategyEngine:
             if bull_fvg_zone and bear_fvg_zone:
                 break
 
-        if hh_hl or bos_bull or choch_bull:
+        if hh_hl or bos_bull or choch_bull or consolidation_break_bull:
             structure = "BULLISH_SMC"
         elif lh_ll or bos_bear or choch_bear:
             structure = "BEARISH_SMC"
@@ -371,6 +416,8 @@ class StrategyEngine:
             "choch_bear": bool(choch_bear),
             "sweep_low": bool(sweep_low),
             "sweep_high": bool(sweep_high),
+            "consolidation_break_bull": bool(consolidation_break_bull),
+            "discount_mid": discount_mid,
             "support": prev_low,
             "resistance": prev_high,
             "swing_low": swing_low,
@@ -458,13 +505,19 @@ class StrategyEngine:
 
         rvol = float(vol_info.get("rvol_20") or 1.0)
         obv_t = vol_info.get("obv_trend", "FLAT")
-        vol_surge = rvol >= 1.30
+        vol_surge = rvol >= 1.25
 
         if direction == "LONG":
             breakout_or_pivot = (c_1h >= high_20_1h * 1.001) or (
-                c_1h > ema20_1h and (smc_info.get("bos_bull") or smc_info.get("choch_bull") or smc_info.get("sweep_low"))
+                c_1h > ema20_1h
+                and (
+                    smc_info.get("bos_bull")
+                    or smc_info.get("choch_bull")
+                    or smc_info.get("sweep_low")
+                    or smc_info.get("consolidation_break_bull")
+                )
             )
-            obv_ok = obv_t == "RISING"
+            obv_ok = obv_t == "RISING" or bool(vol_info.get("healthy_pullback_vol"))
         else:
             breakout_or_pivot = (c_1h <= low_20_1h * 0.999) or (
                 c_1h < ema20_1h and (smc_info.get("bos_bear") or smc_info.get("choch_bear") or smc_info.get("sweep_high"))
@@ -480,13 +533,13 @@ class StrategyEngine:
             "Strong Bearish Trend",
         )
         ready = bool(breakout_or_pivot and m15_ok and vol_surge and obv_ok and (regime in allowed_regimes))
-        bonus = 7.0 if (ready and rvol >= 1.55) else (5.0 if ready else 0.0)
+        bonus = 7.5 if (ready and rvol >= 1.50) else (5.5 if ready else 0.0)
         return ready, bonus
 
     def _zone_entry_bounds(self, direction, price, atr, smc_info):
-        """Refine entry band using relevant OB / FVG zone when close to current price."""
-        default_low = price - 0.22 * atr
-        default_high = price + 0.22 * atr
+        """Refine entry band using relevant OB / FVG / lower-half discount zone when close to current price."""
+        default_low = price - 0.24 * atr
+        default_high = price + 0.16 * atr
         if not smc_info:
             return default_low, default_high
 
@@ -497,6 +550,9 @@ class StrategyEngine:
                     z_low, z_high = min(float(z[0]), float(z[1])), max(float(z[0]), float(z[1]))
                     if z_high <= price * 1.015 and z_low >= price * 0.94:
                         zones.append((z_low, z_high))
+            disc_mid = smc_info.get("discount_mid")
+            if disc_mid and float(disc_mid) < price * 1.01 and float(disc_mid) > price * 0.94:
+                zones.append((min(price - 0.25 * atr, float(disc_mid)), min(price, float(disc_mid) + 0.12 * atr)))
         else:
             for z in (smc_info.get("bear_fvg_zone"), smc_info.get("bear_ob_zone")):
                 if z and len(z) == 2:
@@ -554,7 +610,6 @@ class StrategyEngine:
             ref_low = min([v for v in (support, swing_low) if v and float(v) < entry_ref] or [entry_ref - 1.5 * atr])
             struct_sl = float(ref_low) - liquidity_buffer
             atr_sl = entry_ref - (1.65 * atr)
-            # Choose the safer (lower) stop between structural/liquidity buffer and ATR stop
             sl = min(struct_sl, atr_sl)
             if sl >= entry_ref:
                 sl = entry_ref * 0.982
@@ -572,7 +627,6 @@ class StrategyEngine:
             ref_high = max([v for v in (resistance, swing_high) if v and float(v) > entry_ref] or [entry_ref + 1.5 * atr])
             struct_sl = float(ref_high) + liquidity_buffer
             atr_sl = entry_ref + (1.65 * atr)
-            # Choose the safer (higher) stop between structural/liquidity buffer and ATR stop
             sl = max(struct_sl, atr_sl)
             if sl <= entry_ref:
                 sl = entry_ref * 1.018
@@ -660,7 +714,7 @@ class StrategyEngine:
         core_trend_ok = ((w_ok and (d_ok or h4_ok)) or (early_ready and (d_ok or h4_ok or h1_ok))) and not h1_opposed
         mtf_pts = max(0.0, min(20.0, mtf_pts))
 
-        # 2. Donchian Combo Breakout & Retest (20 pts)
+        # 2. Donchian Combo Breakout, Consolidation Break & Retest (20 pts)
         dc_hits = 0
         for length in (20, 40, 55, 100):
             ch = donchian[length]
@@ -673,7 +727,10 @@ class StrategyEngine:
 
         ref_level = donchian[20]["upper"] if direction == "LONG" else donchian[20]["lower"]
         dist_atr = abs(last_close - ref_level) / max(atr_val, 1e-9)
-        max_atr_dist = 2.6 if early_ready else 2.0
+        if direction == "LONG":
+            max_atr_dist = 1.75 if early_ready else 1.50
+        else:
+            max_atr_dist = 2.6 if early_ready else 2.0
         anti_chase_ok = dist_atr <= max_atr_dist
 
         retest_ok = False
@@ -686,12 +743,27 @@ class StrategyEngine:
             else:
                 retest_ok = (float(highs_1h.max()) >= ref_level * 0.992) and (c_1h <= ref_level * 1.005)
 
+        early_long_boost = (
+            3.5
+            if (
+                direction == "LONG"
+                and anti_chase_ok
+                and (
+                    smc_info.get("choch_bull")
+                    or smc_info.get("sweep_low")
+                    or smc_info.get("consolidation_break_bull")
+                )
+            )
+            else 0.0
+        )
+
         dc_pts = min(
             20.0,
             dc_hits * 3.5
             + (4.0 if retest_ok else 1.5)
             + (2.0 if anti_chase_ok else -4.0)
-            + (early_bonus if early_ready and anti_chase_ok else 0.0),
+            + (early_bonus if early_ready and anti_chase_ok else 0.0)
+            + early_long_boost,
         )
         dc_pts = max(0.0, dc_pts)
 
@@ -699,7 +771,7 @@ class StrategyEngine:
         ts_raw = tsmom_info["score_long"] if direction == "LONG" else tsmom_info["score_short"]
         ts_pts = round(max(0.0, min(15.0, ts_raw * 15.0 + (2.0 if early_ready else 0.0))), 2)
 
-        # 4. Volume Expansion & Liquidity (15 pts)
+        # 4. Volume Expansion & Volume-Price Quality (15 pts)
         rvol = float(vol_info.get("rvol_20") or 1.0)
         obv_t = vol_info.get("obv_trend", "FLAT")
         vwap = float(vol_info.get("vwap") or last_close)
@@ -726,6 +798,10 @@ class StrategyEngine:
                 vol_pts += 1.5
             if last_close >= vwap * 0.995:
                 vol_pts += 3.5
+            if vol_info.get("healthy_pullback_vol"):
+                vol_pts += 1.5
+            if vol_info.get("heavy_sell_vol"):
+                vol_pts -= 2.5
         else:
             if obv_t == "FALLING":
                 vol_pts += 4.5
@@ -737,6 +813,8 @@ class StrategyEngine:
                 vol_pts += 1.5
             if last_close <= vwap * 1.005:
                 vol_pts += 3.5
+            if vol_info.get("heavy_sell_vol"):
+                vol_pts += 1.0
         vol_pts = max(0.0, min(15.0, round(vol_pts, 2)))
 
         # 5. ADX & Trend Strength (10 pts)
@@ -763,7 +841,7 @@ class StrategyEngine:
             rs_pts = min(10.0, rs_pts + 1.5)
         rs_pts = max(0.0, min(10.0, round(rs_pts, 1)))
 
-        # 7. Market Structure / SMC + FVG + OB (10 pts) with direction alignment penalty
+        # 7. Market Structure / SMC + FVG + OB (10 pts)
         smc_pts = 2.0
         has_fvg = False
         has_ob = False
@@ -774,7 +852,7 @@ class StrategyEngine:
                 struct_aligned = True
             elif smc_info["structure"] == "BEARISH_SMC":
                 smc_pts -= 1.5
-            if smc_info["bos_bull"] or smc_info["choch_bull"]:
+            if smc_info["bos_bull"] or smc_info["choch_bull"] or smc_info.get("consolidation_break_bull"):
                 smc_pts += 2.0
             if smc_info["sweep_low"]:
                 smc_pts += 1.0
@@ -816,6 +894,8 @@ class StrategyEngine:
             block_reasons.append("Core trend misalignment")
         if obv_opposed and rvol < 0.85 and not early_ready:
             block_reasons.append("Opposed OBV with weak RVOL")
+        if direction == "LONG" and vol_info.get("heavy_sell_vol") and not early_ready:
+            block_reasons.append("Heavy sell volume warning")
         if regime == "Sideways" and adx_v < 16.0 and not early_ready:
             block_reasons.append("Sideways weak ADX")
         if regime == "High Volatility" and (not obv_aligned) and rvol < 0.90:
@@ -824,6 +904,8 @@ class StrategyEngine:
         hard_block = len(block_reasons) > 0
         if early_ready and not hard_block:
             mode = "EARLY_BREAKOUT"
+        elif smc_info.get("consolidation_break_bull") and direction == "LONG":
+            mode = "CONSOLIDATION_BREAK"
         elif retest_ok and (has_fvg or has_ob):
             mode = "SMC_FVG_RETEST"
         elif retest_ok:
@@ -952,7 +1034,8 @@ class StrategyEngine:
         else:
             quality = "NO_TRADE"
 
-        vol_label = f"RVOL {vol_info['rvol_20']}x | OBV {vol_info['obv_trend']}"
+        vol_extra = " | PB_VOL_OK" if vol_info.get("healthy_pullback_vol") else (" | HEAVY_SELL" if vol_info.get("heavy_sell_vol") else "")
+        vol_label = f"RVOL {vol_info['rvol_20']}x | OBV {vol_info['obv_trend']}{vol_extra}"
         rs_summary = f"RSvsBTC:{rs_info['spread_pct']:+.1f}%"
         smc_tag = f"{smc_info['structure']}({'ALIGNED' if best_eval['struct_aligned'] else 'MIXED'})"
         diagnostics = {
