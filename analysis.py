@@ -175,7 +175,6 @@ class StrategyEngine:
         rvol_20 = round(curr_vol / max(sma20, 1e-9), 2)
         rvol_50 = round(curr_vol / max(sma50, 1e-9), 2)
 
-        # Volume structure from image 1: low-volume pullback + high-volume bullish bar vs heavy selloff
         healthy_pullback_vol = False
         heavy_sell_vol = False
         if len(df) >= 4:
@@ -314,6 +313,7 @@ class StrategyEngine:
                 "sweep_high": False,
                 "consolidation_break_bull": False,
                 "discount_mid": None,
+                "premium_mid": None,
                 "support": float(df["low"].min()) if df is not None and not df.empty else 0.0,
                 "resistance": float(df["high"].max()) if df is not None and not df.empty else 0.0,
                 "swing_low": float(df["low"].min()) if df is not None and not df.empty else 0.0,
@@ -361,7 +361,6 @@ class StrategyEngine:
         sweep_low = (last_low < prev_low - min_move * 0.35) and (last_close > prev_low)
         sweep_high = (last_high > prev_high + min_move * 0.35) and (last_close < prev_high)
 
-        # Consolidation compression followed by breakout (Image 3)
         consolidation_break_bull = False
         if len(df) >= 10:
             box_high = float(np.max(highs[-9:-2]))
@@ -370,13 +369,15 @@ class StrategyEngine:
             if box_span_pct <= 4.5 and float(closes[-2]) > box_high and last_close >= box_high * 0.996:
                 consolidation_break_bull = True
 
-        # Lower-half / discount zone from last swing or candle range (Images 4-10)
         discount_mid = None
+        premium_mid = None
         if len(df) >= 3:
             c_prev_low = float(lows[-2])
             c_prev_high = float(highs[-2])
             if c_prev_high > c_prev_low:
-                discount_mid = c_prev_low + 0.5 * (c_prev_high - c_prev_low)
+                mid_p = c_prev_low + 0.5 * (c_prev_high - c_prev_low)
+                discount_mid = mid_p
+                premium_mid = mid_p
 
         bull_ob_zone = None
         bear_ob_zone = None
@@ -418,6 +419,7 @@ class StrategyEngine:
             "sweep_high": bool(sweep_high),
             "consolidation_break_bull": bool(consolidation_break_bull),
             "discount_mid": discount_mid,
+            "premium_mid": premium_mid,
             "support": prev_low,
             "resistance": prev_high,
             "swing_low": swing_low,
@@ -536,35 +538,146 @@ class StrategyEngine:
         bonus = 7.5 if (ready and rvol >= 1.50) else (5.5 if ready else 0.0)
         return ready, bonus
 
-    def _zone_entry_bounds(self, direction, price, atr, smc_info):
-        """Refine entry band using relevant OB / FVG / lower-half discount zone when close to current price."""
-        default_low = price - 0.24 * atr
-        default_high = price + 0.16 * atr
-        if not smc_info:
-            return default_low, default_high
+    def _extract_ltf_zones(self, direction, df, price):
+        """Find valid, unmitigated FVG and Order Block zones for LONG or SHORT."""
+        if df is None or len(df) < 5:
+            return []
+        highs = df["high"].astype(float).values
+        lows = df["low"].astype(float).values
+        closes = df["close"].astype(float).values
+        opens = df["open"].astype(float).values
 
         zones = []
+        lookback = min(18, len(df) - 2)
+
         if direction == "LONG":
-            for z in (smc_info.get("bull_fvg_zone"), smc_info.get("bull_ob_zone")):
-                if z and len(z) == 2:
-                    z_low, z_high = min(float(z[0]), float(z[1])), max(float(z[0]), float(z[1]))
-                    if z_high <= price * 1.015 and z_low >= price * 0.94:
-                        zones.append((z_low, z_high))
-            disc_mid = smc_info.get("discount_mid")
-            if disc_mid and float(disc_mid) < price * 1.01 and float(disc_mid) > price * 0.94:
-                zones.append((min(price - 0.25 * atr, float(disc_mid)), min(price, float(disc_mid) + 0.12 * atr)))
+            for idx in range(len(df) - 1, len(df) - lookback, -1):
+                if idx < 2:
+                    break
+                if lows[idx] > highs[idx - 2]:
+                    z_low = float(highs[idx - 2])
+                    z_high = float(lows[idx])
+                    subsequent_closes = closes[idx + 1 :]
+                    invalidated = any(c < z_low for c in subsequent_closes) if len(subsequent_closes) > 0 else False
+                    if not invalidated and z_low >= price * 0.945 and z_high <= price * 1.008:
+                        zones.append(("FVG", z_low, z_high))
+                        break
+
+            for idx in range(len(df) - 2, len(df) - lookback, -1):
+                if idx < 1:
+                    break
+                if closes[idx] < opens[idx] and closes[idx + 1] > highs[idx]:
+                    z_low = float(lows[idx])
+                    z_high = float(highs[idx])
+                    subsequent_closes = closes[idx + 1 :]
+                    invalidated = any(c < z_low for c in subsequent_closes) if len(subsequent_closes) > 0 else False
+                    if not invalidated and z_low >= price * 0.945 and z_high <= price * 1.008:
+                        zones.append(("OB", z_low, z_high))
+                        break
         else:
-            for z in (smc_info.get("bear_fvg_zone"), smc_info.get("bear_ob_zone")):
-                if z and len(z) == 2:
-                    z_low, z_high = min(float(z[0]), float(z[1])), max(float(z[0]), float(z[1]))
-                    if z_low >= price * 0.985 and z_high <= price * 1.06:
-                        zones.append((z_low, z_high))
+            for idx in range(len(df) - 1, len(df) - lookback, -1):
+                if idx < 2:
+                    break
+                if highs[idx] < lows[idx - 2]:
+                    z_low = float(highs[idx])
+                    z_high = float(lows[idx - 2])
+                    subsequent_closes = closes[idx + 1 :]
+                    invalidated = any(c > z_high for c in subsequent_closes) if len(subsequent_closes) > 0 else False
+                    if not invalidated and z_low >= price * 0.992 and z_high <= price * 1.055:
+                        zones.append(("FVG", z_low, z_high))
+                        break
 
-        if not zones:
-            return default_low, default_high
+            for idx in range(len(df) - 2, len(df) - lookback, -1):
+                if idx < 1:
+                    break
+                if closes[idx] > opens[idx] and closes[idx + 1] < lows[idx]:
+                    z_low = float(lows[idx])
+                    z_high = float(highs[idx])
+                    subsequent_closes = closes[idx + 1 :]
+                    invalidated = any(c > z_high for c in subsequent_closes) if len(subsequent_closes) > 0 else False
+                    if not invalidated and z_low >= price * 0.992 and z_high <= price * 1.055:
+                        zones.append(("OB", z_low, z_high))
+                        break
 
-        best_low, best_high = zones[0]
-        return min(best_low, price), max(best_high, price * 0.999)
+        return zones
+
+    def _zone_entry_bounds(self, direction, price, atr, smc_info, df_1h=None, df_15m=None):
+        """Anchor entry zone to nearby FVG / OB / confluence for both LONG and SHORT and return source tag."""
+        default_low = price - 0.24 * atr
+        default_high = price + 0.16 * atr
+        candidates = []
+
+        if direction == "LONG":
+            for tf_df in (df_1h, df_15m):
+                for z_type, z_low, z_high in self._extract_ltf_zones("LONG", tf_df, price):
+                    candidates.append((z_type, z_low, z_high))
+
+            if smc_info:
+                for z_type, key in (("FVG", "bull_fvg_zone"), ("OB", "bull_ob_zone")):
+                    z = smc_info.get(key)
+                    if z and len(z) == 2:
+                        z_low, z_high = min(float(z[0]), float(z[1])), max(float(z[0]), float(z[1]))
+                        if z_low >= price * 0.945 and z_high <= price * 1.008:
+                            candidates.append((z_type, z_low, z_high))
+
+            if not candidates:
+                disc_mid = (smc_info or {}).get("discount_mid")
+                if disc_mid and price * 0.95 <= float(disc_mid) <= price * 1.005:
+                    return (
+                        min(float(disc_mid) - 0.15 * atr, price - 0.20 * atr),
+                        min(float(disc_mid) + 0.10 * atr, price),
+                        "DISCOUNT_MID",
+                    )
+                return default_low, default_high, "ATR_STRUCTURE"
+
+            fvg_list = [(lo, hi) for t, lo, hi in candidates if t == "FVG"]
+            ob_list = [(lo, hi) for t, lo, hi in candidates if t == "OB"]
+            for f_lo, f_hi in fvg_list:
+                for o_lo, o_hi in ob_list:
+                    overlap_low = max(f_lo, o_lo)
+                    overlap_high = min(f_hi, o_hi)
+                    if overlap_low <= overlap_high:
+                        return overlap_low, min(overlap_high, price), "BULL_FVG+OB_CONFLUENCE"
+
+            candidates.sort(key=lambda item: abs(price - item[2]))
+            best_type, best_low, best_high = candidates[0]
+            return best_low, min(best_high, price), f"BULL_{best_type}"
+
+        else:
+            for tf_df in (df_1h, df_15m):
+                for z_type, z_low, z_high in self._extract_ltf_zones("SHORT", tf_df, price):
+                    candidates.append((z_type, z_low, z_high))
+
+            if smc_info:
+                for z_type, key in (("FVG", "bear_fvg_zone"), ("OB", "bear_ob_zone")):
+                    z = smc_info.get(key)
+                    if z and len(z) == 2:
+                        z_low, z_high = min(float(z[0]), float(z[1])), max(float(z[0]), float(z[1]))
+                        if z_low >= price * 0.992 and z_high <= price * 1.055:
+                            candidates.append((z_type, z_low, z_high))
+
+            if not candidates:
+                prem_mid = (smc_info or {}).get("premium_mid")
+                if prem_mid and price * 0.995 <= float(prem_mid) <= price * 1.05:
+                    return (
+                        max(float(prem_mid) - 0.10 * atr, price),
+                        max(float(prem_mid) + 0.15 * atr, price + 0.20 * atr),
+                        "PREMIUM_MID",
+                    )
+                return default_low, default_high, "ATR_STRUCTURE"
+
+            fvg_list = [(lo, hi) for t, lo, hi in candidates if t == "FVG"]
+            ob_list = [(lo, hi) for t, lo, hi in candidates if t == "OB"]
+            for f_lo, f_hi in fvg_list:
+                for o_lo, o_hi in ob_list:
+                    overlap_low = max(f_lo, o_lo)
+                    overlap_high = min(f_hi, o_hi)
+                    if overlap_low <= overlap_high:
+                        return max(overlap_low, price), overlap_high, "BEAR_FVG+OB_CONFLUENCE"
+
+            candidates.sort(key=lambda item: abs(item[1] - price))
+            best_type, best_low, best_high = candidates[0]
+            return max(best_low, price), best_high, f"BEAR_{best_type}"
 
     def calculate_risk_management(
         self,
@@ -577,13 +690,18 @@ class StrategyEngine:
         entry_low=None,
         entry_high=None,
         smc_info=None,
+        df_1h=None,
+        df_15m=None,
     ):
         """Place stop loss behind structure/liquidity buffer to reduce premature stop-outs."""
         price = float(current_price)
         atr = max(float(atr_val or 0.0), price * 0.0035)
+        zone_source = "MANUAL_ZONE"
 
         if entry_low is None or entry_high is None:
-            auto_low, auto_high = self._zone_entry_bounds(direction, price, atr, smc_info)
+            auto_low, auto_high, zone_source = self._zone_entry_bounds(
+                direction, price, atr, smc_info, df_1h=df_1h, df_15m=df_15m
+            )
             e_low = float(entry_low) if entry_low and float(entry_low) > 0 else auto_low
             e_high = float(entry_high) if entry_high and float(entry_high) > 0 else auto_high
         else:
@@ -650,6 +768,7 @@ class StrategyEngine:
             "entry_low": round(e_low, 8),
             "entry_high": round(e_high, 8),
             "entry_price": round(entry_ref, 8),
+            "zone_source": zone_source,
             "stop_loss": round(sl, 8),
             "stop_loss_far": round(max(safe_sl, 0.0), 8),
             "take_profits": [round(max(tp1, 0.0), 8), round(max(tp2, 0.0), 8), round(max(tp3, 0.0), 8)],
@@ -686,7 +805,6 @@ class StrategyEngine:
             direction, df_4h, df_1h, df_15m, vol_info, smc_info, regime
         )
 
-        # 1. Multi-timeframe trend (20 pts) + HTF/LTF alignment (4H/1D bias + 1H/15M execution)
         if direction == "LONG":
             w_ok = tf_1w["bias"] in ("BULLISH", "IMPROVING")
             d_ok = tf_1d["bias"] in ("BULLISH", "IMPROVING")
@@ -714,7 +832,6 @@ class StrategyEngine:
         core_trend_ok = ((w_ok and (d_ok or h4_ok)) or (early_ready and (d_ok or h4_ok or h1_ok))) and not h1_opposed
         mtf_pts = max(0.0, min(20.0, mtf_pts))
 
-        # 2. Donchian Combo Breakout, Consolidation Break & Retest (20 pts)
         dc_hits = 0
         for length in (20, 40, 55, 100):
             ch = donchian[length]
@@ -767,11 +884,9 @@ class StrategyEngine:
         )
         dc_pts = max(0.0, dc_pts)
 
-        # 3. Time Series Momentum (15 pts)
         ts_raw = tsmom_info["score_long"] if direction == "LONG" else tsmom_info["score_short"]
         ts_pts = round(max(0.0, min(15.0, ts_raw * 15.0 + (2.0 if early_ready else 0.0))), 2)
 
-        # 4. Volume Expansion & Volume-Price Quality (15 pts)
         rvol = float(vol_info.get("rvol_20") or 1.0)
         obv_t = vol_info.get("obv_trend", "FLAT")
         vwap = float(vol_info.get("vwap") or last_close)
@@ -817,7 +932,6 @@ class StrategyEngine:
                 vol_pts += 1.0
         vol_pts = max(0.0, min(15.0, round(vol_pts, 2)))
 
-        # 5. ADX & Trend Strength (10 pts)
         adx_v = float(adx_info["adx"].iloc[-1])
         p_di = float(adx_info["plus_di"].iloc[-1])
         m_di = float(adx_info["minus_di"].iloc[-1])
@@ -835,13 +949,11 @@ class StrategyEngine:
             adx_pts += 3.5
         adx_pts = min(10.0, round(adx_pts, 2))
 
-        # 6. Relative Strength vs benchmark (10 pts)
         rs_pts = float(rs_info["rs_long"] if direction == "LONG" else rs_info["rs_short"])
         if early_ready and rs_pts < 5.5:
             rs_pts = min(10.0, rs_pts + 1.5)
         rs_pts = max(0.0, min(10.0, round(rs_pts, 1)))
 
-        # 7. Market Structure / SMC + FVG + OB (10 pts)
         smc_pts = 2.0
         has_fvg = False
         has_ob = False
@@ -1055,6 +1167,8 @@ class StrategyEngine:
             resistance=smc_info["resistance"],
             regime=regime,
             smc_info=smc_info,
+            df_1h=df_1h,
+            df_15m=df_15m,
         )
 
         details = {
@@ -1062,6 +1176,7 @@ class StrategyEngine:
             "effective_risk_budget_pct": rm["effective_risk_budget_pct"],
             "position_size_units": rm["position_size_units"],
             "stop_loss_far": rm["stop_loss_far"],
+            "zone_source": rm["zone_source"],
             "quality": quality,
             "regime": regime,
             "tf_1d": tf_1d["text"],
@@ -1105,6 +1220,7 @@ class StrategyEngine:
                 "score": best_score,
                 "entry_low": rm["entry_low"],
                 "entry_high": rm["entry_high"],
+                "zone_source": rm["zone_source"],
                 "stop_loss": rm["stop_loss"],
                 "take_profits": rm["take_profits"],
                 "reason": f"WAIT — NO TRADE ({reason_note} | {regime})",
@@ -1114,7 +1230,7 @@ class StrategyEngine:
         bd = best_eval["breakdown"]
         tag_mode = "EARLY_BREAKOUT" if best_eval["entry_mode"] == "EARLY_BREAKOUT" else best_eval["entry_mode"]
         reason_txt = (
-            f"{tag_mode} {best_dir} [{quality}] in {regime} | "
+            f"{tag_mode} {best_dir} [{quality}] in {regime} | Zone:{rm['zone_source']} | "
             f"MTF:{bd['mtf']}/20, DC:{bd['donchian']}/20, TSMOM:{bd['tsmom']}/15, "
             f"Vol:{bd['volume']}/15, ADX:{bd['adx']}/10, RS:{bd['rs']}/10, SMC:{bd['smc']}/10"
         )
@@ -1126,6 +1242,7 @@ class StrategyEngine:
             "entry_low": rm["entry_low"],
             "entry_high": rm["entry_high"],
             "entry_price": rm["entry_price"],
+            "zone_source": rm["zone_source"],
             "stop_loss": rm["stop_loss"],
             "take_profits": rm["take_profits"],
             "reason": reason_txt,
