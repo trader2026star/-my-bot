@@ -1058,4 +1058,395 @@ def analyze_symbol(
         if not resolved or not daily or len(daily) < 4:
             if manual:
                 tg_send(
-                    f"❌ الأصل <code>{sym_label}</code> غير متوفر حال
+                    f"❌ الأصل <code>{sym_label}</code> غير متوفر حالياً أو بياناته غير كافية.",
+                    chat_id,
+                )
+            return False, None
+
+        h4 = _safe_secondary_tf(symbol_raw, "4h", 220, use_cache)
+        h1 = _safe_secondary_tf(symbol_raw, "1h", 220, use_cache)
+        m15 = _safe_secondary_tf(symbol_raw, "15m", 160, use_cache)
+
+        active_pos = None
+        if manual:
+            try:
+                active_pos = _find_active_position(resolved)
+            except Exception:
+                active_pos = None
+
+        if btc_bullish is None:
+            try:
+                btc_bullish = get_btc_bullish_status(force=False)
+            except Exception:
+                btc_bullish = True
+
+        btc_closes = None
+        if asset_type == "crypto":
+            try:
+                btc_closes = get_btc_closes(force=False)
+            except Exception:
+                btc_closes = None
+
+        _inc_stat("scanned_pairs", 1)
+        direction, price, signal = engine.analyze_multi_timeframe(
+            ohlcv_daily=daily,
+            ohlcv_4h=h4,
+            ohlcv_1h=h1,
+            ohlcv_15m=m15,
+            asset_type=asset_type,
+            btc_bullish=btc_bullish,
+            btc_closes=btc_closes,
+        )
+
+        market_tag = {
+            "crypto": "🪙 Crypto",
+            "stock": "📈 Stocks / ETFs",
+            "forex": "💱 Forex / Metals",
+            "index": "🏦 Indices",
+        }.get(asset_type, "🪙 Crypto")
+        venue_tag = "BingX" if asset_type == "crypto" else "Yahoo Finance"
+        details = (signal or {}).get("details") or {}
+        try:
+            sig_score = int((signal or {}).get("score") or 0)
+        except Exception:
+            sig_score = 0
+
+        if direction in ("LONG", "SHORT") and _passes_strict_filters(
+            direction, signal, details, manual=manual
+        ):
+            if not manual:
+                if _has_max_open_positions():
+                    return False, signal
+                if _is_duplicate_active_position(resolved):
+                    return False, signal
+                if direction_counts is not None:
+                    if direction_counts.get("TOTAL", 0) >= MAX_TOTAL_SIGNALS_PER_SCAN:
+                        return False, signal
+                    if direction_counts.get(direction, 0) >= MAX_PER_DIRECTION_PER_SCAN:
+                        return False, signal
+                    if (
+                        asset_type == "crypto"
+                        and direction_counts.get("CRYPTO", 0) >= MAX_CRYPTO_PER_SCAN
+                    ):
+                        return False, signal
+                    if (
+                        asset_type in ("stock", "forex", "index")
+                        and direction_counts.get("EQUITY_FX", 0) >= MAX_STOCKS_PER_SCAN
+                    ):
+                        return False, signal
+
+            key = f"{_extract_base_symbol(resolved)}:{direction}"
+            now_ts = time.time()
+            with cache_lock:
+                last_sent = _sent_signals_cache.get(key, 0)
+                if not manual and (now_ts - last_sent) < SIGNAL_COOLDOWN_SECONDS:
+                    return False, signal
+
+            d = decimals_for(price)
+            tps = list(signal.get("take_profits") or [])
+            while len(tps) < 3:
+                tps.append(0)
+            final_target = signal.get("final_target") or details.get("final_target") or tps[2]
+            rr_text = signal.get("rr_ratio") or details.get("rr_ratio") or _calc_rr(
+                signal.get("entry_low"),
+                signal.get("entry_high"),
+                signal.get("stop_loss"),
+                tps[1],
+            )
+            invalidation_val = signal.get("invalidation_level") or details.get("invalidation_level") or signal.get("stop_loss")
+            expiry_text = signal.get("signal_expiry") or details.get("time_window") or "خلال 24.0 ساعة (24 شمعة 1h)"
+
+            dir_badge = "🟢 LONG (شراء)" if direction == "LONG" else "🔴 SHORT (بيع)"
+            invalidation_txt = (
+                f"إغلاق شمعة أسفل مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو كسر الهيكل الصاعد."
+                if direction == "LONG"
+                else f"إغلاق شمعة أعلى مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو اختراق الهيكل الهابط."
+            )
+
+            pos_note = ""
+            if manual and active_pos:
+                pos_note = (
+                    f"\n📌 <b>تنبيه: توجد صفقة نشطة بالفعل</b> (<code>{active_pos.get('direction')}</code> | "
+                    f"دخول: <code>{format_num(active_pos.get('entry_price'), d)}</code> | "
+                    f"وقف: <code>{format_num(active_pos.get('stop_loss'), d)}</code>)\n"
+                )
+            else:
+                pos_note = "\n"
+
+            msg = (
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"🏛️ <b>INSTITUTIONAL SMC V1.0 — {dir_badge}</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"📊 <b>اسم الأصل:</b> <code>{resolved}</code>\n"
+                f"🏷️ <b>السوق:</b> {market_tag} | 🏦 <b>المصدر:</b> {venue_tag}\n"
+                f"💵 <b>السعر الحالي:</b> <code>{format_num(price, d)}</code>\n"
+                f"⭐ <b>التقييم من 100:</b> <code>{sig_score}/100</code> ({details.get('quality', 'STRONG')})\n"
+                f"🧭 <b>الاتجاه على الفريمات:</b> <code>{details.get('tf_alignment', 'N/A')}</code>\n"
+                f"🌊 <b>حالة السوق:</b> <code>{details.get('regime', 'Trend')}</code> | <code>{details.get('volume_label', 'N/A')}</code>\n"
+                f"💧 <b>منطقة السيولة:</b> <code>{details.get('liquidity_zone_desc', 'Liquidity Pool')}</code>\n"
+                f"📍 <b>منطقة الدخول:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code> ({signal.get('zone_source', 'ZONE')})"
+                f"{pos_note}"
+                f"🛑 <b>وقف الخسارة:</b> <code>{format_num(signal.get('stop_loss'), d)}</code>\n"
+                f"🥇 <b>TP1 (1R):</b> <code>{format_num(tps[0], d)}</code>\n"
+                f"🥈 <b>TP2 (2R):</b> <code>{format_num(tps[1], d)}</code>\n"
+                f"🥉 <b>TP3 (3R):</b> <code>{format_num(tps[2], d)}</code>\n"
+                f"🏁 <b>الهدف النهائي:</b> <code>{format_num(final_target, d)}</code>\n"
+                f"⚖️ <b>نسبة العائد إلى المخاطرة:</b> <code>{rr_text}</code>\n"
+                f"⚙️ <b>الرافعة المقترحة:</b> <code>{details.get('suggested_leverage', '3x (معتدلة)')}</code>\n"
+                f"⏳ <b>النافذة الزمنية / الصلاحية:</b> <code>{expiry_text}</code>\n"
+                f"📐 <b>Size ({details.get('effective_risk_budget_pct', 1.0)}% Risk):</b> <code>{details.get('position_size_units', 'N/A')}</code> units\n\n"
+                f"✅ <b>أدلة التأكيد:</b> <code>{details.get('confirmation_evidence', 'Structure + Liquidity')}</code>\n"
+                f"🧠 <b>سبب الدخول:</b>\n<code>{signal.get('reason', '')}</code>\n"
+                f"⚠️ <b>مستوى إبطال الفكرة:</b> <code>{format_num(invalidation_val, d)}</code> — {invalidation_txt}"
+            )
+            sent = tg_send(msg, chat_id)
+            if sent:
+                _inc_stat("signals_sent", 1)
+                with cache_lock:
+                    _sent_signals_cache[key] = now_ts
+                save_tracked_position(signal, symbol_raw, resolved)
+                if not manual and direction_counts is not None:
+                    direction_counts["TOTAL"] = direction_counts.get("TOTAL", 0) + 1
+                    direction_counts[direction] = direction_counts.get(direction, 0) + 1
+                    if asset_type == "crypto":
+                        direction_counts["CRYPTO"] = direction_counts.get("CRYPTO", 0) + 1
+                    else:
+                        direction_counts["EQUITY_FX"] = (
+                            direction_counts.get("EQUITY_FX", 0) + 1
+                        )
+            return sent, signal
+
+        if manual:
+            reason = (signal or {}).get("reason") or "WAIT — NO TRADE"
+            l_d = (details.get("diagnostics") or {}).get("LONG") or {}
+            diag_text = (
+                f"• المرشح: {details.get('best_candidate', 'SMC-V1')}\n"
+                f"• الحالة: {l_d.get('1m', 'N/A')}\n"
+                f"• الفريمات: {l_d.get('1w', 'N/A')}\n"
+                f"• السيولة/الزخم: {l_d.get('1d', 'N/A')}\n"
+                f"• التأكيد: {l_d.get('15m', 'N/A')}"
+            )
+            pos_block = ""
+            if active_pos:
+                d_pos = decimals_for(price or active_pos.get("entry_price"))
+                pos_block = (
+                    f"\n📌 <b>صفقة نشطة:</b> <code>{active_pos.get('direction')}</code> | "
+                    f"دخول: <code>{format_num(active_pos.get('entry_price'), d_pos)}</code> | "
+                    f"وقف: <code>{format_num(active_pos.get('stop_loss'), d_pos)}</code> | "
+                    f"حالة: <code>{active_pos.get('last_action', 'NEW')}</code>\n"
+                )
+            tg_send(
+                f"⚪ <code>{resolved}</code>\n"
+                f"<code>{reason}</code>\n"
+                f"{pos_block}"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "📌 Institutional Smart Money + Trend Following V1.0 (Signal Only)\n\n"
+                f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
+                chat_id,
+            )
+        return False, signal
+    except Exception as exc:
+        _inc_stat("errors", 1)
+        logger.exception("Analyze %s error: %s", symbol_raw, exc)
+        if manual:
+            tg_send(
+                f"⚪ <code>{sym_label}</code>\n"
+                "<code>WAIT — NO TRADE (تعذر إتمام الفحص المؤقت لبعض الفريمات، جرّب مجدداً بعد قليل)</code>",
+                chat_id,
+            )
+        return False, None
+
+
+def run_full_scan(chat_id=None):
+    if not scan_lock.acquire(blocking=False):
+        if chat_id:
+            tg_send("⏳ يوجد فحص قيد التشغيل حاليًا.", chat_id)
+        return
+    try:
+        try:
+            monitor_tracked_positions(chat_id=chat_id)
+        except Exception as exc:
+            logger.debug("Monitor step error: %s", exc)
+
+        btc_bullish = get_btc_bullish_status(force=True)
+        macro_info = get_macro_long_regime(force=True)
+        if chat_id:
+            tg_send(
+                "🏛️ جارٍ فحص السوق وفق استراتيجية SMC + Trend Following V1.0...\n"
+                f"{macro_info.get('summary', '')}",
+                chat_id,
+            )
+        symbols = get_full_market_universe(
+            auto_scan=(chat_id is None), manual_scan=(chat_id is not None)
+        )
+        found = 0
+        direction_counts = {
+            "TOTAL": 0,
+            "LONG": 0,
+            "SHORT": 0,
+            "CRYPTO": 0,
+            "EQUITY_FX": 0,
+        }
+        for sym in symbols:
+            try:
+                ok, _ = analyze_symbol(
+                    sym,
+                    chat_id=chat_id,
+                    manual=False,
+                    direction_counts=direction_counts,
+                    btc_bullish=btc_bullish,
+                )
+                if ok:
+                    found += 1
+            except Exception as exc:
+                _inc_stat("errors", 1)
+                logger.debug("Scan skip %s: %s", sym, exc)
+            time.sleep(0.03)
+
+        with stats_lock:
+            stats_snap = dict(scan_stats)
+        logger.info(
+            "Market scan complete: total=%s, found=%s, stats=%s",
+            len(symbols),
+            found,
+            stats_snap,
+        )
+        if chat_id:
+            tg_send(
+                f"✅ انتهى فحص السوق.\n\n🔎 الأصول المفحوصة: {len(symbols)}\n🔥 فرص جاهزة: {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})",
+                chat_id,
+            )
+    except Exception as exc:
+        _inc_stat("errors", 1)
+        logger.exception("Full scan error: %s", exc)
+        if chat_id:
+            tg_send("❌ حدث خطأ أثناء الفحص.", chat_id)
+    finally:
+        scan_lock.release()
+
+
+def background_auto_scheduler():
+    time.sleep(12)
+    while True:
+        try:
+            if TELEGRAM_CHAT_ID:
+                logger.info(
+                    "Auto scheduler starting cycle (every %ss)",
+                    SCAN_INTERVAL_SECONDS,
+                )
+                run_full_scan()
+                logger.info("Auto scheduler finished cycle")
+            else:
+                logger.warning("Scheduler skipped: TELEGRAM_CHAT_ID is empty")
+        except Exception as exc:
+            logger.exception("Scheduler error: %s", exc)
+        time.sleep(SCAN_INTERVAL_SECONDS)
+
+
+HELP_TEXT = (
+    "🏛️ INSTITUTIONAL SMART MONEY + TREND V1.0\n━━━━━━━━━━━━━━━━━━\n\n"
+    "📌 أرسل أي رمز (مثل BTC أو ETH أو SOL أو AAPL) للفحص الفوري.\n"
+    "🔍 أرسل /scan لفحص السوق ومتابعة الصفقات.\n"
+    "🌐 أرسل /regime لملخص حالة السوق والاتجاه.\n"
+    "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
+    "💚 أرسل /health للتحقق من حالة البوت.\n"
+    "📌 Signal Only — لا يتم تنفيذ أي أمر تلقائيًا."
+)
+
+
+def handle_update(data):
+    try:
+        message = data.get("message") or data.get("edited_message")
+        if not message:
+            return
+        chat_id = message.get("chat", {}).get("id")
+        text = (message.get("text") or "").strip()
+        if not chat_id or not text:
+            return
+        if ALLOWED_CHAT_IDS and str(chat_id) not in ALLOWED_CHAT_IDS:
+            return
+        parts = text.split()
+        cmd = parts[0].split("@")[0].lower()
+        if cmd in ("/start", "/help"):
+            tg_send(HELP_TEXT, chat_id)
+        elif cmd == "/health":
+            tg_send("🟢 <b>BOT ONLINE</b> — Institutional SMC + Trend V1.0", chat_id)
+        elif cmd == "/regime":
+            info = get_macro_long_regime(force=True)
+            tg_send(
+                f"🌐 حالة السوق والسيولة\n━━━━━━━━━━━━━━━━━━\n{info['summary']}",
+                chat_id,
+            )
+        elif cmd in ("/scan", "/gainers"):
+            threading.Thread(
+                target=run_full_scan, args=(chat_id,), daemon=True
+            ).start()
+        elif cmd == "/positions":
+            pos_list = get_active_positions()
+            if not pos_list:
+                tg_send("📭 لا توجد صفقات نشطة حالياً.", chat_id)
+            else:
+                lines = ["🛡️ الصفقات المتابعة حاليًا:\n"]
+                for p in pos_list:
+                    d = decimals_for(p["entry_price"])
+                    lines.append(
+                        f"• {p['resolved']} ({p['direction']}) | دخول: {format_num(p['entry_price'], d)} | "
+                        f"وقف: {format_num(p['stop_loss'], d)} | "
+                        f"TP1: {format_num(p['tp1'], d)} | TP2: {format_num(p['tp2'], d)} | "
+                        f"حالة: {p['last_action']}"
+                    )
+                tg_send("\n".join(lines), chat_id)
+        elif cmd == "/clearpos":
+            clear_tracked_positions()
+            tg_send("🧹 تم مسح قائمة الصفقات المتابعة.", chat_id)
+        else:
+            analyze_symbol(parts[0], chat_id=chat_id, manual=True)
+    except Exception:
+        logger.exception("handle_update error")
+
+
+@app.route("/")
+def index():
+    with stats_lock:
+        stats_snap = dict(scan_stats)
+    return jsonify(
+        {
+            "status": "running",
+            "strategy": "INSTITUTIONAL_SMC_TREND_V1",
+            "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
+            "stats": stats_snap,
+        }
+    )
+
+
+@app.route("/health")
+def health():
+    return "OK", 200
+
+
+@app.route("/tg-webhook", methods=["POST"])
+def telegram_webhook():
+    data = request.get_json(silent=True) or {}
+    uid = data.get("update_id")
+    with _seen_lock:
+        if uid is not None and uid in _seen_updates:
+            return "OK", 200
+        if uid is not None:
+            _seen_updates.append(uid)
+    threading.Thread(target=handle_update, args=(data,), daemon=True).start()
+    return "OK", 200
+
+
+def bootstrap():
+    db_init()
+    logger.info("Bot bootstrapped with INSTITUTIONAL_SMC_TREND_V1.")
+    threading.Thread(target=configure_webhook, daemon=True).start()
+    threading.Thread(target=background_auto_scheduler, daemon=True).start()
+
+
+bootstrap()
+
+if __name__ == "__main__":
+    app.run(
+        host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True
+    )
