@@ -746,6 +746,45 @@ class StrategyEngine:
             best_type, best_low, best_high = candidates[0]
             return max(best_low, price), best_high, f"BEAR_{best_type}"
 
+    def _suggest_leverage(self, risk_pct, regime):
+        try:
+            r = float(risk_pct or 0.0)
+        except Exception:
+            r = 4.5
+        if str(regime) == "High Volatility" or r >= 4.0:
+            lev = 3
+        elif r >= 2.5:
+            lev = 5
+        else:
+            lev = 7
+        if str(regime) in ("Sideways", "Low Volatility") and lev > 5:
+            lev = 5
+        label = "متحفظة" if lev <= 3 else ("معتدلة" if lev <= 5 else "حذرة")
+        return f"{lev}x ({label})"
+
+    def _estimate_time_window(self, atr_pct, regime, entry_mode):
+        try:
+            a = float(atr_pct or 1.5)
+        except Exception:
+            a = 1.5
+        mode = str(entry_mode or "")
+        reg = str(regime or "")
+
+        if mode in ("IGNITION_START", "EARLY_BREAKOUT", "CONSOLIDATION_BREAK") or a >= 3.5:
+            hours = 12
+            bars = 12
+        elif reg in ("Strong Bullish Trend", "Strong Bearish Trend") or a >= 1.8:
+            hours = 18
+            bars = 18
+        elif reg in ("Sideways", "Low Volatility", "Accumulation", "Distribution"):
+            hours = 28
+            bars = 28
+        else:
+            hours = 24
+            bars = 24
+
+        return f"خلال {hours}.0 ساعة ({bars} شمعة 1h)"
+
     def calculate_risk_management(
         self,
         direction,
@@ -759,6 +798,8 @@ class StrategyEngine:
         smc_info=None,
         df_1h=None,
         df_15m=None,
+        atr_pct=None,
+        entry_mode=None,
     ):
         """Place stop loss behind structure/liquidity buffer to reduce premature stop-outs."""
         price = float(current_price)
@@ -830,6 +871,7 @@ class StrategyEngine:
         risk_amount_usd = self.capital * (eff_risk_pct / 100.0)
         units = risk_amount_usd / max(risk_per_unit, 1e-9)
         pos_units_str = f"{units:.4f}" if units < 10 else f"{units:.2f}"
+        calc_atr_pct = float(atr_pct) if atr_pct is not None else ((atr / max(price, 1e-9)) * 100.0)
 
         return {
             "entry_low": round(e_low, 8),
@@ -842,6 +884,8 @@ class StrategyEngine:
             "risk_pct": risk_pct,
             "effective_risk_budget_pct": eff_risk_pct,
             "position_size_units": pos_units_str,
+            "suggested_leverage": self._suggest_leverage(risk_pct, regime),
+            "time_window": self._estimate_time_window(calc_atr_pct, regime, entry_mode),
         }
 
     def _score_direction(
@@ -1271,12 +1315,16 @@ class StrategyEngine:
             smc_info=smc_info,
             df_1h=df_1h,
             df_15m=df_15m,
+            atr_pct=atr_pct,
+            entry_mode=best_eval["entry_mode"],
         )
 
         details = {
             "risk_pct": rm["risk_pct"],
             "effective_risk_budget_pct": rm["effective_risk_budget_pct"],
             "position_size_units": rm["position_size_units"],
+            "suggested_leverage": rm.get("suggested_leverage", "3x (متحفظة)"),
+            "time_window": rm.get("time_window", "خلال 24.0 ساعة (24 شمعة 1h)"),
             "stop_loss_far": rm["stop_loss_far"],
             "zone_source": rm["zone_source"],
             "quality": quality,
