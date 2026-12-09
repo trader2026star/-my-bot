@@ -60,7 +60,8 @@ _http_session.headers.update(
 
 BASE_MIN_SCORE = int(os.environ.get("MIN_SIGNAL_SCORE", "70"))
 MAX_ALLOWED_RISK_PCT = float(os.environ.get("MAX_RISK_PCT", "12.0"))
-AUTO_MIN_SCORE = int(os.environ.get("AUTO_MIN_SCORE", "70"))
+AUTO_MIN_SCORE = int(os.environ.get("AUTO_MIN_SCORE", "73"))
+AUTO_MIN_RVOL = float(os.environ.get("AUTO_MIN_RVOL", "0.95"))
 MAX_AUTO_RISK_PCT = float(os.environ.get("MAX_AUTO_RISK_PCT", "5.0"))
 MAX_STOP_PCT = float(os.environ.get("MAX_STOP_PCT", "4.5"))
 ENABLE_NON_CRYPTO = os.environ.get("ENABLE_NON_CRYPTO", "false").strip().lower() in (
@@ -116,6 +117,13 @@ SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "600"))
 
 EXCLUDED_CRYPTO_PREFIXES = ("NCSK",)
 EXCLUDED_CRYPTO_SUFFIXES = ("2USD", "2CHF", "2EUR", "2GBP", "2JPY")
+
+LEAD_CRYPTO_SYMBOLS = [
+    "BTC/USDT:USDT",
+    "ETH/USDT:USDT",
+    "SOL/USDT:USDT",
+    "SUI/USDT:USDT",
+]
 
 US_STOCKS_AND_ETFS = [
     "SOXS",
@@ -229,7 +237,15 @@ def _passes_strict_filters(direction, signal, details, manual=False):
         rvol = float(details.get("rvol") or 0.0)
     except Exception:
         rvol = 0.0
-    if rvol <= 0.70 and not details.get("ignition_ready"):
+
+    regime = str(details.get("regime") or "")
+    strong_vol_override = bool(
+        (rvol >= 1.50 and bool(details.get("obv_aligned")))
+        or details.get("ignition_ready")
+    )
+    if regime == "News Volatility" and not strong_vol_override:
+        return False
+    if rvol < AUTO_MIN_RVOL and not strong_vol_override:
         return False
     return True
 
@@ -900,7 +916,7 @@ def get_macro_long_regime(force=False):
     leaders = (
         ["BTC/USDT:USDT", "ETH/USDT:USDT", "SPY", "^GSPC"]
         if ENABLE_NON_CRYPTO
-        else ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT", "SUI/USDT:USDT"]
+        else LEAD_CRYPTO_SYMBOLS
     )
     ready_count = 0
     lines = []
@@ -932,6 +948,40 @@ def get_macro_long_regime(force=False):
         else f"{title}\nبيانات العملات غير كافية حالياً"
     )
     return {"summary": summary, "ready_count": ready_count}
+
+
+def _build_leaders_diagnostics(btc_bullish=True):
+    btc_closes = get_btc_closes(force=False)
+    lines = []
+    for sym in LEAD_CRYPTO_SYMBOLS:
+        try:
+            resolved, daily, asset_type = fetch_ohlcv(sym, "1d", 220, use_cache=True)
+            if not resolved or not daily or len(daily) < 4:
+                continue
+            h4 = _safe_secondary_tf(sym, "4h", 220, True)
+            h1 = _safe_secondary_tf(sym, "1h", 220, True)
+            m15 = _safe_secondary_tf(sym, "15m", 160, True)
+            _, _, sig = engine.analyze_multi_timeframe(
+                ohlcv_daily=daily,
+                ohlcv_4h=h4,
+                ohlcv_1h=h1,
+                ohlcv_15m=m15,
+                asset_type=asset_type,
+                btc_bullish=btc_bullish,
+                btc_closes=btc_closes,
+            )
+            det = (sig or {}).get("details") or {}
+            sc = int((sig or {}).get("score") or 0)
+            rvol = det.get("rvol", "N/A")
+            cand = det.get("best_candidate", "SMC-V1")
+            reason = str((sig or {}).get("reason") or "")
+            short_reason = reason.split("(")[-1].split(")")[0] if "(" in reason and ")" in reason else reason[:45]
+            lines.append(
+                f"• {_extract_base_symbol(resolved)}: {cand} | RVOL {rvol}x | {short_reason} (Min {AUTO_MIN_SCORE})"
+            )
+        except Exception:
+            continue
+    return "\n".join(lines) if lines else "• لا تتوفر قراءة إضافية للعملات القيادية حالياً."
 
 
 def decimals_for(price):
@@ -1303,6 +1353,9 @@ def run_full_scan(chat_id=None):
                 logger.debug("Scan skip %s: %s", sym, exc)
             time.sleep(0.03)
 
+        leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
+        logger.info("Leaders check:\n%s", leaders_diag)
+
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
@@ -1313,7 +1366,8 @@ def run_full_scan(chat_id=None):
         )
         if chat_id:
             tg_send(
-                f"✅ انتهى فحص السوق.\n\n🔎 الأصول المفحوصة: {len(symbols)}\n🔥 فرص جاهزة: {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})",
+                f"✅ انتهى فحص السوق.\n\n🔎 الأصول المفحوصة: {len(symbols)}\n🔥 فرص جاهزة: {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
+                f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
                 chat_id,
             )
     except Exception as exc:
