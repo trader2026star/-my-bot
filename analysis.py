@@ -1235,4 +1235,328 @@ class StrategyEngine:
         side = str(direction or "LONG").upper()
         entry = float(entry_price or 0.0)
         sl = float(stop_loss or 0.0)
-        cur
+        cur = float(current_price or 0.0)
+        tps = list(take_profits or [])
+        tp1 = float(tps[0]) if len(tps) > 0 and tps[0] is not None else 0.0
+        tp2 = float(tps[1]) if len(tps) > 1 and tps[1] is not None else 0.0
+        tp3 = float(tps[2]) if len(tps) > 2 and tps[2] is not None else 0.0
+
+        if entry <= 0 or cur <= 0:
+            return {"action": "HOLD", "new_stop_loss": sl, "message": ""}
+
+        if side == "LONG":
+            if sl > 0 and cur <= sl:
+                return {
+                    "action": "STOP_HIT",
+                    "new_stop_loss": sl,
+                    "message": "❌ تم ملامسة/كسر وقف الخسارة وإبطال الصفقة.",
+                }
+            if tp3 > 0 and cur >= tp3:
+                return {
+                    "action": "TP3_REACHED",
+                    "new_stop_loss": max(sl, entry),
+                    "message": "🏁 تحقق الهدف الثالث (TP3 / 3R) بالكامل.",
+                }
+            if tp2 > 0 and cur >= tp2:
+                trail_sl = max(sl, tp1 if tp1 > 0 else entry)
+                return {
+                    "action": "TP2_REACHED",
+                    "new_stop_loss": trail_sl,
+                    "message": "🥈 تحقق الهدف الثاني (TP2) وتأمين الوقف عند TP1.",
+                }
+            if tp1 > 0 and cur >= tp1:
+                be_sl = max(sl, entry)
+                return {
+                    "action": "TP1_REACHED",
+                    "new_stop_loss": be_sl,
+                    "message": "🥇 تحقق الهدف الأول (TP1 / 1.5R) — يُنصح بتأمين جزء من الربح ونقل الوقف إلى نقطة الدخول.",
+                }
+        else:
+            if sl > 0 and cur >= sl:
+                return {
+                    "action": "STOP_HIT",
+                    "new_stop_loss": sl,
+                    "message": "❌ تم ملامسة/اختراق وقف الخسارة وإبطال الصفقة.",
+                }
+            if tp3 > 0 and cur <= tp3:
+                return {
+                    "action": "TP3_REACHED",
+                    "new_stop_loss": min(sl, entry) if sl > 0 else entry,
+                    "message": "🏁 تحقق الهدف الثالث (TP3 / 3R) بالكامل.",
+                }
+            if tp2 > 0 and cur <= tp2:
+                trail_sl = (
+                    min(sl, tp1) if (sl > 0 and tp1 > 0) else (tp1 if tp1 > 0 else entry)
+                )
+                return {
+                    "action": "TP2_REACHED",
+                    "new_stop_loss": trail_sl,
+                    "message": "🥈 تحقق الهدف الثاني (TP2) وتأمين الوقف عند TP1.",
+                }
+            if tp1 > 0 and cur <= tp1:
+                be_sl = min(sl, entry) if sl > 0 else entry
+                return {
+                    "action": "TP1_REACHED",
+                    "new_stop_loss": be_sl,
+                    "message": "🥇 تحقق الهدف الأول (TP1 / 1.5R) — يُنصح بتأمين جزء من الربح ونقل الوقف إلى نقطة الدخول.",
+                }
+
+        return {"action": "HOLD", "new_stop_loss": sl, "message": ""}
+
+    # ------------------------------------------------------------------
+    # Main Multi-Timeframe Swing Evaluation Entrypoint
+    # ------------------------------------------------------------------
+    def analyze_multi_timeframe(
+        self,
+        ohlcv_daily: Optional[List[Any]] = None,
+        ohlcv_4h: Optional[List[Any]] = None,
+        ohlcv_1h: Optional[List[Any]] = None,
+        ohlcv_15m: Optional[List[Any]] = None,
+        asset_type: str = "crypto",
+        btc_bullish: Optional[bool] = True,
+        btc_closes: Optional[List[float]] = None,
+    ) -> Tuple[str, float, Dict[str, Any]]:
+        df_4h_raw = self.prepare_dataframe(ohlcv_4h)
+        df_1h_raw = self.prepare_dataframe(ohlcv_1h)
+        df_15m_raw = self.prepare_dataframe(ohlcv_15m)
+        df_d_raw = self.prepare_dataframe(ohlcv_daily)
+
+        df_4h = self._closed_df(df_4h_raw)
+        if len(df_4h) < 8 and len(df_d_raw) >= 8:
+            df_4h = self._closed_df(df_d_raw)
+
+        df_1h = self._closed_df(df_1h_raw) if len(df_1h_raw) >= 5 else None
+        df_15m = self._closed_df(df_15m_raw) if len(df_15m_raw) >= 5 else None
+
+        if len(df_4h) < 5:
+            price = (
+                float(df_4h_raw["close"].iloc[-1]) if not df_4h_raw.empty else 0.0
+            )
+            return (
+                "WAIT",
+                price,
+                {
+                    "direction": "WAIT",
+                    "score": 0,
+                    "reason": "WAIT — NO TRADE (Insufficient closed 4H OHLCV bars)",
+                    "details": {
+                        "quality": "REJECTED",
+                        "regime": "Sideways Market",
+                        "best_candidate": "V139-SWING",
+                        "diagnostics": {
+                            "LONG": {
+                                "1m": "NO_DATA",
+                                "1w": "4H bars < 5",
+                                "1d": "N/A",
+                                "15m": "N/A",
+                            }
+                        },
+                    },
+                },
+            )
+
+        price = float(df_4h["close"].iloc[-1])
+        atr_series = self._calculate_atr(df_4h, 14)
+        atr = (
+            float(atr_series.iloc[-1])
+            if not atr_series.empty
+            else max(price * 0.015, 1e-8)
+        )
+        adx = self._calculate_adx(df_4h, 14)
+
+        struct_4h = self._analyze_structure(df_4h)
+        struct_1h = self._analyze_structure(df_1h) if df_1h is not None else None
+        liq_4h = self._detect_liquidity(df_4h, struct_4h, atr)
+        liq_1h = (
+            self._detect_liquidity(df_1h, struct_1h, atr)
+            if df_1h is not None
+            else None
+        )
+        of_4h = self._detect_order_flow(df_4h, struct_4h, atr)
+        of_1h = (
+            self._detect_order_flow(df_1h, struct_1h, atr)
+            if df_1h is not None
+            else None
+        )
+        vol_info = self._analyze_volume_intelligence(df_4h)
+        btc_ctx = self._analyze_btc_context(df_4h, df_1h, btc_bullish, btc_closes)
+        regime = self._classify_regime(df_4h, struct_4h, adx, atr)
+
+        conf_long_15m = self._check_15m_confirmation(df_15m, "LONG")
+        conf_short_15m = self._check_15m_confirmation(df_15m, "SHORT")
+
+        cand_long = self._score_direction(
+            "LONG",
+            price,
+            atr,
+            adx,
+            regime,
+            struct_4h,
+            struct_1h,
+            liq_4h,
+            liq_1h,
+            of_4h,
+            of_1h,
+            vol_info,
+            btc_ctx,
+            conf_long_15m,
+        )
+        cand_short = self._score_direction(
+            "SHORT",
+            price,
+            atr,
+            adx,
+            regime,
+            struct_4h,
+            struct_1h,
+            liq_4h,
+            liq_1h,
+            of_4h,
+            of_1h,
+            vol_info,
+            btc_ctx,
+            conf_short_15m,
+        )
+
+        best = cand_long if cand_long["score"] >= cand_short["score"] else cand_short
+        chosen_dir = best["direction"]
+        chosen_score = int(best["score"])
+        tier = self._quality_tier(chosen_score)
+
+        is_crypto_ok = str(asset_type or "crypto").lower() == "crypto"
+        qualified = (
+            is_crypto_ok
+            and chosen_score >= max(80, self.min_score)
+            and len(best["chase_reasons"]) == 0
+        )
+
+        tf_align = (
+            f"4H:{struct_4h['bias']} | 1H:{(struct_1h or struct_4h)['bias']} | "
+            f"{(conf_long_15m if chosen_dir == 'LONG' else conf_short_15m)['label']}"
+        )
+        liq_desc = (
+            f"BSL @ {liq_4h['bsl_pool']:.6g} | SSL @ {liq_4h['ssl_pool']:.6g} "
+            f"({'Sweep' if best['sweep_ok'] else 'Pool'})"
+        )
+        risk_rm = self.calculate_risk_management(
+            entry_price=best["entry_price"],
+            stop_loss=best["stop_loss"],
+            risk_pct=self.default_risk_pct,
+            regime=regime,
+        )
+
+        evidence_parts = []
+        if best["sweep_ok"]:
+            evidence_parts.append("LiquiditySweep")
+        if (
+            struct_4h.get("mss_bull")
+            or struct_4h.get("mss_bear")
+            or struct_4h.get("bos_bull")
+            or struct_4h.get("bos_bear")
+        ):
+            evidence_parts.append("BOS/MSS")
+        evidence_parts.append(best["zone_source"])
+        evidence_parts.append(vol_info["flow_phase"])
+        evidence_parts.append(
+            (conf_long_15m if chosen_dir == "LONG" else conf_short_15m)["summary"]
+        )
+        evidence_str = " + ".join(evidence_parts)
+
+        diagnostics = {
+            "LONG": {
+                "1m": f"Regime: {regime} | ADX: {adx:.1f} | NewsFilter: {self.news_filter_status}",
+                "1w": f"4H:{struct_4h['bias']} | 1H:{(struct_1h or struct_4h)['bias']} | BTC:{btc_ctx['btc_4h_bias']}",
+                "1d": f"{vol_info['vol_label']} | {vol_info['flow_phase']} | RS:{btc_ctx['rel_strength']:+.1f}%",
+                "15m": f"{conf_long_15m['label']} ({conf_long_15m['summary']}) | LongScore:{cand_long['score']}/100",
+            }
+        }
+
+        details: Dict[str, Any] = {
+            "quality": tier,
+            "tf_alignment": tf_align,
+            "regime": regime,
+            "volume_label": vol_info["vol_label"],
+            "liquidity_zone_desc": liq_desc,
+            "suggested_leverage": risk_rm["suggested_leverage"],
+            "effective_risk_budget_pct": risk_rm["effective_risk_budget_pct"],
+            "position_size_units": risk_rm["position_size_units"],
+            "risk_pct": best["risk_pct"],
+            "rvol": vol_info["rvol"],
+            "obv_aligned": best["obv_aligned"],
+            "ignition_ready": bool(
+                vol_info["vol_spike"]
+                and best["sweep_ok"]
+                and len(best["chase_reasons"]) == 0
+            ),
+            "confirmation_evidence": evidence_str,
+            "best_candidate": f"V139-{chosen_dir} ({chosen_score}/100)",
+            "final_target": best["final_target"],
+            "rr_ratio": f"1 : {best['tp2_rr']:.2f}",
+            "invalidation_level": best["stop_loss"],
+            "time_window": "حد أقصى 7 أيام (أو إلغاء فوري عند تغير الهيكل)",
+            "score_breakdown": best["breakdown"],
+            "news_filter": self.news_filter_status,
+            "diagnostics": diagnostics,
+        }
+
+        if qualified:
+            reason_txt = (
+                f"V139 {chosen_dir} [{tier}] in {regime} | Zone:{best['zone_source']} | "
+                f"4H:{best['breakdown']['4H_Trend']:.0f}/15, Str:{best['breakdown']['Structure']:.0f}/15, "
+                f"Liq:{best['breakdown']['Liquidity']:.0f}/15, MSS/BOS:{best['breakdown']['MSS_BOS']:.0f}/15, "
+                f"Zone:{best['breakdown']['OB_FVG']:.0f}/10, Vol:{best['breakdown']['Volume']:.0f}/10, "
+                f"BTC:{best['breakdown']['BTC']:.0f}/5, RS:{best['breakdown']['RS']:.0f}/5, 15M:{best['breakdown']['15M']:.0f}/10"
+            )
+            signal_payload: Dict[str, Any] = {
+                "signal_id": uuid.uuid4().hex[:16],
+                "direction": chosen_dir,
+                "score": chosen_score,
+                "entry_low": best["entry_low"],
+                "entry_high": best["entry_high"],
+                "entry_price": best["entry_price"],
+                "stop_loss": best["stop_loss"],
+                "take_profits": [best["tp1"], best["tp2"], best["tp3"]],
+                "final_target": best["final_target"],
+                "rr_ratio": f"1 : {best['tp2_rr']:.2f}",
+                "invalidation_level": best["stop_loss"],
+                "signal_expiry": "حد أقصى 7 أيام (أو إلغاء فوري عند تغير الهيكل)",
+                "zone_source": best["zone_source"],
+                "reason": reason_txt,
+                "details": details,
+            }
+            logger.info(
+                "V139 ACCEPTED %s score=%s/100 regime=%s rvol=%.2fx rr=%.2f",
+                chosen_dir,
+                chosen_score,
+                regime,
+                vol_info["rvol"],
+                best["tp2_rr"],
+            )
+            return chosen_dir, price, signal_payload
+
+        block_note = (
+            "Non-crypto asset filtered out"
+            if not is_crypto_ok
+            else (
+                " | ".join(best["chase_reasons"])
+                if best["chase_reasons"]
+                else f"Score {chosen_score}/100 < 80"
+            )
+        )
+        wait_reason = f"WAIT — NO TRADE ({block_note} | {regime})"
+        logger.debug(
+            "V139 REJECTED candidate=%s score=%s/100 reason=%s",
+            best["direction"],
+            chosen_score,
+            block_note,
+        )
+        return (
+            "WAIT",
+            price,
+            {
+                "direction": "WAIT",
+                "score": chosen_score,
+                "reason": wait_reason,
+                "details": details,
+            },
+        )
