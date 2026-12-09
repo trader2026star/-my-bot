@@ -60,8 +60,14 @@ _http_session.headers.update(
 
 BASE_MIN_SCORE = int(os.environ.get("MIN_SIGNAL_SCORE", "70"))
 MAX_ALLOWED_RISK_PCT = float(os.environ.get("MAX_RISK_PCT", "12.0"))
-AUTO_MIN_SCORE = int(os.environ.get("AUTO_MIN_SCORE", "73"))
+AUTO_MIN_SCORE = int(os.environ.get("AUTO_MIN_SCORE", "75"))
 AUTO_MIN_RVOL = float(os.environ.get("AUTO_MIN_RVOL", "0.95"))
+ALLOW_AUTO_EARLY_BREAKOUT = (
+    os.environ.get("ALLOW_AUTO_EARLY_BREAKOUT", "false").strip().lower()
+    in ("1", "true", "yes")
+)
+EARLY_BREAKOUT_MIN_SCORE = int(os.environ.get("EARLY_BREAKOUT_MIN_SCORE", "82"))
+HIGH_VOL_MIN_SCORE = int(os.environ.get("HIGH_VOL_MIN_SCORE", "79"))
 MAX_AUTO_RISK_PCT = float(os.environ.get("MAX_AUTO_RISK_PCT", "5.0"))
 MAX_STOP_PCT = float(os.environ.get("MAX_STOP_PCT", "4.5"))
 ENABLE_NON_CRYPTO = os.environ.get("ENABLE_NON_CRYPTO", "false").strip().lower() in (
@@ -238,10 +244,23 @@ def _passes_strict_filters(direction, signal, details, manual=False):
     except Exception:
         rvol = 0.0
 
+    reason_txt = str(signal.get("reason") or "").upper()
+    best_cand = str(details.get("best_candidate") or "").upper()
+    is_early_breakout = (
+        "EARLY_BREAKOUT" in reason_txt or "EARLY_BREAKOUT" in best_cand
+    )
+    if is_early_breakout:
+        if not ALLOW_AUTO_EARLY_BREAKOUT or score < EARLY_BREAKOUT_MIN_SCORE:
+            return False
+
     regime = str(details.get("regime") or "")
+    obv_ok = bool(details.get("obv_aligned"))
+    if regime == "High Volatility":
+        if score < HIGH_VOL_MIN_SCORE or not obv_ok:
+            return False
+
     strong_vol_override = bool(
-        (rvol >= 1.50 and bool(details.get("obv_aligned")))
-        or details.get("ignition_ready")
+        (rvol >= 1.50 and obv_ok) or details.get("ignition_ready")
     )
     if regime == "News Volatility" and not strong_vol_override:
         return False
@@ -975,13 +994,21 @@ def _build_leaders_diagnostics(btc_bullish=True):
             rvol = det.get("rvol", "N/A")
             cand = det.get("best_candidate", "SMC-V1")
             reason = str((sig or {}).get("reason") or "")
-            short_reason = reason.split("(")[-1].split(")")[0] if "(" in reason and ")" in reason else reason[:45]
+            short_reason = (
+                reason.split("(")[-1].split(")")[0]
+                if "(" in reason and ")" in reason
+                else reason[:45]
+            )
             lines.append(
-                f"• {_extract_base_symbol(resolved)}: {cand} | RVOL {rvol}x | {short_reason} (Min {AUTO_MIN_SCORE})"
+                f"• {_extract_base_symbol(resolved)}: {cand} ({sc}/100) | RVOL {rvol}x | {short_reason} (Min {AUTO_MIN_SCORE})"
             )
         except Exception:
             continue
-    return "\n".join(lines) if lines else "• لا تتوفر قراءة إضافية للعملات القيادية حالياً."
+    return (
+        "\n".join(lines)
+        if lines
+        else "• لا تتوفر قراءة إضافية للعملات القيادية حالياً."
+    )
 
 
 def decimals_for(price):
@@ -1196,15 +1223,29 @@ def analyze_symbol(
             tps = list(signal.get("take_profits") or [])
             while len(tps) < 3:
                 tps.append(0)
-            final_target = signal.get("final_target") or details.get("final_target") or tps[2]
-            rr_text = signal.get("rr_ratio") or details.get("rr_ratio") or _calc_rr(
-                signal.get("entry_low"),
-                signal.get("entry_high"),
-                signal.get("stop_loss"),
-                tps[1],
+            final_target = (
+                signal.get("final_target") or details.get("final_target") or tps[2]
             )
-            invalidation_val = signal.get("invalidation_level") or details.get("invalidation_level") or signal.get("stop_loss")
-            expiry_text = signal.get("signal_expiry") or details.get("time_window") or "خلال 24.0 ساعة (24 شمعة 1h)"
+            rr_text = (
+                signal.get("rr_ratio")
+                or details.get("rr_ratio")
+                or _calc_rr(
+                    signal.get("entry_low"),
+                    signal.get("entry_high"),
+                    signal.get("stop_loss"),
+                    tps[1],
+                )
+            )
+            invalidation_val = (
+                signal.get("invalidation_level")
+                or details.get("invalidation_level")
+                or signal.get("stop_loss")
+            )
+            expiry_text = (
+                signal.get("signal_expiry")
+                or details.get("time_window")
+                or "خلال 24.0 ساعة (24 شمعة 1h)"
+            )
 
             dir_badge = "🟢 LONG (شراء)" if direction == "LONG" else "🔴 SHORT (بيع)"
             invalidation_txt = (
