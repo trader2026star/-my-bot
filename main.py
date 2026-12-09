@@ -10,9 +10,7 @@ import warnings
 from collections import deque
 
 import ccxt
-import pandas as pd
 import requests
-import yfinance as yf
 from flask import Flask, jsonify, request
 
 from analysis import StrategyEngine
@@ -22,8 +20,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logging.getLogger("yfinance").setLevel(logging.CRITICAL)
-logger = logging.getLogger("MainBot")
+logger = logging.getLogger("MainBotV139")
 app = Flask(__name__)
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -58,25 +55,19 @@ _http_session.headers.update(
     }
 )
 
-BASE_MIN_SCORE = int(os.environ.get("MIN_SIGNAL_SCORE", "70"))
-MAX_ALLOWED_RISK_PCT = float(os.environ.get("MAX_RISK_PCT", "12.0"))
-AUTO_MIN_SCORE = int(os.environ.get("AUTO_MIN_SCORE", "75"))
-AUTO_MIN_RVOL = float(os.environ.get("AUTO_MIN_RVOL", "0.95"))
-ALLOW_AUTO_EARLY_BREAKOUT = (
-    os.environ.get("ALLOW_AUTO_EARLY_BREAKOUT", "false").strip().lower()
-    in ("1", "true", "yes")
-)
-EARLY_BREAKOUT_MIN_SCORE = int(os.environ.get("EARLY_BREAKOUT_MIN_SCORE", "82"))
-HIGH_VOL_MIN_SCORE = int(os.environ.get("HIGH_VOL_MIN_SCORE", "79"))
-MAX_AUTO_RISK_PCT = float(os.environ.get("MAX_AUTO_RISK_PCT", "5.0"))
-MAX_STOP_PCT = float(os.environ.get("MAX_STOP_PCT", "4.5"))
-ENABLE_NON_CRYPTO = os.environ.get("ENABLE_NON_CRYPTO", "false").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-)
+# ------------------------------------------------------------------
+# MY EXPERT V139 Configuration Defaults (Signal-Only, Crypto Futures)
+# ------------------------------------------------------------------
+BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "80")), 80)
+AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "80")), 80)
+AUTO_MIN_RVOL = float(os.environ.get("AUTO_MIN_RVOL", "1.0"))
+MAX_ALLOWED_RISK_PCT = float(os.environ.get("MAX_RISK_PCT", "6.5"))
+MAX_AUTO_RISK_PCT = min(float(os.environ.get("MAX_AUTO_RISK_PCT", "1.0")), 1.0)
+MAX_STOP_PCT = float(os.environ.get("MAX_STOP_PCT", "6.5"))
 BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
-BOT_RISK_PER_TRADE = float(os.environ.get("BOT_RISK_PER_TRADE", "0.01"))
+BOT_RISK_PER_TRADE = min(
+    max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.005")), 0.001), 0.01
+)
 
 engine = StrategyEngine(
     capital=BOT_CAPITAL,
@@ -108,18 +99,16 @@ _sent_signals_cache = {}
 _active_pos_cache = {"items": [], "ts": 0.0}
 _btc_regime_cache = {"bullish": True, "ts": 0.0}
 _ohlcv_cache = {}
-OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "120"))
+OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "180"))
 
-SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "3600"))
+SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "7200"))
 MAX_TOTAL_SIGNALS_PER_SCAN = 3
-MAX_PER_DIRECTION_PER_SCAN = 3
-MAX_STOCKS_PER_SCAN = 3
-MAX_CRYPTO_PER_SCAN = 3
+MAX_PER_DIRECTION_PER_SCAN = 2
 MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "120"))
 MAX_MANUAL_SCAN_SYMBOLS = int(os.environ.get("MAX_MANUAL_SCAN_SYMBOLS", "160"))
 MAX_TRACKED_POSITIONS = 3
-POSITION_TTL_SECONDS = 86400 * 30
-SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "600"))
+POSITION_TTL_SECONDS = 86400 * 7  # Max 7 days expiry per V139
+SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "900"))
 
 EXCLUDED_CRYPTO_PREFIXES = ("NCSK",)
 EXCLUDED_CRYPTO_SUFFIXES = ("2USD", "2CHF", "2EUR", "2GBP", "2JPY")
@@ -131,49 +120,6 @@ LEAD_CRYPTO_SYMBOLS = [
     "SUI/USDT:USDT",
 ]
 
-US_STOCKS_AND_ETFS = [
-    "SOXS",
-    "SOXL",
-    "SPY",
-    "QQQ",
-    "TQQQ",
-    "SQQQ",
-    "NVDA",
-    "TSLA",
-    "AAPL",
-    "MSFT",
-    "AMZN",
-    "META",
-    "AMD",
-    "DIA",
-    "IWM",
-    "SMH",
-    "COIN",
-    "PLTR",
-    "MARA",
-]
-FOREX_AND_METALS = [
-    "GC=F",
-    "EURUSD=X",
-    "GBPUSD=X",
-    "USDJPY=X",
-    "USDCHF=X",
-    "AUDUSD=X",
-    "USDCAD=X",
-    "NZDUSD=X",
-    "EURJPY=X",
-    "GBPJPY=X",
-]
-INDICES_TICKERS = [
-    "^GSPC",
-    "^IXIC",
-    "^DJI",
-    "^RUT",
-    "^GDAXI",
-    "^FTSE",
-    "^N225",
-    "^FCHI",
-]
 PRIORITY_SYMBOLS = [
     "BTC/USDT:USDT",
     "ETH/USDT:USDT",
@@ -222,49 +168,40 @@ def _is_excluded_crypto(symbol):
     return False
 
 
-def _passes_strict_filters(direction, signal, details, manual=False):
-    if manual:
-        return True
+def _passes_v139_filters(direction, signal, details, manual=False):
     if direction not in ("LONG", "SHORT") or not signal or not details:
         return False
     try:
         score = int(signal.get("score") or 0)
     except Exception:
         score = 0
-    if score < AUTO_MIN_SCORE:
+    if score < max(80, AUTO_MIN_SCORE):
         return False
+
     try:
-        risk_pct = float(details.get("risk_pct") or 0.0)
+        stop_pct = float(details.get("risk_pct") or 0.0)
     except Exception:
-        risk_pct = 999.0
-    if risk_pct <= 0 or risk_pct > min(MAX_ALLOWED_RISK_PCT, MAX_AUTO_RISK_PCT):
+        stop_pct = 999.0
+    if stop_pct <= 0 or stop_pct > MAX_STOP_PCT:
         return False
+
+    if manual:
+        return True
+
     try:
         rvol = float(details.get("rvol") or 0.0)
     except Exception:
         rvol = 0.0
 
-    reason_txt = str(signal.get("reason") or "").upper()
-    best_cand = str(details.get("best_candidate") or "").upper()
-    is_early_breakout = (
-        "EARLY_BREAKOUT" in reason_txt or "EARLY_BREAKOUT" in best_cand
-    )
-    if is_early_breakout:
-        if not ALLOW_AUTO_EARLY_BREAKOUT or score < EARLY_BREAKOUT_MIN_SCORE:
-            return False
-
     regime = str(details.get("regime") or "")
     obv_ok = bool(details.get("obv_aligned"))
-    if regime == "High Volatility":
-        if score < HIGH_VOL_MIN_SCORE or not obv_ok:
-            return False
+    ignition = bool(details.get("ignition_ready"))
 
-    strong_vol_override = bool(
-        (rvol >= 1.50 and obv_ok) or details.get("ignition_ready")
-    )
-    if regime == "News Volatility" and not strong_vol_override:
+    if regime == "High Volatility" and not (score >= 88 and obv_ok and rvol >= 1.5):
         return False
-    if rvol < AUTO_MIN_RVOL and not strong_vol_override:
+    if regime == "Sideways Market" and score < 85:
+        return False
+    if rvol < AUTO_MIN_RVOL and not ignition:
         return False
     return True
 
@@ -510,11 +447,23 @@ def _get_hot_crypto_symbols(valid_crypto):
             for sym, t in tickers.items():
                 if sym not in valid_set or _is_excluded_crypto(sym):
                     continue
-                chg = abs(float(t.get("percentage") or 0.0))
                 q_vol = float(t.get("quoteVolume") or 0.0)
-                scored.append((chg * 10.0 + min(q_vol / 1e7, 50.0), sym))
+                bid = float(t.get("bid") or 0.0)
+                ask = float(t.get("ask") or 0.0)
+                last = float(t.get("last") or t.get("close") or 0.0)
+                # Filter out illiquid or wide-spread pairs per V139 Section 14
+                if q_vol < 1_500_000.0:
+                    continue
+                if bid > 0 and ask > 0 and last > 0:
+                    spread_pct = ((ask - bid) / last) * 100.0
+                    if spread_pct > 0.35:
+                        continue
+                chg = abs(float(t.get("percentage") or 0.0))
+                if chg > 45.0:
+                    continue
+                scored.append((min(q_vol / 1e7, 60.0) + chg * 5.0, sym))
             scored.sort(key=lambda x: x[0], reverse=True)
-            hot = [sym for _, sym in scored[:60]]
+            hot = [sym for _, sym in scored[:80]]
     except Exception as exc:
         logger.debug("Hot tickers rank fallback: %s", exc)
     return hot
@@ -543,12 +492,7 @@ def get_full_market_universe(auto_scan=False, manual_scan=False):
                 crypto = [s for s in PRIORITY_SYMBOLS if "/USDT:USDT" in s]
 
             hot_syms = _get_hot_crypto_symbols(crypto)
-            extra = (
-                US_STOCKS_AND_ETFS + FOREX_AND_METALS + INDICES_TICKERS
-                if ENABLE_NON_CRYPTO
-                else []
-            )
-            merged = sorted(set(crypto + extra))
+            merged = sorted(set(crypto))
             cached = _prioritize_universe(merged, hot_symbols=hot_syms) or [
                 s for s in PRIORITY_SYMBOLS if "/USDT:USDT" in s
             ]
@@ -569,91 +513,6 @@ def get_full_market_universe(auto_scan=False, manual_scan=False):
 def clean_symbol_input(raw):
     s = str(raw or "").strip().upper().replace(" ", "")
     return s if len(s) >= 2 else None
-
-
-def _yf_interval(timeframe):
-    return {
-        "1m": ("10y", "1mo"),
-        "1w": ("10y", "1wk"),
-        "1d": ("1y", "1d"),
-        "4h": ("3mo", "1h"),
-        "1h": ("3mo", "1h"),
-        "15m": ("1mo", "15m"),
-    }.get(timeframe)
-
-
-def _fetch_yfinance_ohlcv(ticker, timeframe):
-    try:
-        cfg = _yf_interval(timeframe)
-        if not cfg:
-            return None
-        period, interval = cfg
-
-        df = None
-        try:
-            df = yf.download(
-                ticker,
-                period=period,
-                interval=interval,
-                progress=False,
-                auto_adjust=False,
-                threads=False,
-                session=_http_session,
-            )
-        except Exception:
-            df = None
-
-        if df is None or df.empty:
-            t_obj = yf.Ticker(ticker, session=_http_session)
-            df = t_obj.history(period=period, interval=interval, auto_adjust=False)
-
-        if df is None or df.empty:
-            return None
-
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-
-        df = df.dropna().tail(220)
-        bars = []
-        for idx, row in df.iterrows():
-            try:
-                ts = int(pd.Timestamp(idx).timestamp() * 1000)
-                vol = float(row.get("Volume", 1000) or 1000)
-                if vol <= 0:
-                    vol = 1000.0
-                bars.append(
-                    [
-                        ts,
-                        float(row["Open"]),
-                        float(row["High"]),
-                        float(row["Low"]),
-                        float(row["Close"]),
-                        vol,
-                    ]
-                )
-            except Exception:
-                continue
-
-        if timeframe == "4h" and len(bars) >= 4:
-            res = []
-            for i in range(0, len(bars) - 3, 4):
-                chunk = bars[i : i + 4]
-                res.append(
-                    [
-                        chunk[0][0],
-                        chunk[0][1],
-                        max(x[2] for x in chunk),
-                        min(x[3] for x in chunk),
-                        chunk[-1][4],
-                        sum(x[5] for x in chunk),
-                    ]
-                )
-            return res if len(res) >= 4 else None
-
-        return bars if len(bars) >= 4 else None
-    except Exception as exc:
-        logger.debug("yfinance fetch failed for %s %s: %s", ticker, timeframe, exc)
-        return None
 
 
 def _get_cached_ohlcv(cache_key, ttl_seconds=OHLCV_CACHE_TTL_SECONDS):
@@ -689,9 +548,8 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=220, use_cache=True):
             if cached is not None:
                 return cached
 
-        is_crypto_pair = ("/" in sym) or (":USDT" in sym)
         base = _extract_base_symbol(sym)
-        min_bars = 4
+        min_bars = 8
         for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
             try:
                 bars = ex_call(bingx.fetch_ohlcv, c_sym, timeframe=timeframe, limit=limit)
@@ -703,81 +561,6 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=220, use_cache=True):
             except Exception as exc:
                 logger.debug("BingX OHLCV %s %s: %s", c_sym, timeframe, exc)
             time.sleep(0.015)
-
-        if is_crypto_pair or not ENABLE_NON_CRYPTO:
-            return None, None, "unknown"
-
-        index_aliases = {
-            "SPX": "^GSPC",
-            "SP500": "^GSPC",
-            "S&P500": "^GSPC",
-            "NASDAQ": "^IXIC",
-            "NDX": "^IXIC",
-            "DOW": "^DJI",
-            "DJI": "^DJI",
-            "RUSSELL": "^RUT",
-            "RUT": "^RUT",
-            "DAX": "^GDAXI",
-            "FTSE": "^FTSE",
-            "NIKKEI": "^N225",
-            "CAC40": "^FCHI",
-            "CAC": "^FCHI",
-        }
-        if sym in index_aliases or sym.startswith("^"):
-            idx_ticker = index_aliases.get(sym, sym)
-            bars = _fetch_yfinance_ohlcv(idx_ticker, timeframe)
-            if bars:
-                res = (idx_ticker, bars, "index")
-                if use_cache:
-                    _set_cached_ohlcv(cache_key, res)
-                return res
-            return None, None, "unknown"
-
-        if sym in ("XAU", "XAUUSD", "GOLD", "GC=F"):
-            for g_ticker in ("GC=F", "XAUUSD=X"):
-                bars = _fetch_yfinance_ohlcv(g_ticker, timeframe)
-                if bars:
-                    res = ("XAUUSD", bars, "forex")
-                    if use_cache:
-                        _set_cached_ohlcv(cache_key, res)
-                    return res
-            return None, None, "unknown"
-
-        forex_aliases = {
-            "EURUSD": "EURUSD=X",
-            "EUR/USD": "EURUSD=X",
-            "GBPUSD": "GBPUSD=X",
-            "GBP/USD": "GBPUSD=X",
-            "USDJPY": "USDJPY=X",
-            "USD/JPY": "USDJPY=X",
-            "USDCHF": "USDCHF=X",
-            "USD/CHF": "USDCHF=X",
-            "AUDUSD": "AUDUSD=X",
-            "AUD/USD": "AUDUSD=X",
-            "USDCAD": "USDCAD=X",
-            "USD/CAD": "USDCAD=X",
-            "NZDUSD": "NZDUSD=X",
-            "NZD/USD": "NZDUSD=X",
-            "EURJPY": "EURJPY=X",
-            "EUR/JPY": "EURJPY=X",
-            "GBPJPY": "GBPJPY=X",
-            "GBP/JPY": "GBPJPY=X",
-        }
-        if sym in forex_aliases or sym.endswith("=X"):
-            ticker = forex_aliases.get(sym, sym)
-            bars = _fetch_yfinance_ohlcv(ticker, timeframe)
-            if bars:
-                res = (ticker.replace("=X", ""), bars, "forex")
-                if use_cache:
-                    _set_cached_ohlcv(cache_key, res)
-                return res
-
-        bars = _fetch_yfinance_ohlcv(sym, timeframe)
-        if bars:
-            res = (sym, bars, "stock")
-            if use_cache:
-                _set_cached_ohlcv(cache_key, res)
-            return res
     except Exception as exc:
         logger.debug("Safe fetch_ohlcv warning for %s: %s", symbol_raw, exc)
     return None, None, "unknown"
@@ -786,7 +569,7 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=220, use_cache=True):
 def _safe_secondary_tf(symbol_raw, tf, limit, use_cache):
     try:
         _, bars, _ = fetch_ohlcv(symbol_raw, tf, limit, use_cache=use_cache)
-        return bars if bars and len(bars) >= 4 else None
+        return bars if bars and len(bars) >= 8 else None
     except Exception:
         return None
 
@@ -905,10 +688,10 @@ def get_btc_bullish_status(force=False):
         if not force and (now_ts - _btc_regime_cache["ts"]) < 900:
             return bool(_btc_regime_cache["bullish"])
     try:
-        _, daily, _ = fetch_ohlcv("BTC/USDT:USDT", "1d", 120, use_cache=not force)
-        if not daily or len(daily) < 5:
+        _, h4_bars, _ = fetch_ohlcv("BTC/USDT:USDT", "4h", 160, use_cache=not force)
+        if not h4_bars or len(h4_bars) < 8:
             return True
-        lbl = _simple_trend_label(daily, "1D")
+        lbl = _simple_trend_label(h4_bars, "4H")
         is_bull = "BEARISH" not in lbl
         with cache_lock:
             _btc_regime_cache["bullish"] = is_bull
@@ -920,10 +703,10 @@ def get_btc_bullish_status(force=False):
 
 def get_btc_closes(force=False):
     try:
-        _, daily, _ = fetch_ohlcv("BTC/USDT:USDT", "1d", 120, use_cache=not force)
-        if not daily or len(daily) < 6:
+        _, h4_bars, _ = fetch_ohlcv("BTC/USDT:USDT", "4h", 160, use_cache=not force)
+        if not h4_bars or len(h4_bars) < 8:
             return None
-        df_b = engine._closed_df(engine.prepare_dataframe(daily))
+        df_b = engine._closed_df(engine.prepare_dataframe(h4_bars))
         if df_b is None or len(df_b) < 6:
             return None
         return [float(x) for x in df_b["close"].tolist() if float(x) > 0]
@@ -932,35 +715,30 @@ def get_btc_closes(force=False):
 
 
 def get_macro_long_regime(force=False):
-    leaders = (
-        ["BTC/USDT:USDT", "ETH/USDT:USDT", "SPY", "^GSPC"]
-        if ENABLE_NON_CRYPTO
-        else LEAD_CRYPTO_SYMBOLS
-    )
     ready_count = 0
     lines = []
 
-    for sym in leaders:
+    for sym in LEAD_CRYPTO_SYMBOLS:
         try:
-            resolved, d_bars, _ = fetch_ohlcv(sym, "1d", 120, use_cache=not force)
-            h4_bars = _safe_secondary_tf(sym, "4h", 160, not force)
-            if not resolved or not d_bars or len(d_bars) < 5:
+            resolved, h4_bars, _ = fetch_ohlcv(sym, "4h", 160, use_cache=not force)
+            h1_bars = _safe_secondary_tf(sym, "1h", 160, not force)
+            if not resolved or not h4_bars or len(h4_bars) < 8:
                 continue
-            d_lbl = _simple_trend_label(d_bars, "1D")
-            h4_lbl = _simple_trend_label(h4_bars, "4H") if h4_bars else "4H: NEUTRAL"
+            h4_lbl = _simple_trend_label(h4_bars, "4H")
+            h1_lbl = _simple_trend_label(h1_bars, "1H") if h1_bars else "1H: NEUTRAL"
             short_name = _extract_base_symbol(resolved)
-            if "BULLISH" in d_lbl:
+            if "BULLISH" in h4_lbl:
                 icon = "🟢"
                 ready_count += 1
-            elif "BEARISH" in d_lbl:
+            elif "BEARISH" in h4_lbl:
                 icon = "🔴"
             else:
                 icon = "🟡"
-            lines.append(f"{icon} {short_name}: {d_lbl} / {h4_lbl}")
+            lines.append(f"{icon} {short_name}: {h4_lbl} / {h1_lbl}")
         except Exception:
             continue
 
-    title = "🏛️ INSTITUTIONAL SMC + TREND REGIME"
+    title = "🏛️ MY EXPERT V139 — SWING MARKET REGIME"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -974,10 +752,10 @@ def _build_leaders_diagnostics(btc_bullish=True):
     lines = []
     for sym in LEAD_CRYPTO_SYMBOLS:
         try:
-            resolved, daily, asset_type = fetch_ohlcv(sym, "1d", 220, use_cache=True)
-            if not resolved or not daily or len(daily) < 4:
+            resolved, h4, asset_type = fetch_ohlcv(sym, "4h", 220, use_cache=True)
+            if not resolved or not h4 or len(h4) < 8:
                 continue
-            h4 = _safe_secondary_tf(sym, "4h", 220, True)
+            daily = _safe_secondary_tf(sym, "1d", 120, True)
             h1 = _safe_secondary_tf(sym, "1h", 220, True)
             m15 = _safe_secondary_tf(sym, "15m", 160, True)
             _, _, sig = engine.analyze_multi_timeframe(
@@ -990,17 +768,16 @@ def _build_leaders_diagnostics(btc_bullish=True):
                 btc_closes=btc_closes,
             )
             det = (sig or {}).get("details") or {}
-            sc = int((sig or {}).get("score") or 0)
             rvol = det.get("rvol", "N/A")
-            cand = det.get("best_candidate", "SMC-V1")
+            cand = det.get("best_candidate", "V139")
             reason = str((sig or {}).get("reason") or "")
             short_reason = (
                 reason.split("(")[-1].split(")")[0]
                 if "(" in reason and ")" in reason
-                else reason[:45]
+                else reason[:50]
             )
             lines.append(
-                f"• {_extract_base_symbol(resolved)}: {cand} ({sc}/100) | RVOL {rvol}x | {short_reason} (Min {AUTO_MIN_SCORE})"
+                f"• {_extract_base_symbol(resolved)}: {cand} | RVOL {rvol}x | {short_reason} (Min 80)"
             )
         except Exception:
             continue
@@ -1059,12 +836,12 @@ def monitor_tracked_positions(chat_id=None):
         return
     for pos in positions:
         try:
-            h1 = _safe_secondary_tf(pos["symbol_raw"], "1h", 60, False)
-            _, daily, _ = fetch_ohlcv(pos["symbol_raw"], "1d", 60, use_cache=False)
-            if h1:
-                current_price = float(h1[-1][4])
-            elif daily:
-                current_price = float(daily[-1][4])
+            m15 = _safe_secondary_tf(pos["symbol_raw"], "15m", 60, False)
+            _, h4, _ = fetch_ohlcv(pos["symbol_raw"], "4h", 60, use_cache=False)
+            if m15:
+                current_price = float(m15[-1][4])
+            elif h4:
+                current_price = float(h4[-1][4])
             else:
                 continue
 
@@ -1076,7 +853,7 @@ def monitor_tracked_positions(chat_id=None):
                 stop_loss=pos["stop_loss"],
                 take_profits=tps,
                 current_price=current_price,
-                candles_15m=h1,
+                candles_15m=m15,
             )
             action = res.get("action", "HOLD")
             if action == "HOLD" or action == pos.get("last_action"):
@@ -1090,7 +867,7 @@ def monitor_tracked_positions(chat_id=None):
 
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — INSTITUTIONAL SMC V1.0</b>\n"
+                "🛡️ <b>متابعة صفقة — MY EXPERT V139</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر الحالي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1129,18 +906,19 @@ def analyze_symbol(
             return False, None
 
         use_cache = not manual
-        resolved, daily, asset_type = fetch_ohlcv(
-            symbol_raw, "1d", 220, use_cache=use_cache
+        # Primary timeframe in V139 is 4H, with 1H structure & 15M entry confirmation
+        resolved, h4, asset_type = fetch_ohlcv(
+            symbol_raw, "4h", 220, use_cache=use_cache
         )
-        if not resolved or not daily or len(daily) < 4:
+        if not resolved or not h4 or len(h4) < 8:
             if manual:
                 tg_send(
-                    f"❌ الأصل <code>{sym_label}</code> غير متوفر حالياً أو بياناته غير كافية.",
+                    f"❌ الأصل <code>{sym_label}</code> غير متوفر حالياً على BingX Futures أو بياناته غير كافية.",
                     chat_id,
                 )
             return False, None
 
-        h4 = _safe_secondary_tf(symbol_raw, "4h", 220, use_cache)
+        daily = _safe_secondary_tf(symbol_raw, "1d", 120, use_cache)
         h1 = _safe_secondary_tf(symbol_raw, "1h", 220, use_cache)
         m15 = _safe_secondary_tf(symbol_raw, "15m", 160, use_cache)
 
@@ -1158,11 +936,10 @@ def analyze_symbol(
                 btc_bullish = True
 
         btc_closes = None
-        if asset_type == "crypto":
-            try:
-                btc_closes = get_btc_closes(force=False)
-            except Exception:
-                btc_closes = None
+        try:
+            btc_closes = get_btc_closes(force=False)
+        except Exception:
+            btc_closes = None
 
         _inc_stat("scanned_pairs", 1)
         direction, price, signal = engine.analyze_multi_timeframe(
@@ -1175,20 +952,13 @@ def analyze_symbol(
             btc_closes=btc_closes,
         )
 
-        market_tag = {
-            "crypto": "🪙 Crypto",
-            "stock": "📈 Stocks / ETFs",
-            "forex": "💱 Forex / Metals",
-            "index": "🏦 Indices",
-        }.get(asset_type, "🪙 Crypto")
-        venue_tag = "BingX" if asset_type == "crypto" else "Yahoo Finance"
         details = (signal or {}).get("details") or {}
         try:
             sig_score = int((signal or {}).get("score") or 0)
         except Exception:
             sig_score = 0
 
-        if direction in ("LONG", "SHORT") and _passes_strict_filters(
+        if direction in ("LONG", "SHORT") and _passes_v139_filters(
             direction, signal, details, manual=manual
         ):
             if not manual:
@@ -1200,16 +970,6 @@ def analyze_symbol(
                     if direction_counts.get("TOTAL", 0) >= MAX_TOTAL_SIGNALS_PER_SCAN:
                         return False, signal
                     if direction_counts.get(direction, 0) >= MAX_PER_DIRECTION_PER_SCAN:
-                        return False, signal
-                    if (
-                        asset_type == "crypto"
-                        and direction_counts.get("CRYPTO", 0) >= MAX_CRYPTO_PER_SCAN
-                    ):
-                        return False, signal
-                    if (
-                        asset_type in ("stock", "forex", "index")
-                        and direction_counts.get("EQUITY_FX", 0) >= MAX_STOCKS_PER_SCAN
-                    ):
                         return False, signal
 
             key = f"{_extract_base_symbol(resolved)}:{direction}"
@@ -1244,14 +1004,17 @@ def analyze_symbol(
             expiry_text = (
                 signal.get("signal_expiry")
                 or details.get("time_window")
-                or "خلال 24.0 ساعة (24 شمعة 1h)"
+                or "حد أقصى 7 أيام (أو إلغاء فوري عند تغير الهيكل)"
+            )
+            news_status = details.get(
+                "news_filter", "UNAVAILABLE (No verified live news feed configured)"
             )
 
             dir_badge = "🟢 LONG (شراء)" if direction == "LONG" else "🔴 SHORT (بيع)"
             invalidation_txt = (
-                f"إغلاق شمعة أسفل مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو كسر الهيكل الصاعد."
+                f"إغلاق شمعة أسفل مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو تغير هيكل 4H/1H."
                 if direction == "LONG"
-                else f"إغلاق شمعة أعلى مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو اختراق الهيكل الهابط."
+                else f"إغلاق شمعة أعلى مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو تغير هيكل 4H/1H."
             )
 
             pos_note = ""
@@ -1266,28 +1029,29 @@ def analyze_symbol(
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🏛️ <b>INSTITUTIONAL SMC V1.0 — {dir_badge}</b>\n"
+                f"🏛️ <b>MY EXPERT V139 — {dir_badge}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>اسم الأصل:</b> <code>{resolved}</code>\n"
-                f"🏷️ <b>السوق:</b> {market_tag} | 🏦 <b>المصدر:</b> {venue_tag}\n"
+                f"🏷️ <b>السوق:</b> 🪙 Crypto Swing | 🏦 <b>المنصة:</b> BingX Futures\n"
                 f"💵 <b>السعر الحالي:</b> <code>{format_num(price, d)}</code>\n"
-                f"⭐ <b>التقييم من 100:</b> <code>{sig_score}/100</code> ({details.get('quality', 'STRONG')})\n"
+                f"⭐ <b>التقييم من 100:</b> <code>{sig_score}/100</code> ({details.get('quality', 'GOOD')})\n"
                 f"🧭 <b>الاتجاه على الفريمات:</b> <code>{details.get('tf_alignment', 'N/A')}</code>\n"
                 f"🌊 <b>حالة السوق:</b> <code>{details.get('regime', 'Trend')}</code> | <code>{details.get('volume_label', 'N/A')}</code>\n"
                 f"💧 <b>منطقة السيولة:</b> <code>{details.get('liquidity_zone_desc', 'Liquidity Pool')}</code>\n"
                 f"📍 <b>منطقة الدخول:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code> ({signal.get('zone_source', 'ZONE')})"
                 f"{pos_note}"
                 f"🛑 <b>وقف الخسارة:</b> <code>{format_num(signal.get('stop_loss'), d)}</code>\n"
-                f"🥇 <b>TP1 (1R):</b> <code>{format_num(tps[0], d)}</code>\n"
-                f"🥈 <b>TP2 (2R):</b> <code>{format_num(tps[1], d)}</code>\n"
-                f"🥉 <b>TP3 (3R):</b> <code>{format_num(tps[2], d)}</code>\n"
+                f"🥇 <b>TP1 (1.5R):</b> <code>{format_num(tps[0], d)}</code>\n"
+                f"🥈 <b>TP2 (2.0R):</b> <code>{format_num(tps[1], d)}</code>\n"
+                f"🥉 <b>TP3 (3.0R):</b> <code>{format_num(tps[2], d)}</code>\n"
                 f"🏁 <b>الهدف النهائي:</b> <code>{format_num(final_target, d)}</code>\n"
-                f"⚖️ <b>نسبة العائد إلى المخاطرة:</b> <code>{rr_text}</code>\n"
-                f"⚙️ <b>الرافعة المقترحة:</b> <code>{details.get('suggested_leverage', '3x (معتدلة)')}</code>\n"
-                f"⏳ <b>النافذة الزمنية / الصلاحية:</b> <code>{expiry_text}</code>\n"
-                f"📐 <b>Size ({details.get('effective_risk_budget_pct', 1.0)}% Risk):</b> <code>{details.get('position_size_units', 'N/A')}</code> units\n\n"
+                f"⚖️ <b>نسبة العائد إلى المخاطرة (TP2):</b> <code>{rr_text}</code>\n"
+                f"⚙️ <b>الرافعة المقترحة:</b> <code>{details.get('suggested_leverage', '2x (معتدلة)')}</code>\n"
+                f"⏳ <b>صلاحية الإشارة:</b> <code>{expiry_text}</code>\n"
+                f"📐 <b>Size ({details.get('effective_risk_budget_pct', 0.5)}% Risk):</b> <code>{details.get('position_size_units', 'N/A')}</code> units\n"
+                f"📰 <b>فلتر الأخبار:</b> <code>{news_status}</code>\n\n"
                 f"✅ <b>أدلة التأكيد:</b> <code>{details.get('confirmation_evidence', 'Structure + Liquidity')}</code>\n"
-                f"🧠 <b>سبب الدخول:</b>\n<code>{signal.get('reason', '')}</code>\n"
+                f"🧠 <b>تفصيل التقييم:</b>\n<code>{signal.get('reason', '')}</code>\n"
                 f"⚠️ <b>مستوى إبطال الفكرة:</b> <code>{format_num(invalidation_val, d)}</code> — {invalidation_txt}"
             )
             sent = tg_send(msg, chat_id)
@@ -1299,23 +1063,17 @@ def analyze_symbol(
                 if not manual and direction_counts is not None:
                     direction_counts["TOTAL"] = direction_counts.get("TOTAL", 0) + 1
                     direction_counts[direction] = direction_counts.get(direction, 0) + 1
-                    if asset_type == "crypto":
-                        direction_counts["CRYPTO"] = direction_counts.get("CRYPTO", 0) + 1
-                    else:
-                        direction_counts["EQUITY_FX"] = (
-                            direction_counts.get("EQUITY_FX", 0) + 1
-                        )
             return sent, signal
 
         if manual:
             reason = (signal or {}).get("reason") or "WAIT — NO TRADE"
             l_d = (details.get("diagnostics") or {}).get("LONG") or {}
             diag_text = (
-                f"• المرشح: {details.get('best_candidate', 'SMC-V1')}\n"
+                f"• المرشح: {details.get('best_candidate', 'V139')}\n"
                 f"• الحالة: {l_d.get('1m', 'N/A')}\n"
                 f"• الفريمات: {l_d.get('1w', 'N/A')}\n"
-                f"• السيولة/الزخم: {l_d.get('1d', 'N/A')}\n"
-                f"• التأكيد: {l_d.get('15m', 'N/A')}"
+                f"• السيولة/القوة النسبية: {l_d.get('1d', 'N/A')}\n"
+                f"• تأكيد 15M: {l_d.get('15m', 'N/A')}"
             )
             pos_block = ""
             if active_pos:
@@ -1331,7 +1089,7 @@ def analyze_symbol(
                 f"<code>{reason}</code>\n"
                 f"{pos_block}"
                 "━━━━━━━━━━━━━━━━━━\n"
-                "📌 Institutional Smart Money + Trend Following V1.0 (Signal Only)\n\n"
+                "📌 MY EXPERT V139 — Institutional Swing Engine (Signal Only | Min 80/100)\n\n"
                 f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
                 chat_id,
             )
@@ -1363,7 +1121,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if chat_id:
             tg_send(
-                "🏛️ جارٍ فحص السوق وفق استراتيجية SMC + Trend Following V1.0...\n"
+                "🏛️ جارٍ فحص أزواج BingX Futures وفق محرك MY EXPERT V139 (Min 80/100)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1375,8 +1133,6 @@ def run_full_scan(chat_id=None):
             "TOTAL": 0,
             "LONG": 0,
             "SHORT": 0,
-            "CRYPTO": 0,
-            "EQUITY_FX": 0,
         }
         for sym in symbols:
             try:
@@ -1395,19 +1151,21 @@ def run_full_scan(chat_id=None):
             time.sleep(0.03)
 
         leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
-        logger.info("Leaders check:\n%s", leaders_diag)
+        logger.info("V139 Leaders check:\n%s", leaders_diag)
 
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "Market scan complete: total=%s, found=%s, stats=%s",
+            "V139 Market scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if chat_id:
             tg_send(
-                f"✅ انتهى فحص السوق.\n\n🔎 الأصول المفحوصة: {len(symbols)}\n🔥 فرص جاهزة: {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
+                f"✅ انتهى فحص BingX Futures (V139).\n\n"
+                f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
+                f"🔥 فرص مؤهلة (80+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
                 chat_id,
             )
@@ -1439,13 +1197,13 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "🏛️ INSTITUTIONAL SMART MONEY + TREND V1.0\n━━━━━━━━━━━━━━━━━━\n\n"
-    "📌 أرسل أي رمز (مثل BTC أو ETH أو SOL أو AAPL) للفحص الفوري.\n"
-    "🔍 أرسل /scan لفحص السوق ومتابعة الصفقات.\n"
-    "🌐 أرسل /regime لملخص حالة السوق والاتجاه.\n"
+    "🏛️ MY EXPERT V139 — INSTITUTIONAL SWING ENGINE\n━━━━━━━━━━━━━━━━━━\n\n"
+    "📌 أرسل أي رمز عملة رقمية (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
+    "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
+    "🌐 أرسل /regime لملخص حالة السوق والاتجاه على 4H و 1H.\n"
     "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
     "💚 أرسل /health للتحقق من حالة البوت.\n"
-    "📌 Signal Only — لا يتم تنفيذ أي أمر تلقائيًا."
+    "📌 Signal Only — لا يتم تنفيذ أي أمر شراء أو بيع على المنصة."
 )
 
 
@@ -1465,11 +1223,14 @@ def handle_update(data):
         if cmd in ("/start", "/help"):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
-            tg_send("🟢 <b>BOT ONLINE</b> — Institutional SMC + Trend V1.0", chat_id)
+            tg_send(
+                "🟢 <b>BOT ONLINE</b> — MY EXPERT V139 (Swing Engine | Min 80/100)",
+                chat_id,
+            )
         elif cmd == "/regime":
             info = get_macro_long_regime(force=True)
             tg_send(
-                f"🌐 حالة السوق والسيولة\n━━━━━━━━━━━━━━━━━━\n{info['summary']}",
+                f"🌐 حالة السوق والسيولة (4H / 1H)\n━━━━━━━━━━━━━━━━━━\n{info['summary']}",
                 chat_id,
             )
         elif cmd in ("/scan", "/gainers"):
@@ -1507,7 +1268,9 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "INSTITUTIONAL_SMC_TREND_V1",
+            "strategy": "MY_EXPERT_V139_SWING",
+            "min_score": AUTO_MIN_SCORE,
+            "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
             "stats": stats_snap,
         }
@@ -1534,7 +1297,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with INSTITUTIONAL_SMC_TREND_V1.")
+    logger.info("Bot bootstrapped with MY_EXPERT_V139_SWING.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
