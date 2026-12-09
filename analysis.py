@@ -77,9 +77,7 @@ class StrategyEngine:
                 true_low = min(l, o, c)
                 if true_high < true_low:
                     continue
-                clean_rows.append(
-                    [ts, o, true_high, true_low, c, max(v, 0.0)]
-                )
+                clean_rows.append([ts, o, true_high, true_low, c, max(v, 0.0)])
             except Exception:
                 continue
         if not clean_rows:
@@ -123,7 +121,6 @@ class StrategyEngine:
                 return 0.0
             high = df["high"].astype(float)
             low = df["low"].astype(float)
-            close = df["close"].astype(float)
             up_move = high.diff()
             down_move = -low.diff()
             plus_dm = pd.Series(
@@ -145,7 +142,11 @@ class StrategyEngine:
             denom = (plus_di + minus_di).replace(0.0, np.nan)
             dx = (100.0 * (plus_di - minus_di).abs() / denom).fillna(0.0)
             adx_val = float(dx.ewm(span=p, adjust=False, min_periods=1).mean().iloc[-1])
-            return round(max(min(adx_val, 100.0), 0.0), 2) if not math.isnan(adx_val) else 0.0
+            return (
+                round(max(min(adx_val, 100.0), 0.0), 2)
+                if not math.isnan(adx_val)
+                else 0.0
+            )
         except Exception:
             return 0.0
 
@@ -198,8 +199,18 @@ class StrategyEngine:
         sh_vals = [v for _, v in swing_highs]
         sl_vals = [v for _, v in swing_lows]
 
-        hh_hl = len(sh_vals) >= 2 and len(sl_vals) >= 2 and sh_vals[-1] > sh_vals[-2] and sl_vals[-1] > sl_vals[-2]
-        lh_ll = len(sh_vals) >= 2 and len(sl_vals) >= 2 and sh_vals[-1] < sh_vals[-2] and sl_vals[-1] < sl_vals[-2]
+        hh_hl = (
+            len(sh_vals) >= 2
+            and len(sl_vals) >= 2
+            and sh_vals[-1] > sh_vals[-2]
+            and sl_vals[-1] > sl_vals[-2]
+        )
+        lh_ll = (
+            len(sh_vals) >= 2
+            and len(sl_vals) >= 2
+            and sh_vals[-1] < sh_vals[-2]
+            and sl_vals[-1] < sl_vals[-2]
+        )
 
         prev_sh = sh_vals[-1] if sh_vals else float(df["high"].max())
         prior_sh = sh_vals[-2] if len(sh_vals) >= 2 else prev_sh
@@ -209,7 +220,6 @@ class StrategyEngine:
         bos_bull = last_close > prev_sh
         bos_bear = last_close < prev_sl
 
-        # CHoCH / MSS: structural shift against prior sequence
         choch_bull = (lh_ll and last_close > prev_sh) or (
             prev_close <= prev_sh and last_close > prev_sh
         )
@@ -342,8 +352,14 @@ class StrategyEngine:
             if (l_high - max(l_open, l_close)) >= l_rng * 0.30 or l_close < l_open:
                 bsl_rejection = True
 
-        bsl_pool = max(equal_highs[-1] if equal_highs else bsl_level, float(df["high"].tail(20).max()))
-        ssl_pool = min(equal_lows[-1] if equal_lows else ssl_level, float(df["low"].tail(20).min()))
+        bsl_pool = max(
+            equal_highs[-1] if equal_highs else bsl_level,
+            float(df["high"].tail(20).max()),
+        )
+        ssl_pool = min(
+            equal_lows[-1] if equal_lows else ssl_level,
+            float(df["low"].tail(20).min()),
+        )
 
         return {
             "equal_highs": equal_highs,
@@ -383,14 +399,10 @@ class StrategyEngine:
         disp_idx = max(0, n - 1)
         for i in range(max(1, n - 6), n):
             b_size = abs(closes[i] - opens[i])
-            if closes[i] > opens[i] and (
-                b_size >= max(avg_body * 1.5, atr * 0.9)
-            ):
+            if closes[i] > opens[i] and (b_size >= max(avg_body * 1.5, atr * 0.9)):
                 bull_disp = True
                 disp_idx = i
-            if closes[i] < opens[i] and (
-                b_size >= max(avg_body * 1.5, atr * 0.9)
-            ):
+            if closes[i] < opens[i] and (b_size >= max(avg_body * 1.5, atr * 0.9)):
                 bear_disp = True
                 disp_idx = i
 
@@ -469,7 +481,11 @@ class StrategyEngine:
 
         win = min(20, max(1, n - 1))
         prev_vols = vols.iloc[-(win + 1) : -1] if n > win else vols.iloc[:-1]
-        avg_vol_20 = float(prev_vols.mean()) if len(prev_vols) > 0 and float(prev_vols.mean()) > 0 else max(float(vols.iloc[-1]), 1.0)
+        avg_vol_20 = (
+            float(prev_vols.mean())
+            if len(prev_vols) > 0 and float(prev_vols.mean()) > 0
+            else max(float(vols.iloc[-1]), 1.0)
+        )
         last_vol = float(vols.iloc[-1])
         rvol = last_vol / max(avg_vol_20, 1e-9)
 
@@ -484,12 +500,10 @@ class StrategyEngine:
         obv_bull_aligned = obv_slope > 0 and price_slope >= 0
         obv_bear_aligned = obv_slope < 0 and price_slope <= 0
 
-        # Volume divergence & weak-volume pump warning
         bear_vol_divergence = price_slope > 0 and obv_slope < 0
         bull_vol_divergence = price_slope < 0 and obv_slope > 0
         weak_bull_pump = price_slope > 0 and rvol < 0.85 and recent_vol_trend < 0.85
 
-        # Accumulation / Distribution heuristic
         ret_10 = (
             (float(closes.iloc[-1]) - float(closes.iloc[-min(11, n)]))
             / max(float(closes.iloc[-min(11, n)]), 1e-9)
@@ -497,12 +511,21 @@ class StrategyEngine:
             else 0.0
         )
         rng_10 = (
-            (float(df["high"].tail(10).max()) - float(df["low"].tail(10).min()))
-            / max(float(closes.iloc[-1]), 1e-9)
-        )
-        if abs(ret_10) <= 0.035 and rng_10 <= 0.08 and obv_slope > 0 and recent_vol_trend >= 1.05:
+            float(df["high"].tail(10).max()) - float(df["low"].tail(10).min())
+        ) / max(float(closes.iloc[-1]), 1e-9)
+        if (
+            abs(ret_10) <= 0.035
+            and rng_10 <= 0.08
+            and obv_slope > 0
+            and recent_vol_trend >= 1.05
+        ):
             flow_phase = "ACCUMULATION"
-        elif abs(ret_10) <= 0.035 and rng_10 <= 0.08 and obv_slope < 0 and recent_vol_trend >= 1.05:
+        elif (
+            abs(ret_10) <= 0.035
+            and rng_10 <= 0.08
+            and obv_slope < 0
+            and recent_vol_trend >= 1.05
+        ):
             flow_phase = "DISTRIBUTION"
         elif obv_slope > 0:
             flow_phase = "OBV RISING"
@@ -547,10 +570,15 @@ class StrategyEngine:
         btc_crash = False
         btc_strong_reversal_up = False
 
-        if btc_closes and len(btc_closes) >= 6:
-            c_arr = np.array(btc_closes, dtype=float)
-            btc_drop_pct = float((c_arr[-1] - np.max(c_arr[-6:])) / max(np.max(c_arr[-6:]), 1e-9))
-            btc_surge_pct = float((c_arr[-1] - np.min(c_arr[-6:])) / max(np.min(c_arr[-6:]), 1e-9))
+        valid_btc = [
+            float(x) for x in (btc_closes or []) if x is not None and float(x) > 0
+        ]
+        if len(valid_btc) >= 6:
+            c_arr = np.array(valid_btc, dtype=float)
+            peak_6 = float(np.max(c_arr[-6:]))
+            trough_6 = float(np.min(c_arr[-6:]))
+            btc_drop_pct = (c_arr[-1] - peak_6) / max(peak_6, 1e-9)
+            btc_surge_pct = (c_arr[-1] - trough_6) / max(trough_6, 1e-9)
             if btc_drop_pct <= -0.06:
                 btc_crash = True
                 btc_4h_bias = "BEAR"
@@ -562,30 +590,38 @@ class StrategyEngine:
             s_1h = self._analyze_structure(df_1h)
             btc_1h_bias = s_1h.get("bias", btc_4h_bias)
 
-        # Correlation / beta approximation against BTC returns
         corr = 0.5
         asset_ret = 0.0
         btc_ret = 0.0
         n = len(df_4h)
-        if n >= 10 and btc_closes and len(btc_closes) >= 10:
-            a_c = df_4h["close"].astype(float).tail(10).pct_change().dropna().values
-            b_c = pd.Series(btc_closes).astype(float).tail(10).pct_change().dropna().values
-            m = min(len(a_c), len(b_c))
-            if m >= 4:
-                a_s, b_s = a_c[-m:], b_c[-m:]
-                denom = float(np.std(a_s) * np.std(b_s))
-                if denom > 1e-12:
-                    corr = float(np.clip(np.corrcoef(a_s, b_s)[0, 1], -1.0, 1.0))
-                asset_ret = float((df_4h["close"].iloc[-1] / max(df_4h["close"].iloc[-m], 1e-9)) - 1.0)
-                btc_ret = float((b_c[-1] / max(b_c[0], 1e-9)) - 1.0)
+        if n >= 7 and len(valid_btc) >= 7:
+            look = min(6, n - 1, len(valid_btc) - 1)
+            a_closes = df_4h["close"].astype(float).iloc[-(look + 1) :].values
+            b_closes = np.array(valid_btc[-(look + 1) :], dtype=float)
+            if np.all(a_closes > 0) and np.all(b_closes > 0):
+                asset_ret = float((a_closes[-1] / a_closes[0]) - 1.0)
+                btc_ret = float((b_closes[-1] / b_closes[0]) - 1.0)
+                a_rets = np.diff(a_closes) / np.maximum(a_closes[:-1], 1e-9)
+                b_rets = np.diff(b_closes) / np.maximum(b_closes[:-1], 1e-9)
+                denom = float(np.std(a_rets) * np.std(b_rets))
+                if denom > 1e-12 and len(a_rets) >= 3:
+                    corr_val = float(np.corrcoef(a_rets, b_rets)[0, 1])
+                    if not math.isnan(corr_val):
+                        corr = float(np.clip(corr_val, -1.0, 1.0))
 
-        rel_strength = asset_ret - btc_ret
+        rel_strength_pct = float(
+            np.clip((asset_ret - btc_ret) * 100.0, -99.0, 99.0)
+        )
         coiled_before_breakout = False
         overextended_after_rally = False
         if n >= 12:
             c_tail = df_4h["close"].astype(float).tail(12)
-            rng_6 = (float(c_tail.tail(6).max()) - float(c_tail.tail(6).min())) / max(float(c_tail.iloc[-1]), 1e-9)
-            gain_12 = (float(c_tail.iloc[-1]) - float(c_tail.iloc[-12])) / max(float(c_tail.iloc[-12]), 1e-9)
+            last_p = max(float(c_tail.iloc[-1]), 1e-9)
+            first_p = max(float(c_tail.iloc[0]), 1e-9)
+            rng_6 = (
+                float(c_tail.tail(6).max()) - float(c_tail.tail(6).min())
+            ) / last_p
+            gain_12 = (last_p - first_p) / first_p
             if rng_6 < 0.045 and abs(gain_12) < 0.04:
                 coiled_before_breakout = True
             if gain_12 > 0.22:
@@ -599,9 +635,9 @@ class StrategyEngine:
             "btc_drop_pct": round(btc_drop_pct * 100.0, 2),
             "btc_surge_pct": round(btc_surge_pct * 100.0, 2),
             "correlation": round(corr, 2),
-            "rel_strength": round(rel_strength * 100.0, 2),
-            "outperforming_btc": rel_strength > 0.015,
-            "underperforming_btc": rel_strength < -0.015,
+            "rel_strength": round(rel_strength_pct, 2),
+            "outperforming_btc": rel_strength_pct > 1.5,
+            "underperforming_btc": rel_strength_pct < -1.5,
             "coiled_before_breakout": coiled_before_breakout,
             "overextended_after_rally": overextended_after_rally,
         }
@@ -626,7 +662,11 @@ class StrategyEngine:
         c = df_15m["close"].astype(float).values
         v = df_15m["volume"].astype(float).values
 
-        avg_v20 = float(np.mean(v[max(0, n - 21) : -1])) if n >= 2 else max(float(v[-1]), 1.0)
+        avg_v20 = (
+            float(np.mean(v[max(0, n - 21) : -1]))
+            if n >= 2
+            else max(float(v[-1]), 1.0)
+        )
         vol_ok = float(v[-1]) >= avg_v20 * 0.90
 
         prev_o, prev_c = o[-2], c[-2]
@@ -647,7 +687,11 @@ class StrategyEngine:
             lower_wick = min(curr_o, curr_c) - curr_l
             bull_rej = (lower_wick / rng) >= 0.35 and curr_c >= curr_o * 0.998
             reclaim_ok = curr_c > float(np.min(l[-4:-1])) and curr_c > curr_o
-            bos_mss_ok = bool(struct_15m.get("bos_bull") or struct_15m.get("mss_bull") or struct_15m.get("choch_bull"))
+            bos_mss_ok = bool(
+                struct_15m.get("bos_bull")
+                or struct_15m.get("mss_bull")
+                or struct_15m.get("choch_bull")
+            )
 
             if bull_engulf:
                 pts += 3.5
@@ -677,7 +721,11 @@ class StrategyEngine:
             upper_wick = curr_h - max(curr_o, curr_c)
             bear_rej = (upper_wick / rng) >= 0.35 and curr_c <= curr_o * 1.002
             reclaim_ok = curr_c < float(np.max(h[-4:-1])) and curr_c < curr_o
-            bos_mss_ok = bool(struct_15m.get("bos_bear") or struct_15m.get("mss_bear") or struct_15m.get("choch_bear"))
+            bos_mss_ok = bool(
+                struct_15m.get("bos_bear")
+                or struct_15m.get("mss_bear")
+                or struct_15m.get("choch_bear")
+            )
 
             if bear_engulf:
                 pts += 3.5
@@ -702,7 +750,9 @@ class StrategyEngine:
             "confirmed": confirmed,
             "score_pts": round(min(pts, 10.0), 2),
             "label": label,
-            "summary": ", ".join(reasons) if reasons else "No 15M price action confirmation",
+            "summary": ", ".join(reasons)
+            if reasons
+            else "No 15M price action confirmation",
         }
 
     # ------------------------------------------------------------------
@@ -762,7 +812,9 @@ class StrategyEngine:
         if is_long:
             if regime == "Strong Bullish Trend" and struct_4h["bias"] == "BULL":
                 p_4h_trend = 15.0
-            elif struct_4h["bias"] == "BULL" or (regime == "Trend Reversal" and struct_4h.get("choch_bull")):
+            elif struct_4h["bias"] == "BULL" or (
+                regime == "Trend Reversal" and struct_4h.get("choch_bull")
+            ):
                 p_4h_trend = 11.0
             elif regime == "Sideways Market":
                 p_4h_trend = 5.0
@@ -771,7 +823,9 @@ class StrategyEngine:
         else:
             if regime == "Strong Bearish Trend" and struct_4h["bias"] == "BEAR":
                 p_4h_trend = 15.0
-            elif struct_4h["bias"] == "BEAR" or (regime == "Trend Reversal" and struct_4h.get("choch_bear")):
+            elif struct_4h["bias"] == "BEAR" or (
+                regime == "Trend Reversal" and struct_4h.get("choch_bear")
+            ):
                 p_4h_trend = 11.0
             elif regime == "Sideways Market":
                 p_4h_trend = 5.0
@@ -780,22 +834,39 @@ class StrategyEngine:
 
         # 2. Market Structure (15 pts)
         if is_long:
-            p_struct = 15.0 if struct_4h.get("hh_hl") else (11.0 if s1h.get("hh_hl") or struct_4h["bias"] == "BULL" else 4.0)
+            p_struct = (
+                15.0
+                if struct_4h.get("hh_hl")
+                else (11.0 if s1h.get("hh_hl") or struct_4h["bias"] == "BULL" else 4.0)
+            )
         else:
-            p_struct = 15.0 if struct_4h.get("lh_ll") else (11.0 if s1h.get("lh_ll") or struct_4h["bias"] == "BEAR" else 4.0)
+            p_struct = (
+                15.0
+                if struct_4h.get("lh_ll")
+                else (11.0 if s1h.get("lh_ll") or struct_4h["bias"] == "BEAR" else 4.0)
+            )
 
         # 3. Liquidity Sweep (15 pts)
-        sweep_ok = (liq_4h.get("ssl_sweep") and liq_4h.get("ssl_reclaim")) or (l1h.get("ssl_sweep") and l1h.get("ssl_reclaim")) if is_long else (
-            (liq_4h.get("bsl_sweep") and liq_4h.get("bsl_reclaim")) or (l1h.get("bsl_sweep") and l1h.get("bsl_reclaim"))
-        )
-        rej_ok = (liq_4h.get("ssl_rejection") or l1h.get("ssl_rejection")) if is_long else (
-            liq_4h.get("bsl_rejection") or l1h.get("bsl_rejection")
-        )
+        if is_long:
+            sweep_ok = bool(
+                (liq_4h.get("ssl_sweep") and liq_4h.get("ssl_reclaim"))
+                or (l1h.get("ssl_sweep") and l1h.get("ssl_reclaim"))
+            )
+            rej_ok = bool(liq_4h.get("ssl_rejection") or l1h.get("ssl_rejection"))
+        else:
+            sweep_ok = bool(
+                (liq_4h.get("bsl_sweep") and liq_4h.get("bsl_reclaim"))
+                or (l1h.get("bsl_sweep") and l1h.get("bsl_reclaim"))
+            )
+            rej_ok = bool(liq_4h.get("bsl_rejection") or l1h.get("bsl_rejection"))
+
         if sweep_ok and rej_ok:
             p_liq = 15.0
         elif sweep_ok:
             p_liq = 11.0
-        elif (is_long and struct_4h.get("is_discount")) or ((not is_long) and struct_4h.get("is_premium")):
+        elif (is_long and struct_4h.get("is_discount")) or (
+            (not is_long) and struct_4h.get("is_premium")
+        ):
             p_liq = 6.0
         else:
             p_liq = 2.0
@@ -822,19 +893,55 @@ class StrategyEngine:
         # 5. Order Block / FVG + Displacement (10 pts)
         if is_long:
             disp_ok = bool(of_4h.get("bull_disp") or o1h.get("bull_disp"))
-            zone = of_4h.get("bull_ob") or of_4h.get("bull_fvg") or of_4h.get("breaker_bull") or o1h.get("bull_ob") or o1h.get("bull_fvg")
+            zone = (
+                of_4h.get("bull_ob")
+                or of_4h.get("bull_fvg")
+                or of_4h.get("breaker_bull")
+                or o1h.get("bull_ob")
+                or o1h.get("bull_fvg")
+            )
             zone_src = (
                 "BULL_OB+FVG"
                 if (of_4h.get("bull_ob") and of_4h.get("bull_fvg"))
-                else ("BULL_OB" if (of_4h.get("bull_ob") or o1h.get("bull_ob")) else ("BULL_FVG" if (of_4h.get("bull_fvg") or o1h.get("bull_fvg")) else ("BULL_BREAKER" if of_4h.get("breaker_bull") else "DISCOUNT_ZONE")))
+                else (
+                    "BULL_OB"
+                    if (of_4h.get("bull_ob") or o1h.get("bull_ob"))
+                    else (
+                        "BULL_FVG"
+                        if (of_4h.get("bull_fvg") or o1h.get("bull_fvg"))
+                        else (
+                            "BULL_BREAKER"
+                            if of_4h.get("breaker_bull")
+                            else "DISCOUNT_ZONE"
+                        )
+                    )
+                )
             )
         else:
             disp_ok = bool(of_4h.get("bear_disp") or o1h.get("bear_disp"))
-            zone = of_4h.get("bear_ob") or of_4h.get("bear_fvg") or of_4h.get("breaker_bear") or o1h.get("bear_ob") or o1h.get("bear_fvg")
+            zone = (
+                of_4h.get("bear_ob")
+                or of_4h.get("bear_fvg")
+                or of_4h.get("breaker_bear")
+                or o1h.get("bear_ob")
+                or o1h.get("bear_fvg")
+            )
             zone_src = (
                 "BEAR_OB+FVG"
                 if (of_4h.get("bear_ob") and of_4h.get("bear_fvg"))
-                else ("BEAR_OB" if (of_4h.get("bear_ob") or o1h.get("bear_ob")) else ("BEAR_FVG" if (of_4h.get("bear_fvg") or o1h.get("bear_fvg")) else ("BEAR_BREAKER" if of_4h.get("breaker_bear") else "PREMIUM_ZONE")))
+                else (
+                    "BEAR_OB"
+                    if (of_4h.get("bear_ob") or o1h.get("bear_ob"))
+                    else (
+                        "BEAR_FVG"
+                        if (of_4h.get("bear_fvg") or o1h.get("bear_fvg"))
+                        else (
+                            "BEAR_BREAKER"
+                            if of_4h.get("breaker_bear")
+                            else "PREMIUM_ZONE"
+                        )
+                    )
+                )
             )
 
         if zone and disp_ok:
@@ -846,7 +953,11 @@ class StrategyEngine:
 
         # 6. Volume Confirmation (10 pts)
         rvol = float(vol_info.get("rvol") or 0.0)
-        obv_aligned = bool(vol_info.get("obv_bull_aligned") if is_long else vol_info.get("obv_bear_aligned"))
+        obv_aligned = bool(
+            vol_info.get("obv_bull_aligned")
+            if is_long
+            else vol_info.get("obv_bear_aligned")
+        )
         if rvol >= 1.2 and obv_aligned:
             p_vol = 10.0
         elif rvol >= 1.0 or obv_aligned:
@@ -860,7 +971,10 @@ class StrategyEngine:
         if is_long:
             if btc_ctx.get("btc_crash"):
                 p_btc = 0.0
-            elif btc_ctx.get("btc_4h_bias") == "BULL" and btc_ctx.get("btc_1h_bias") == "BULL":
+            elif (
+                btc_ctx.get("btc_4h_bias") == "BULL"
+                and btc_ctx.get("btc_1h_bias") == "BULL"
+            ):
                 p_btc = 5.0
             elif btc_ctx.get("btc_4h_bias") == "BULL":
                 p_btc = 3.5
@@ -869,7 +983,10 @@ class StrategyEngine:
         else:
             if btc_ctx.get("btc_strong_reversal_up"):
                 p_btc = 0.0
-            elif btc_ctx.get("btc_4h_bias") == "BEAR" and btc_ctx.get("btc_1h_bias") == "BEAR":
+            elif (
+                btc_ctx.get("btc_4h_bias") == "BEAR"
+                and btc_ctx.get("btc_1h_bias") == "BEAR"
+            ):
                 p_btc = 5.0
             elif btc_ctx.get("btc_4h_bias") == "BEAR":
                 p_btc = 3.5
@@ -878,9 +995,17 @@ class StrategyEngine:
 
         # 8. Relative Strength (5 pts)
         if is_long:
-            p_rs = 5.0 if btc_ctx.get("outperforming_btc") else (3.5 if not btc_ctx.get("underperforming_btc") else 1.0)
+            p_rs = (
+                5.0
+                if btc_ctx.get("outperforming_btc")
+                else (3.5 if not btc_ctx.get("underperforming_btc") else 1.0)
+            )
         else:
-            p_rs = 5.0 if btc_ctx.get("underperforming_btc") else (3.5 if not btc_ctx.get("outperforming_btc") else 1.0)
+            p_rs = (
+                5.0
+                if btc_ctx.get("underperforming_btc")
+                else (3.5 if not btc_ctx.get("outperforming_btc") else 1.0)
+            )
 
         # 9. 15M Entry Confirmation (10 pts)
         p_15m = float(conf_15m.get("score_pts") or 0.0)
@@ -914,7 +1039,9 @@ class StrategyEngine:
                 if entry_high < entry_low:
                     entry_low, entry_high = price * 0.992, price
                 entry_mid = (entry_low + entry_high) / 2.0
-                struct_sl = min(float(liq_4h.get("ssl_level") or entry_mid - atr * 1.5), entry_mid)
+                struct_sl = min(
+                    float(liq_4h.get("ssl_level") or entry_mid - atr * 1.5), entry_mid
+                )
                 sl_candidate = min(entry_low - atr * 0.85, struct_sl - atr * 0.35)
                 stop_loss = min(sl_candidate, entry_mid * 0.992)
             else:
@@ -923,7 +1050,9 @@ class StrategyEngine:
                 if entry_high < entry_low:
                     entry_low, entry_high = price, price * 1.008
                 entry_mid = (entry_low + entry_high) / 2.0
-                struct_sl = max(float(liq_4h.get("bsl_level") or entry_mid + atr * 1.5), entry_mid)
+                struct_sl = max(
+                    float(liq_4h.get("bsl_level") or entry_mid + atr * 1.5), entry_mid
+                )
                 sl_candidate = max(entry_high + atr * 0.85, struct_sl + atr * 0.35)
                 stop_loss = max(sl_candidate, entry_mid * 1.008)
         else:
@@ -932,12 +1061,18 @@ class StrategyEngine:
                 entry_low = price - buf
                 entry_high = price
                 entry_mid = (entry_low + entry_high) / 2.0
-                stop_loss = min(entry_low - atr * 1.1, float(liq_4h.get("ssl_level") or entry_mid - atr * 1.4))
+                stop_loss = min(
+                    entry_low - atr * 1.1,
+                    float(liq_4h.get("ssl_level") or entry_mid - atr * 1.4),
+                )
             else:
                 entry_low = price
                 entry_high = price + buf
                 entry_mid = (entry_low + entry_high) / 2.0
-                stop_loss = max(entry_high + atr * 1.1, float(liq_4h.get("bsl_level") or entry_mid + atr * 1.4))
+                stop_loss = max(
+                    entry_high + atr * 1.1,
+                    float(liq_4h.get("bsl_level") or entry_mid + atr * 1.4),
+                )
 
         risk_dist = abs(entry_mid - stop_loss)
         risk_pct = (risk_dist / max(entry_mid, 1e-9)) * 100.0
@@ -948,13 +1083,21 @@ class StrategyEngine:
             tp2 = entry_mid + risk_dist * 2.0
             tp3 = entry_mid + risk_dist * 3.0
             liq_pool = float(liq_4h.get("bsl_pool") or (entry_mid + risk_dist * 3.6))
-            final_target = max(tp3, liq_pool) if liq_pool > tp3 else (entry_mid + risk_dist * 3.5)
+            final_target = (
+                max(tp3, liq_pool) if liq_pool > tp3 else (entry_mid + risk_dist * 3.5)
+            )
         else:
             tp1 = max(entry_mid - risk_dist * 1.5, 1e-9)
             tp2 = max(entry_mid - risk_dist * 2.0, 1e-9)
             tp3 = max(entry_mid - risk_dist * 3.0, 1e-9)
-            liq_pool = float(liq_4h.get("ssl_pool") or max(entry_mid - risk_dist * 3.6, 1e-9))
-            final_target = min(tp3, liq_pool) if (0 < liq_pool < tp3) else max(entry_mid - risk_dist * 3.5, 1e-9)
+            liq_pool = float(
+                liq_4h.get("ssl_pool") or max(entry_mid - risk_dist * 3.6, 1e-9)
+            )
+            final_target = (
+                min(tp3, liq_pool)
+                if (0 < liq_pool < tp3)
+                else max(entry_mid - risk_dist * 3.5, 1e-9)
+            )
 
         tp2_rr = abs(tp2 - entry_mid) / max(risk_dist, 1e-9)
 
@@ -963,7 +1106,11 @@ class StrategyEngine:
         if is_long:
             if price > entry_high + atr * 0.9:
                 chase_reasons.append("Price extended above entry zone")
-            if btc_ctx.get("overextended_after_rally") and not of_4h.get("bull_ob") and not of_4h.get("bull_fvg"):
+            if (
+                btc_ctx.get("overextended_after_rally")
+                and not of_4h.get("bull_ob")
+                and not of_4h.get("bull_fvg")
+            ):
                 chase_reasons.append("Overextended rally without OB/FVG pullback")
             if vol_info.get("weak_bull_pump"):
                 chase_reasons.append("Weak volume rally (pump without volume)")
@@ -976,7 +1123,9 @@ class StrategyEngine:
                 chase_reasons.append("BTC strong bullish reversal")
 
         if risk_pct > self.max_stop_pct:
-            chase_reasons.append(f"Stop too wide ({risk_pct:.2f}% > {self.max_stop_pct:.2f}%)")
+            chase_reasons.append(
+                f"Stop too wide ({risk_pct:.2f}% > {self.max_stop_pct:.2f}%)"
+            )
         if tp2_rr < 2.0:
             chase_reasons.append(f"TP2 R:R below 2:1 ({tp2_rr:.2f})")
         if not sweep_ok:
@@ -1086,298 +1235,4 @@ class StrategyEngine:
         side = str(direction or "LONG").upper()
         entry = float(entry_price or 0.0)
         sl = float(stop_loss or 0.0)
-        cur = float(current_price or 0.0)
-        tps = list(take_profits or [])
-        tp1 = float(tps[0]) if len(tps) > 0 and tps[0] is not None else 0.0
-        tp2 = float(tps[1]) if len(tps) > 1 and tps[1] is not None else 0.0
-        tp3 = float(tps[2]) if len(tps) > 2 and tps[2] is not None else 0.0
-
-        if entry <= 0 or cur <= 0:
-            return {"action": "HOLD", "new_stop_loss": sl, "message": ""}
-
-        if side == "LONG":
-            if sl > 0 and cur <= sl:
-                return {
-                    "action": "STOP_HIT",
-                    "new_stop_loss": sl,
-                    "message": "❌ تم ملامسة/كسر وقف الخسارة وإبطال الصفقة.",
-                }
-            if tp3 > 0 and cur >= tp3:
-                return {
-                    "action": "TP3_REACHED",
-                    "new_stop_loss": max(sl, entry),
-                    "message": "🏁 تحقق الهدف الثالث (TP3 / 3R) بالكامل.",
-                }
-            if tp2 > 0 and cur >= tp2:
-                trail_sl = max(sl, tp1 if tp1 > 0 else entry)
-                return {
-                    "action": "TP2_REACHED",
-                    "new_stop_loss": trail_sl,
-                    "message": "🥈 تحقق الهدف الثاني (TP2) وتأمين الوقف عند TP1.",
-                }
-            if tp1 > 0 and cur >= tp1:
-                be_sl = max(sl, entry)
-                return {
-                    "action": "TP1_REACHED",
-                    "new_stop_loss": be_sl,
-                    "message": "🥇 تحقق الهدف الأول (TP1 / 1.5R) — يُنصح بتأمين جزء من الربح ونقل الوقف إلى نقطة الدخول.",
-                }
-        else:
-            if sl > 0 and cur >= sl:
-                return {
-                    "action": "STOP_HIT",
-                    "new_stop_loss": sl,
-                    "message": "❌ تم ملامسة/اختراق وقف الخسارة وإبطال الصفقة.",
-                }
-            if tp3 > 0 and cur <= tp3:
-                return {
-                    "action": "TP3_REACHED",
-                    "new_stop_loss": min(sl, entry) if sl > 0 else entry,
-                    "message": "🏁 تحقق الهدف الثالث (TP3 / 3R) بالكامل.",
-                }
-            if tp2 > 0 and cur <= tp2:
-                trail_sl = min(sl, tp1) if (sl > 0 and tp1 > 0) else (tp1 if tp1 > 0 else entry)
-                return {
-                    "action": "TP2_REACHED",
-                    "new_stop_loss": trail_sl,
-                    "message": "🥈 تحقق الهدف الثاني (TP2) وتأمين الوقف عند TP1.",
-                }
-            if tp1 > 0 and cur <= tp1:
-                be_sl = min(sl, entry) if sl > 0 else entry
-                return {
-                    "action": "TP1_REACHED",
-                    "new_stop_loss": be_sl,
-                    "message": "🥇 تحقق الهدف الأول (TP1 / 1.5R) — يُنصح بتأمين جزء من الربح ونقل الوقف إلى نقطة الدخول.",
-                }
-
-        return {"action": "HOLD", "new_stop_loss": sl, "message": ""}
-
-    # ------------------------------------------------------------------
-    # Main Multi-Timeframe Swing Evaluation Entrypoint
-    # ------------------------------------------------------------------
-    def analyze_multi_timeframe(
-        self,
-        ohlcv_daily: Optional[List[Any]] = None,
-        ohlcv_4h: Optional[List[Any]] = None,
-        ohlcv_1h: Optional[List[Any]] = None,
-        ohlcv_15m: Optional[List[Any]] = None,
-        asset_type: str = "crypto",
-        btc_bullish: Optional[bool] = True,
-        btc_closes: Optional[List[float]] = None,
-    ) -> Tuple[str, float, Dict[str, Any]]:
-        df_4h_raw = self.prepare_dataframe(ohlcv_4h)
-        df_1h_raw = self.prepare_dataframe(ohlcv_1h)
-        df_15m_raw = self.prepare_dataframe(ohlcv_15m)
-        df_d_raw = self.prepare_dataframe(ohlcv_daily)
-
-        df_4h = self._closed_df(df_4h_raw)
-        if len(df_4h) < 8 and len(df_d_raw) >= 8:
-            df_4h = self._closed_df(df_d_raw)
-
-        df_1h = self._closed_df(df_1h_raw) if len(df_1h_raw) >= 5 else None
-        df_15m = self._closed_df(df_15m_raw) if len(df_15m_raw) >= 5 else None
-
-        if len(df_4h) < 5:
-            price = float(df_4h_raw["close"].iloc[-1]) if not df_4h_raw.empty else 0.0
-            return (
-                "WAIT",
-                price,
-                {
-                    "direction": "WAIT",
-                    "score": 0,
-                    "reason": "WAIT — NO TRADE (Insufficient closed 4H OHLCV bars)",
-                    "details": {
-                        "quality": "REJECTED",
-                        "regime": "Sideways Market",
-                        "best_candidate": "V139-SWING",
-                        "diagnostics": {
-                            "LONG": {
-                                "1m": "NO_DATA",
-                                "1w": "4H bars < 5",
-                                "1d": "N/A",
-                                "15m": "N/A",
-                            }
-                        },
-                    },
-                },
-            )
-
-        price = float(df_4h["close"].iloc[-1])
-        atr_series = self._calculate_atr(df_4h, 14)
-        atr = float(atr_series.iloc[-1]) if not atr_series.empty else max(price * 0.015, 1e-8)
-        adx = self._calculate_adx(df_4h, 14)
-
-        struct_4h = self._analyze_structure(df_4h)
-        struct_1h = self._analyze_structure(df_1h) if df_1h is not None else None
-        liq_4h = self._detect_liquidity(df_4h, struct_4h, atr)
-        liq_1h = self._detect_liquidity(df_1h, struct_1h, atr) if df_1h is not None else None
-        of_4h = self._detect_order_flow(df_4h, struct_4h, atr)
-        of_1h = self._detect_order_flow(df_1h, struct_1h, atr) if df_1h is not None else None
-        vol_info = self._analyze_volume_intelligence(df_4h)
-        btc_ctx = self._analyze_btc_context(df_4h, df_1h, btc_bullish, btc_closes)
-        regime = self._classify_regime(df_4h, struct_4h, adx, atr)
-
-        conf_long_15m = self._check_15m_confirmation(df_15m, "LONG")
-        conf_short_15m = self._check_15m_confirmation(df_15m, "SHORT")
-
-        cand_long = self._score_direction(
-            "LONG",
-            price,
-            atr,
-            adx,
-            regime,
-            struct_4h,
-            struct_1h,
-            liq_4h,
-            liq_1h,
-            of_4h,
-            of_1h,
-            vol_info,
-            btc_ctx,
-            conf_long_15m,
-        )
-        cand_short = self._score_direction(
-            "SHORT",
-            price,
-            atr,
-            adx,
-            regime,
-            struct_4h,
-            struct_1h,
-            liq_4h,
-            liq_1h,
-            of_4h,
-            of_1h,
-            vol_info,
-            btc_ctx,
-            conf_short_15m,
-        )
-
-        best = cand_long if cand_long["score"] >= cand_short["score"] else cand_short
-        chosen_dir = best["direction"]
-        chosen_score = int(best["score"])
-        tier = self._quality_tier(chosen_score)
-
-        # Enforce BingX Crypto focus & V139 threshold (>= 80)
-        is_crypto_ok = str(asset_type or "crypto").lower() == "crypto"
-        qualified = (
-            is_crypto_ok
-            and chosen_score >= max(80, self.min_score)
-            and len(best["chase_reasons"]) == 0
-        )
-
-        tf_align = (
-            f"4H:{struct_4h['bias']} | 1H:{(struct_1h or struct_4h)['bias']} | "
-            f"{(conf_long_15m if chosen_dir == 'LONG' else conf_short_15m)['label']}"
-        )
-        liq_desc = (
-            f"BSL @ {liq_4h['bsl_pool']:.6g} | SSL @ {liq_4h['ssl_pool']:.6g} "
-            f"({'Sweep' if best['sweep_ok'] else 'Pool'})"
-        )
-        risk_rm = self.calculate_risk_management(
-            entry_price=best["entry_price"],
-            stop_loss=best["stop_loss"],
-            risk_pct=self.default_risk_pct,
-            regime=regime,
-        )
-
-        evidence_parts = []
-        if best["sweep_ok"]:
-            evidence_parts.append("LiquiditySweep")
-        if struct_4h.get("mss_bull") or struct_4h.get("mss_bear") or struct_4h.get("bos_bull") or struct_4h.get("bos_bear"):
-            evidence_parts.append("BOS/MSS")
-        evidence_parts.append(best["zone_source"])
-        evidence_parts.append(vol_info["flow_phase"])
-        evidence_parts.append((conf_long_15m if chosen_dir == "LONG" else conf_short_15m)["summary"])
-        evidence_str = " + ".join(evidence_parts)
-
-        diagnostics = {
-            "LONG": {
-                "1m": f"Regime: {regime} | ADX: {adx:.1f} | NewsFilter: {self.news_filter_status}",
-                "1w": f"4H:{struct_4h['bias']} | 1H:{(struct_1h or struct_4h)['bias']} | BTC:{btc_ctx['btc_4h_bias']}",
-                "1d": f"{vol_info['vol_label']} | {vol_info['flow_phase']} | RS:{btc_ctx['rel_strength']:+.1f}%",
-                "15m": f"{conf_long_15m['label']} ({conf_long_15m['summary']}) | LongScore:{cand_long['score']}/100",
-            }
-        }
-
-        details: Dict[str, Any] = {
-            "quality": tier,
-            "tf_alignment": tf_align,
-            "regime": regime,
-            "volume_label": vol_info["vol_label"],
-            "liquidity_zone_desc": liq_desc,
-            "suggested_leverage": risk_rm["suggested_leverage"],
-            "effective_risk_budget_pct": risk_rm["effective_risk_budget_pct"],
-            "position_size_units": risk_rm["position_size_units"],
-            "risk_pct": best["risk_pct"],
-            "rvol": vol_info["rvol"],
-            "obv_aligned": best["obv_aligned"],
-            "ignition_ready": bool(vol_info["vol_spike"] and best["sweep_ok"] and len(best["chase_reasons"]) == 0),
-            "confirmation_evidence": evidence_str,
-            "best_candidate": f"V139-{chosen_dir} ({chosen_score}/100)",
-            "final_target": best["final_target"],
-            "rr_ratio": f"1 : {best['tp2_rr']:.2f}",
-            "invalidation_level": best["stop_loss"],
-            "time_window": "حد أقصى 7 أيام (أو إلغاء فوري عند تغير الهيكل)",
-            "score_breakdown": best["breakdown"],
-            "news_filter": self.news_filter_status,
-            "diagnostics": diagnostics,
-        }
-
-        if qualified:
-            reason_txt = (
-                f"V139 {chosen_dir} [{tier}] in {regime} | Zone:{best['zone_source']} | "
-                f"4H:{best['breakdown']['4H_Trend']:.0f}/15, Str:{best['breakdown']['Structure']:.0f}/15, "
-                f"Liq:{best['breakdown']['Liquidity']:.0f}/15, MSS/BOS:{best['breakdown']['MSS_BOS']:.0f}/15, "
-                f"Zone:{best['breakdown']['OB_FVG']:.0f}/10, Vol:{best['breakdown']['Volume']:.0f}/10, "
-                f"BTC:{best['breakdown']['BTC']:.0f}/5, RS:{best['breakdown']['RS']:.0f}/5, 15M:{best['breakdown']['15M']:.0f}/10"
-            )
-            signal_payload: Dict[str, Any] = {
-                "signal_id": uuid.uuid4().hex[:16],
-                "direction": chosen_dir,
-                "score": chosen_score,
-                "entry_low": best["entry_low"],
-                "entry_high": best["entry_high"],
-                "entry_price": best["entry_price"],
-                "stop_loss": best["stop_loss"],
-                "take_profits": [best["tp1"], best["tp2"], best["tp3"]],
-                "final_target": best["final_target"],
-                "rr_ratio": f"1 : {best['tp2_rr']:.2f}",
-                "invalidation_level": best["stop_loss"],
-                "signal_expiry": "حد أقصى 7 أيام (أو إلغاء فوري عند تغير الهيكل)",
-                "zone_source": best["zone_source"],
-                "reason": reason_txt,
-                "details": details,
-            }
-            logger.info(
-                "V139 ACCEPTED %s score=%s/100 regime=%s rvol=%.2fx rr=%.2f",
-                chosen_dir,
-                chosen_score,
-                regime,
-                vol_info["rvol"],
-                best["tp2_rr"],
-            )
-            return chosen_dir, price, signal_payload
-
-        block_note = (
-            "Non-crypto asset filtered out"
-            if not is_crypto_ok
-            else (" | ".join(best["chase_reasons"]) if best["chase_reasons"] else f"Score {chosen_score}/100 < 80")
-        )
-        wait_reason = f"WAIT — NO TRADE ({block_note} | {regime})"
-        logger.debug(
-            "V139 REJECTED candidate=%s score=%s/100 reason=%s",
-            best["direction"],
-            chosen_score,
-            block_note,
-        )
-        return (
-            "WAIT",
-            price,
-            {
-                "direction": "WAIT",
-                "score": chosen_score,
-                "reason": wait_reason,
-                "details": details,
-            },
-        )
+        cur
