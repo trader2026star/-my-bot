@@ -99,7 +99,7 @@ _sent_signals_cache = {}
 _active_pos_cache = {"items": [], "ts": 0.0}
 _btc_regime_cache = {"bullish": True, "ts": 0.0}
 _ohlcv_cache = {}
-OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "180"))
+OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "30"))
 
 SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "7200"))
 MAX_TOTAL_SIGNALS_PER_SCAN = 3
@@ -107,7 +107,7 @@ MAX_PER_DIRECTION_PER_SCAN = 2
 MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "120"))
 MAX_MANUAL_SCAN_SYMBOLS = int(os.environ.get("MAX_MANUAL_SCAN_SYMBOLS", "160"))
 MAX_TRACKED_POSITIONS = 3
-POSITION_TTL_SECONDS = 86400 * 7  # Max 7 days expiry per V139
+POSITION_TTL_SECONDS = 86400 * 7
 SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "900"))
 
 EXCLUDED_CRYPTO_PREFIXES = ("NCSK",)
@@ -206,6 +206,26 @@ def _passes_v139_filters(direction, signal, details, manual=False):
     return True
 
 
+def _is_signal_stale_by_live_price(direction, live_price, signal):
+    try:
+        lp = float(live_price or 0.0)
+        if lp <= 0:
+            return False
+        tps = list(signal.get("take_profits") or [])
+        tp1 = float(tps[0]) if len(tps) > 0 and tps[0] is not None else 0.0
+        entry_high = float(signal.get("entry_high") or 0.0)
+        entry_low = float(signal.get("entry_low") or 0.0)
+        if direction == "LONG":
+            if tp1 > entry_high > 0 and lp >= entry_high + (tp1 - entry_high) * 0.85:
+                return True
+        elif direction == "SHORT":
+            if 0 < tp1 < entry_low and lp <= entry_low - (entry_low - tp1) * 0.85:
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def _inc_stat(key, delta=1):
     with stats_lock:
         scan_stats[key] = scan_stats.get(key, 0) + delta
@@ -251,7 +271,9 @@ def _get_state_kv(key, default=None):
 
 def db_init():
     try:
-        db_query("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT)")
+        db_query(
+            "CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT)"
+        )
         db_query(
             """
             CREATE TABLE IF NOT EXISTS tracked_positions (
@@ -418,6 +440,30 @@ def ex_call(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
+def fetch_live_price(symbol_raw, fallback_price=0.0):
+    try:
+        base = _extract_base_symbol(symbol_raw)
+        if not base:
+            return float(fallback_price or 0.0)
+        for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
+            try:
+                t = ex_call(bingx.fetch_ticker, c_sym)
+                if isinstance(t, dict):
+                    px = float(
+                        t.get("last")
+                        or t.get("close")
+                        or t.get("mark")
+                        or 0.0
+                    )
+                    if px > 0:
+                        return px
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return float(fallback_price or 0.0)
+
+
 def _prioritize_universe(symbols, hot_symbols=None):
     seen = set()
     ordered = []
@@ -451,7 +497,6 @@ def _get_hot_crypto_symbols(valid_crypto):
                 bid = float(t.get("bid") or 0.0)
                 ask = float(t.get("ask") or 0.0)
                 last = float(t.get("last") or t.get("close") or 0.0)
-                # Filter out illiquid or wide-spread pairs per V139 Section 14
                 if q_vol < 1_500_000.0:
                     continue
                 if bid > 0 and ask > 0 and last > 0:
@@ -838,11 +883,11 @@ def monitor_tracked_positions(chat_id=None):
         try:
             m15 = _safe_secondary_tf(pos["symbol_raw"], "15m", 60, False)
             _, h4, _ = fetch_ohlcv(pos["symbol_raw"], "4h", 60, use_cache=False)
-            if m15:
-                current_price = float(m15[-1][4])
-            elif h4:
-                current_price = float(h4[-1][4])
-            else:
+            fallback_p = (
+                float(m15[-1][4]) if m15 else (float(h4[-1][4]) if h4 else 0.0)
+            )
+            current_price = fetch_live_price(pos["symbol_raw"], fallback_price=fallback_p)
+            if current_price <= 0:
                 continue
 
             side = str(pos.get("direction") or "LONG").upper()
@@ -870,7 +915,7 @@ def monitor_tracked_positions(chat_id=None):
                 "🛡️ <b>متابعة صفقة — MY EXPERT V139</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
-                f"💵 <b>السعر الحالي:</b> <code>{format_num(current_price, d)}</code>\n"
+                f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
                 f"📍 <b>الدخول المرجعي:</b> <code>{format_num(pos['entry_price'], d)}</code>\n"
                 f"🛑 <b>الوقف المحدّث:</b> <code>{format_num(new_sl, d)}</code>\n"
                 f"🎯 <b>الأهداف:</b> TP1 <code>{format_num(pos['tp1'], d)}</code> | TP2 <code>{format_num(pos['tp2'], d)}</code> | TP3 <code>{format_num(pos['tp3'], d)}</code>\n\n"
@@ -906,7 +951,6 @@ def analyze_symbol(
             return False, None
 
         use_cache = not manual
-        # Primary timeframe in V139 is 4H, with 1H structure & 15M entry confirmation
         resolved, h4, asset_type = fetch_ohlcv(
             symbol_raw, "4h", 220, use_cache=use_cache
         )
@@ -931,18 +975,18 @@ def analyze_symbol(
 
         if btc_bullish is None:
             try:
-                btc_bullish = get_btc_bullish_status(force=False)
+                btc_bullish = get_btc_bullish_status(force=not manual)
             except Exception:
                 btc_bullish = True
 
         btc_closes = None
         try:
-            btc_closes = get_btc_closes(force=False)
+            btc_closes = get_btc_closes(force=not manual)
         except Exception:
             btc_closes = None
 
         _inc_stat("scanned_pairs", 1)
-        direction, price, signal = engine.analyze_multi_timeframe(
+        direction, closed_price, signal = engine.analyze_multi_timeframe(
             ohlcv_daily=daily,
             ohlcv_4h=h4,
             ohlcv_1h=h1,
@@ -951,6 +995,9 @@ def analyze_symbol(
             btc_bullish=btc_bullish,
             btc_closes=btc_closes,
         )
+
+        live_price = fetch_live_price(resolved, fallback_price=closed_price)
+        display_price = live_price if live_price > 0 else closed_price
 
         details = (signal or {}).get("details") or {}
         try:
@@ -962,6 +1009,8 @@ def analyze_symbol(
             direction, signal, details, manual=manual
         ):
             if not manual:
+                if _is_signal_stale_by_live_price(direction, live_price, signal):
+                    return False, signal
                 if _has_max_open_positions():
                     return False, signal
                 if _is_duplicate_active_position(resolved):
@@ -979,7 +1028,7 @@ def analyze_symbol(
                 if not manual and (now_ts - last_sent) < SIGNAL_COOLDOWN_SECONDS:
                     return False, signal
 
-            d = decimals_for(price)
+            d = decimals_for(display_price)
             tps = list(signal.get("take_profits") or [])
             while len(tps) < 3:
                 tps.append(0)
@@ -1033,7 +1082,7 @@ def analyze_symbol(
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>اسم الأصل:</b> <code>{resolved}</code>\n"
                 f"🏷️ <b>السوق:</b> 🪙 Crypto Swing | 🏦 <b>المنصة:</b> BingX Futures\n"
-                f"💵 <b>السعر الحالي:</b> <code>{format_num(price, d)}</code>\n"
+                f"💵 <b>السعر اللحظي (Live):</b> <code>{format_num(live_price, d)}</code> | <b>إغلاق التحليل:</b> <code>{format_num(closed_price, d)}</code>\n"
                 f"⭐ <b>التقييم من 100:</b> <code>{sig_score}/100</code> ({details.get('quality', 'GOOD')})\n"
                 f"🧭 <b>الاتجاه على الفريمات:</b> <code>{details.get('tf_alignment', 'N/A')}</code>\n"
                 f"🌊 <b>حالة السوق:</b> <code>{details.get('regime', 'Trend')}</code> | <code>{details.get('volume_label', 'N/A')}</code>\n"
@@ -1068,7 +1117,9 @@ def analyze_symbol(
         if manual:
             reason = (signal or {}).get("reason") or "WAIT — NO TRADE"
             l_d = (details.get("diagnostics") or {}).get("LONG") or {}
+            d_live = decimals_for(display_price)
             diag_text = (
+                f"• السعر اللحظي (Live): {format_num(live_price, d_live)} | إغلاق التحليل: {format_num(closed_price, d_live)}\n"
                 f"• المرشح: {details.get('best_candidate', 'V139')}\n"
                 f"• الحالة: {l_d.get('1m', 'N/A')}\n"
                 f"• الفريمات: {l_d.get('1w', 'N/A')}\n"
@@ -1077,7 +1128,7 @@ def analyze_symbol(
             )
             pos_block = ""
             if active_pos:
-                d_pos = decimals_for(price or active_pos.get("entry_price"))
+                d_pos = decimals_for(display_price or active_pos.get("entry_price"))
                 pos_block = (
                     f"\n📌 <b>صفقة نشطة:</b> <code>{active_pos.get('direction')}</code> | "
                     f"دخول: <code>{format_num(active_pos.get('entry_price'), d_pos)}</code> | "
