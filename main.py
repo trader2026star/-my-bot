@@ -44,6 +44,39 @@ bingx = ccxt.bingx(
     }
 )
 
+# ------------------------------------------------------------------
+# Binance Futures Configuration (Cross Margin, 15x, 30% Balance, 40/35/25 TP)
+# ------------------------------------------------------------------
+BINANCE_API_KEY = os.environ.get("BINANCE_API_KEY", "").strip()
+BINANCE_SECRET_KEY = (
+    os.environ.get("BINANCE_SECRET_KEY", "").strip()
+    or os.environ.get("BINANCE_API_SECRET", "").strip()
+)
+BINANCE_AUTO_TRADE = (
+    os.environ.get("BINANCE_AUTO_TRADE", "false").strip().lower() in ("1", "true", "yes", "on")
+)
+BINANCE_MARGIN_MODE = os.environ.get("BINANCE_MARGIN_MODE", "cross").strip().lower()
+BINANCE_LEVERAGE = int(float(os.environ.get("BINANCE_LEVERAGE", "15")))
+BINANCE_MARGIN_PCT = float(os.environ.get("BINANCE_MARGIN_PCT", "0.30"))
+TP1_CLOSE_PCT = float(os.environ.get("TP1_CLOSE_PCT", "0.40"))
+TP2_CLOSE_PCT = float(os.environ.get("TP2_CLOSE_PCT", "0.35"))
+TP3_CLOSE_PCT = float(os.environ.get("TP3_CLOSE_PCT", "0.25"))
+
+binance_futures = ccxt.binance(
+    {
+        "apiKey": BINANCE_API_KEY,
+        "secret": BINANCE_SECRET_KEY,
+        "enableRateLimit": True,
+        "timeout": 20000,
+        "options": {
+            "defaultType": "future",
+            "adjustForTimeDifference": True,
+        },
+    }
+)
+binance_lock = threading.RLock()
+_binance_markets_loaded = False
+
 _http_session = requests.Session()
 _http_session.headers.update(
     {
@@ -56,7 +89,7 @@ _http_session.headers.update(
 )
 
 # ------------------------------------------------------------------
-# MY EXPERT V139 Configuration Defaults (Signal-Only, Crypto Futures)
+# MY EXPERT V139 Configuration Defaults
 # ------------------------------------------------------------------
 BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "80")), 80)
 AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "80")), 80)
@@ -88,6 +121,7 @@ scan_stats = {
     "scanned_pairs": 0,
     "signals_sent": 0,
     "guard_alerts_sent": 0,
+    "binance_orders_sent": 0,
     "errors": 0,
 }
 
@@ -438,6 +472,244 @@ def _has_max_open_positions():
 def ex_call(fn, *args, **kwargs):
     with exchange_lock:
         return fn(*args, **kwargs)
+
+
+# ------------------------------------------------------------------
+# Binance Futures Execution & Management Helpers
+# ------------------------------------------------------------------
+def _binance_call(fn, *args, **kwargs):
+    with binance_lock:
+        return fn(*args, **kwargs)
+
+
+def _ensure_binance_markets():
+    global _binance_markets_loaded
+    if not BINANCE_API_KEY or not BINANCE_SECRET_KEY:
+        raise RuntimeError("BINANCE_API_KEY or BINANCE_SECRET_KEY is not set.")
+    with binance_lock:
+        if not _binance_markets_loaded:
+            binance_futures.load_markets()
+            _binance_markets_loaded = True
+
+
+def _resolve_binance_futures_symbol(symbol_raw):
+    _ensure_binance_markets()
+    base = _extract_base_symbol(symbol_raw)
+    if not base:
+        return None
+    candidates = [
+        f"{base}/USDT:USDT",
+        f"{base}/USDT",
+    ]
+    for sym in candidates:
+        if sym in binance_futures.markets:
+            return sym
+    return f"{base}/USDT:USDT"
+
+
+def _configure_binance_cross_and_leverage(bn_symbol, leverage=BINANCE_LEVERAGE):
+    try:
+        _binance_call(binance_futures.set_margin_mode, BINANCE_MARGIN_MODE, bn_symbol)
+    except Exception as exc:
+        logger.debug("Binance set_margin_mode (%s): %s", bn_symbol, exc)
+    try:
+        _binance_call(binance_futures.set_leverage, int(leverage), bn_symbol)
+    except Exception as exc:
+        logger.warning("Binance set_leverage (%s, %sx): %s", bn_symbol, leverage, exc)
+
+
+def _get_binance_usdt_available():
+    _ensure_binance_markets()
+    bal = _binance_call(binance_futures.fetch_balance)
+    usdt_info = bal.get("USDT") or {}
+    free_amt = float(usdt_info.get("free") or 0.0)
+    if free_amt <= 0:
+        free_amt = float(usdt_info.get("available") or 0.0)
+    return free_amt
+
+
+def _place_binance_reduce_only_limit(bn_symbol, close_side, amount, price):
+    if amount <= 0 or price <= 0:
+        return None
+    amt_str = binance_futures.amount_to_precision(bn_symbol, amount)
+    px_str = binance_futures.price_to_precision(bn_symbol, price)
+    amt_val = float(amt_str)
+    px_val = float(px_str)
+    if amt_val <= 0 or px_val <= 0:
+        return None
+    return _binance_call(
+        binance_futures.create_order,
+        bn_symbol,
+        "limit",
+        close_side,
+        amt_val,
+        px_val,
+        {"reduceOnly": True, "timeInForce": "GTC"},
+    )
+
+
+def _place_binance_stop_market(bn_symbol, close_side, amount, stop_price):
+    if amount <= 0 or stop_price <= 0:
+        return None
+    amt_str = binance_futures.amount_to_precision(bn_symbol, amount)
+    stop_str = binance_futures.price_to_precision(bn_symbol, stop_price)
+    amt_val = float(amt_str)
+    stop_val = float(stop_str)
+    if amt_val <= 0 or stop_val <= 0:
+        return None
+    return _binance_call(
+        binance_futures.create_order,
+        bn_symbol,
+        "STOP_MARKET",
+        close_side,
+        amt_val,
+        None,
+        {"stopPrice": stop_val, "reduceOnly": True},
+    )
+
+
+def execute_binance_futures_trade(direction, signal, fallback_price=0.0):
+    if not BINANCE_AUTO_TRADE:
+        return {"executed": False, "reason": "BINANCE_AUTO_TRADE is disabled"}
+    if not BINANCE_API_KEY or not BINANCE_SECRET_KEY:
+        return {"executed": False, "reason": "Missing Binance API keys"}
+
+    side = str(direction or "").upper()
+    if side not in ("LONG", "SHORT"):
+        return {"executed": False, "reason": "Invalid direction"}
+
+    bn_symbol = _resolve_binance_futures_symbol(
+        signal.get("symbol") or signal.get("resolved") or ""
+    )
+    if not bn_symbol:
+        return {"executed": False, "reason": "Could not resolve Binance symbol"}
+
+    try:
+        _configure_binance_cross_and_leverage(bn_symbol, leverage=BINANCE_LEVERAGE)
+        avail_usdt = _get_binance_usdt_available()
+        if avail_usdt <= 0:
+            return {"executed": False, "reason": "Zero USDT available in Binance Futures"}
+
+        margin_to_use = avail_usdt * max(min(BINANCE_MARGIN_PCT, 0.95), 0.01)
+        notional_usdt = margin_to_use * max(BINANCE_LEVERAGE, 1)
+
+        entry_price = float(signal.get("entry_price") or 0.0)
+        if entry_price <= 0:
+            e_low = float(signal.get("entry_low") or 0.0)
+            e_high = float(signal.get("entry_high") or 0.0)
+            if e_low > 0 and e_high > 0:
+                entry_price = (e_low + e_high) / 2.0
+            else:
+                entry_price = max(e_low, e_high, float(fallback_price or 0.0))
+
+        if entry_price <= 0:
+            ticker = _binance_call(binance_futures.fetch_ticker, bn_symbol)
+            entry_price = float(ticker.get("last") or ticker.get("close") or 0.0)
+
+        if entry_price <= 0:
+            return {"executed": False, "reason": "Invalid entry/market price"}
+
+        raw_qty = notional_usdt / entry_price
+        qty = float(binance_futures.amount_to_precision(bn_symbol, raw_qty))
+        if qty <= 0:
+            return {"executed": False, "reason": "Calculated quantity is zero"}
+
+        order_side = "buy" if side == "LONG" else "sell"
+        close_side = "sell" if side == "LONG" else "buy"
+
+        entry_order = _binance_call(
+            binance_futures.create_order,
+            bn_symbol,
+            "market",
+            order_side,
+            qty,
+        )
+        _inc_stat("binance_orders_sent", 1)
+
+        filled_qty = float(entry_order.get("filled") or qty)
+        if filled_qty <= 0:
+            filled_qty = qty
+
+        tps = list(signal.get("take_profits") or [])
+        tp1 = float(tps[0]) if len(tps) > 0 and tps[0] is not None else 0.0
+        tp2 = float(tps[1]) if len(tps) > 1 and tps[1] is not None else 0.0
+        tp3 = float(tps[2]) if len(tps) > 2 and tps[2] is not None else 0.0
+        sl = float(signal.get("stop_loss") or 0.0)
+
+        qty_tp1 = float(binance_futures.amount_to_precision(bn_symbol, filled_qty * TP1_CLOSE_PCT))
+        qty_tp2 = float(binance_futures.amount_to_precision(bn_symbol, filled_qty * TP2_CLOSE_PCT))
+        qty_tp3 = float(binance_futures.amount_to_precision(bn_symbol, max(filled_qty - qty_tp1 - qty_tp2, 0.0)))
+
+        if tp1 > 0 and qty_tp1 > 0:
+            _place_binance_reduce_only_limit(bn_symbol, close_side, qty_tp1, tp1)
+            _inc_stat("binance_orders_sent", 1)
+        if tp2 > 0 and qty_tp2 > 0:
+            _place_binance_reduce_only_limit(bn_symbol, close_side, qty_tp2, tp2)
+            _inc_stat("binance_orders_sent", 1)
+        if tp3 > 0 and qty_tp3 > 0:
+            _place_binance_reduce_only_limit(bn_symbol, close_side, qty_tp3, tp3)
+            _inc_stat("binance_orders_sent", 1)
+
+        if sl > 0:
+            _place_binance_stop_market(bn_symbol, close_side, filled_qty, sl)
+            _inc_stat("binance_orders_sent", 1)
+
+        return {
+            "executed": True,
+            "symbol": bn_symbol,
+            "side": side,
+            "qty": filled_qty,
+            "margin_usdt": round(margin_to_use, 4),
+            "leverage": BINANCE_LEVERAGE,
+            "margin_mode": BINANCE_MARGIN_MODE,
+        }
+    except Exception as exc:
+        _inc_stat("errors", 1)
+        logger.exception("Binance Futures trade execution error (%s): %s", bn_symbol, exc)
+        return {"executed": False, "reason": str(exc)}
+
+
+def sync_binance_breakeven_on_tp1(pos, new_sl_price):
+    if not BINANCE_AUTO_TRADE:
+        return False
+    if not BINANCE_API_KEY or not BINANCE_SECRET_KEY:
+        return False
+    bn_symbol = _resolve_binance_futures_symbol(pos.get("resolved") or pos.get("symbol_raw") or "")
+    if not bn_symbol or float(new_sl_price or 0.0) <= 0:
+        return False
+    try:
+        _ensure_binance_markets()
+        open_orders = _binance_call(binance_futures.fetch_open_orders, bn_symbol)
+        for o in open_orders or []:
+            o_type = str(o.get("type") or "").upper()
+            if "STOP" in o_type:
+                try:
+                    _binance_call(binance_futures.cancel_order, o["id"], bn_symbol)
+                except Exception:
+                    pass
+
+        positions = _binance_call(binance_futures.fetch_positions, [bn_symbol])
+        rem_qty = 0.0
+        for p in positions or []:
+            amt = abs(float(p.get("contracts") or p.get("positionAmt") or 0.0))
+            if amt > 0:
+                rem_qty = amt
+                break
+        if rem_qty <= 0:
+            total_entry = float(pos.get("entry_price") or 0.0)
+            rem_qty = max(total_entry * 0.0, 0.0)
+            # احتياطي إذا لم تُعد fetch_positions كمية واضحة: إغلاق النسبة المتبقية بعد TP1 (60%)
+            # يُفضّل الاعتماد على positionAmt الفعلي من المنصة أعلاه
+            return False
+
+        side = str(pos.get("direction") or "LONG").upper()
+        close_side = "sell" if side == "LONG" else "buy"
+        _place_binance_stop_market(bn_symbol, close_side, rem_qty, float(new_sl_price))
+        _inc_stat("binance_orders_sent", 1)
+        return True
+    except Exception as exc:
+        logger.warning("Binance breakeven SL sync error (%s): %s", bn_symbol, exc)
+        return False
 
 
 def fetch_live_price(symbol_raw, fallback_price=0.0):
@@ -910,6 +1182,12 @@ def monitor_tracked_positions(chat_id=None):
             elif action == "TP1_REACHED" and float(pos.get("entry_price") or 0.0) > 0:
                 new_sl = float(pos["entry_price"])
 
+            be_note = ""
+            if action == "TP1_REACHED" and float(pos.get("entry_price") or 0.0) > 0:
+                new_sl = float(pos["entry_price"])
+                be_note = "\n🔒 تم تحريك وقف الخسارة إلى نقطة الدخول (Breakeven) بعد TP1."
+                sync_binance_breakeven_on_tp1(pos, new_sl)
+
             d = decimals_for(current_price)
             msg = (
                 "🛡️ <b>متابعة صفقة — MY EXPERT V139</b>\n"
@@ -919,7 +1197,7 @@ def monitor_tracked_positions(chat_id=None):
                 f"📍 <b>الدخول المرجعي:</b> <code>{format_num(pos['entry_price'], d)}</code>\n"
                 f"🛑 <b>الوقف المحدّث:</b> <code>{format_num(new_sl, d)}</code>\n"
                 f"🎯 <b>الأهداف:</b> TP1 <code>{format_num(pos['tp1'], d)}</code> | TP2 <code>{format_num(pos['tp2'], d)}</code> | TP3 <code>{format_num(pos['tp3'], d)}</code>\n\n"
-                f"{res.get('message', '')}"
+                f"{res.get('message', '')}{be_note}"
             )
             target_chat = chat_id or TELEGRAM_CHAT_ID
             if tg_send(msg, target_chat):
@@ -1028,6 +1306,24 @@ def analyze_symbol(
                 if not manual and (now_ts - last_sent) < SIGNAL_COOLDOWN_SECONDS:
                     return False, signal
 
+            exec_note = ""
+            if not manual and BINANCE_AUTO_TRADE:
+                sig_payload = dict(signal or {})
+                sig_payload["symbol"] = symbol_raw
+                sig_payload["resolved"] = resolved
+                exec_res = execute_binance_futures_trade(
+                    direction, sig_payload, fallback_price=display_price
+                )
+                if exec_res.get("executed"):
+                    exec_note = (
+                        f"\n⚡ <b>تنفيذ Binance Futures:</b> <code>{exec_res.get('symbol')}</code> "
+                        f"({exec_res.get('margin_mode')} {exec_res.get('leverage')}x | "
+                        f"Margin: <code>{exec_res.get('margin_usdt')}</code> USDT | "
+                        f"Qty: <code>{exec_res.get('qty')}</code> | TP: 40%/35%/25%)"
+                    )
+                else:
+                    exec_note = f"\n⚠️ <b>لم يُنفّذ على Binance:</b> <code>{exec_res.get('reason')}</code>"
+
             d = decimals_for(display_price)
             tps = list(signal.get("take_profits") or [])
             while len(tps) < 3:
@@ -1081,7 +1377,7 @@ def analyze_symbol(
                 f"🏛️ <b>MY EXPERT V139 — {dir_badge}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>اسم الأصل:</b> <code>{resolved}</code>\n"
-                f"🏷️ <b>السوق:</b> 🪙 Crypto Swing | 🏦 <b>المنصة:</b> BingX Futures\n"
+                f"🏷️ <b>السوق:</b> 🪙 Crypto Swing | 🏦 <b>التنفيذ:</b> Binance Futures ({BINANCE_MARGIN_MODE.upper()} {BINANCE_LEVERAGE}x | {int(BINANCE_MARGIN_PCT*100)}%)\n"
                 f"💵 <b>السعر اللحظي (Live):</b> <code>{format_num(live_price, d)}</code> | <b>إغلاق التحليل:</b> <code>{format_num(closed_price, d)}</code>\n"
                 f"⭐ <b>التقييم من 100:</b> <code>{sig_score}/100</code> ({details.get('quality', 'GOOD')})\n"
                 f"🧭 <b>الاتجاه على الفريمات:</b> <code>{details.get('tf_alignment', 'N/A')}</code>\n"
@@ -1090,15 +1386,15 @@ def analyze_symbol(
                 f"📍 <b>منطقة الدخول:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code> ({signal.get('zone_source', 'ZONE')})"
                 f"{pos_note}"
                 f"🛑 <b>وقف الخسارة:</b> <code>{format_num(signal.get('stop_loss'), d)}</code>\n"
-                f"🥇 <b>TP1 (1.5R):</b> <code>{format_num(tps[0], d)}</code>\n"
-                f"🥈 <b>TP2 (2.0R):</b> <code>{format_num(tps[1], d)}</code>\n"
-                f"🥉 <b>TP3 (3.0R):</b> <code>{format_num(tps[2], d)}</code>\n"
+                f"🥇 <b>TP1 (40%):</b> <code>{format_num(tps[0], d)}</code>\n"
+                f"🥈 <b>TP2 (35%):</b> <code>{format_num(tps[1], d)}</code>\n"
+                f"🥉 <b>TP3 (25%):</b> <code>{format_num(tps[2], d)}</code>\n"
                 f"🏁 <b>الهدف النهائي:</b> <code>{format_num(final_target, d)}</code>\n"
                 f"⚖️ <b>نسبة العائد إلى المخاطرة (TP2):</b> <code>{rr_text}</code>\n"
-                f"⚙️ <b>الرافعة المقترحة:</b> <code>{details.get('suggested_leverage', '2x (معتدلة)')}</code>\n"
+                f"⚙️ <b>إعدادات التنفيذ:</b> <code>{BINANCE_MARGIN_MODE.upper()} | {BINANCE_LEVERAGE}x | {int(BINANCE_MARGIN_PCT*100)}% رصيد</code>\n"
                 f"⏳ <b>صلاحية الإشارة:</b> <code>{expiry_text}</code>\n"
                 f"📐 <b>Size ({details.get('effective_risk_budget_pct', 0.5)}% Risk):</b> <code>{details.get('position_size_units', 'N/A')}</code> units\n"
-                f"📰 <b>فلتر الأخبار:</b> <code>{news_status}</code>\n\n"
+                f"📰 <b>فلتر الأخبار:</b> <code>{news_status}</code>{exec_note}\n\n"
                 f"✅ <b>أدلة التأكيد:</b> <code>{details.get('confirmation_evidence', 'Structure + Liquidity')}</code>\n"
                 f"🧠 <b>تفصيل التقييم:</b>\n<code>{signal.get('reason', '')}</code>\n"
                 f"⚠️ <b>مستوى إبطال الفكرة:</b> <code>{format_num(invalidation_val, d)}</code> — {invalidation_txt}"
@@ -1140,7 +1436,7 @@ def analyze_symbol(
                 f"<code>{reason}</code>\n"
                 f"{pos_block}"
                 "━━━━━━━━━━━━━━━━━━\n"
-                "📌 MY EXPERT V139 — Institutional Swing Engine (Signal Only | Min 80/100)\n\n"
+                f"📌 MY EXPERT V139 — Institutional Swing Engine (AutoTrade: {BINANCE_AUTO_TRADE} | Min 80/100)\n\n"
                 f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
                 chat_id,
             )
@@ -1172,7 +1468,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if chat_id:
             tg_send(
-                "🏛️ جارٍ فحص أزواج BingX Futures وفق محرك MY EXPERT V139 (Min 80/100)...\n"
+                "🏛️ جارٍ فحص أزواج Futures وفق محرك MY EXPERT V139 (Min 80/100)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1214,7 +1510,7 @@ def run_full_scan(chat_id=None):
         )
         if chat_id:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (V139).\n\n"
+                f"✅ انتهى فحص V139.\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
                 f"🔥 فرص مؤهلة (80+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
@@ -1250,11 +1546,11 @@ def background_auto_scheduler():
 HELP_TEXT = (
     "🏛️ MY EXPERT V139 — INSTITUTIONAL SWING ENGINE\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة رقمية (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
-    "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
+    "🔍 أرسل /scan لفحص الأزواج ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لملخص حالة السوق والاتجاه على 4H و 1H.\n"
     "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
     "💚 أرسل /health للتحقق من حالة البوت.\n"
-    "📌 Signal Only — لا يتم تنفيذ أي أمر شراء أو بيع على المنصة."
+    "⚡ التنفيذ التلقائي على Binance Futures يُتحكم فيه عبر BINANCE_AUTO_TRADE."
 )
 
 
@@ -1275,7 +1571,7 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                "🟢 <b>BOT ONLINE</b> — MY EXPERT V139 (Swing Engine | Min 80/100)",
+                f"🟢 <b>BOT ONLINE</b> — MY EXPERT V139 | Binance AutoTrade: <code>{BINANCE_AUTO_TRADE}</code> ({BINANCE_MARGIN_MODE.upper()} {BINANCE_LEVERAGE}x)",
                 chat_id,
             )
         elif cmd == "/regime":
@@ -1321,6 +1617,10 @@ def index():
             "status": "running",
             "strategy": "MY_EXPERT_V139_SWING",
             "min_score": AUTO_MIN_SCORE,
+            "binance_auto_trade": BINANCE_AUTO_TRADE,
+            "binance_margin_mode": BINANCE_MARGIN_MODE,
+            "binance_leverage": BINANCE_LEVERAGE,
+            "binance_margin_pct": BINANCE_MARGIN_PCT,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
             "stats": stats_snap,
