@@ -169,7 +169,11 @@ class StrategyEngine:
 
         rng = (highs - lows).replace(0.0, np.nan)
         clv = ((closes - lows) - (highs - closes)) / rng
-        clv = clv.fillna(np.where(closes > opens, 0.6, np.where(closes < opens, -0.6, 0.0)))
+        fallback_arr = np.where(
+            closes > opens, 0.6, np.where(closes < opens, -0.6, 0.0)
+        )
+        fallback_series = pd.Series(fallback_arr, index=df.index, dtype=float)
+        clv = clv.fillna(fallback_series).fillna(0.0)
         delta = vols * clv
         return delta.cumsum()
 
@@ -315,7 +319,6 @@ class StrategyEngine:
         bsl_rejection = False
         bsl_reclaim = False
 
-        # Bullish sweep: wick/price sweeps below clear low and closes back above it
         for lvl in reversed(sl_vals[-4:] if sl_vals else [ssl_level]):
             for _, row in look_slice.iterrows():
                 low_v = float(row["low"])
@@ -334,7 +337,6 @@ class StrategyEngine:
             if ssl_sweep:
                 break
 
-        # Bearish sweep: wick/price sweeps above clear high and closes back below it
         for lvl in reversed(sh_vals[-4:] if sh_vals else [bsl_level]):
             for _, row in look_slice.iterrows():
                 high_v = float(row["high"])
@@ -356,10 +358,18 @@ class StrategyEngine:
         recent_highs = [float(x) for x in df["high"].tail(25).tolist()]
         recent_lows = [float(x) for x in df["low"].tail(25).tolist()]
         bsl_targets = sorted(
-            {round(v, 8) for v in (sh_vals + equal_highs + [max(recent_highs)]) if v > float(df["close"].iloc[-1])}
+            {
+                round(v, 8)
+                for v in (sh_vals + equal_highs + [max(recent_highs)])
+                if v > float(df["close"].iloc[-1])
+            }
         )
         ssl_targets = sorted(
-            {round(v, 8) for v in (sl_vals + equal_lows + [min(recent_lows)]) if 0 < v < float(df["close"].iloc[-1])},
+            {
+                round(v, 8)
+                for v in (sl_vals + equal_lows + [min(recent_lows)])
+                if 0 < v < float(df["close"].iloc[-1])
+            },
             reverse=True,
         )
 
@@ -520,9 +530,19 @@ class StrategyEngine:
             float(df["high"].tail(10).max()) - float(df["low"].tail(10).min())
         ) / max(float(closes.iloc[-1]), 1e-9)
 
-        if abs(ret_10) <= 0.04 and rng_10 <= 0.085 and cvd_slope > 0 and recent_vol_trend >= 1.0:
+        if (
+            abs(ret_10) <= 0.04
+            and rng_10 <= 0.085
+            and cvd_slope > 0
+            and recent_vol_trend >= 1.0
+        ):
             flow_phase = "ACCUMULATION (Vol+CVD)"
-        elif abs(ret_10) <= 0.04 and rng_10 <= 0.085 and cvd_slope < 0 and recent_vol_trend >= 1.0:
+        elif (
+            abs(ret_10) <= 0.04
+            and rng_10 <= 0.085
+            and cvd_slope < 0
+            and recent_vol_trend >= 1.0
+        ):
             flow_phase = "DISTRIBUTION (Vol+CVD)"
         elif cvd_slope > 0:
             flow_phase = "CVD RISING (Buy Flow)"
@@ -607,7 +627,11 @@ class StrategyEngine:
         o = df_15m["open"].astype(float).values
         c = df_15m["close"].astype(float).values
         v = df_15m["volume"].astype(float).values
-        avg_v20 = float(np.mean(v[max(0, n - 21) : -1])) if n >= 2 else max(float(v[-1]), 1.0)
+        avg_v20 = (
+            float(np.mean(v[max(0, n - 21) : -1]))
+            if n >= 2
+            else max(float(v[-1]), 1.0)
+        )
         vol_ok = float(v[-1]) >= avg_v20 * 0.95
 
         pts = 0.0
@@ -706,7 +730,6 @@ class StrategyEngine:
     ) -> Dict[str, Any]:
         is_long = direction == "LONG"
 
-        # 1. 1D + 4H Trend / Positive or Negative Bias (20 pts)
         d_bias = struct_d.get("bias", "NEUTRAL")
         h4_bias = struct_4h.get("bias", "NEUTRAL")
         if is_long:
@@ -734,15 +757,18 @@ class StrategyEngine:
             else:
                 p_trend = 3.0
 
-        # 2. Liquidity Sweep + Close Reclaim (22 pts)
         if is_long:
             sweep_done = bool(liq_4h.get("ssl_sweep") and liq_4h.get("ssl_reclaim"))
             rej_ok = bool(liq_4h.get("ssl_rejection"))
-            liq_lvl = float(liq_4h.get("ssl_level") or struct_4h.get("prev_sl") or price * 0.97)
+            liq_lvl = float(
+                liq_4h.get("ssl_level") or struct_4h.get("prev_sl") or price * 0.97
+            )
         else:
             sweep_done = bool(liq_4h.get("bsl_sweep") and liq_4h.get("bsl_reclaim"))
             rej_ok = bool(liq_4h.get("bsl_rejection"))
-            liq_lvl = float(liq_4h.get("bsl_level") or struct_4h.get("prev_sh") or price * 1.03)
+            liq_lvl = float(
+                liq_4h.get("bsl_level") or struct_4h.get("prev_sh") or price * 1.03
+            )
 
         if sweep_done and rej_ok:
             p_liq = 22.0
@@ -751,23 +777,31 @@ class StrategyEngine:
         else:
             p_liq = 4.0
 
-        # 3. Volume + CVD Accumulation/Distribution & Pressure (20 pts)
         if is_long:
-            flow_ok = bool(vol_cvd.get("cvd_bull_aligned") or vol_cvd.get("real_buy_pressure"))
+            flow_ok = bool(
+                vol_cvd.get("cvd_bull_aligned") or vol_cvd.get("real_buy_pressure")
+            )
             p_vol_cvd = (
                 20.0
-                if (vol_cvd.get("cvd_bull_aligned") and vol_cvd.get("rvol", 0.0) >= 1.0)
+                if (
+                    vol_cvd.get("cvd_bull_aligned")
+                    and vol_cvd.get("rvol", 0.0) >= 1.0
+                )
                 else (15.0 if flow_ok else 5.0)
             )
         else:
-            flow_ok = bool(vol_cvd.get("cvd_bear_aligned") or vol_cvd.get("real_sell_pressure"))
+            flow_ok = bool(
+                vol_cvd.get("cvd_bear_aligned") or vol_cvd.get("real_sell_pressure")
+            )
             p_vol_cvd = (
                 20.0
-                if (vol_cvd.get("cvd_bear_aligned") and vol_cvd.get("rvol", 0.0) >= 1.0)
+                if (
+                    vol_cvd.get("cvd_bear_aligned")
+                    and vol_cvd.get("rvol", 0.0) >= 1.0
+                )
                 else (15.0 if flow_ok else 5.0)
             )
 
-        # 4. Order Flow + FVG Zone (15 pts)
         if is_long:
             fvg_zone = of_4h.get("bull_fvg") or of_4h.get("bull_ob")
             disp_ok = bool(of_4h.get("bull_disp"))
@@ -792,10 +826,13 @@ class StrategyEngine:
         else:
             p_of = 4.0
 
-        # 5. 15M BOS + Retest (13 pts) + BTC Context alignment (10 pts)
         p_15m = float(conf_15m.get("score_pts") or 0.0)
         if is_long:
-            p_btc = 0.0 if btc_ctx.get("btc_crash") else (10.0 if btc_ctx.get("btc_4h_bias") == "BULL" else 6.0)
+            p_btc = (
+                0.0
+                if btc_ctx.get("btc_crash")
+                else (10.0 if btc_ctx.get("btc_4h_bias") == "BULL" else 6.0)
+            )
         else:
             p_btc = (
                 0.0
@@ -804,10 +841,14 @@ class StrategyEngine:
             )
 
         total_score = int(
-            round(min(max(p_trend + p_liq + p_vol_cvd + p_of + p_15m + p_btc, 0.0), 100.0))
+            round(
+                min(
+                    max(p_trend + p_liq + p_vol_cvd + p_of + p_15m + p_btc, 0.0),
+                    100.0,
+                )
+            )
         )
 
-        # Entry & ATR + Structure Stop
         if fvg_zone and len(fvg_zone) == 2 and float(fvg_zone[1]) > float(fvg_zone[0]) > 0:
             z_low, z_high = float(fvg_zone[0]), float(fvg_zone[1])
             if is_long:
@@ -842,25 +883,39 @@ class StrategyEngine:
         risk_dist = max(abs(entry_mid - stop_loss), entry_mid * 0.002)
         risk_pct = (risk_dist / max(entry_mid, 1e-9)) * 100.0
 
-        # Liquidity Targets with minimum 2.0 R:R
         if is_long:
             tp1 = entry_mid + risk_dist * 1.5
             tp2 = entry_mid + risk_dist * 2.0
-            liq_list = [x for x in (liq_4h.get("bsl_targets") or []) if float(x) >= entry_mid + risk_dist * 2.0]
+            liq_list = [
+                x
+                for x in (liq_4h.get("bsl_targets") or [])
+                if float(x) >= entry_mid + risk_dist * 2.0
+            ]
             tp3 = float(liq_list[0]) if liq_list else (entry_mid + risk_dist * 3.0)
-            tp4 = float(liq_list[-1]) if len(liq_list) >= 2 else max(tp3 * 1.08, entry_mid + risk_dist * 3.8)
+            tp4 = (
+                float(liq_list[-1])
+                if len(liq_list) >= 2
+                else max(tp3 * 1.08, entry_mid + risk_dist * 3.8)
+            )
             final_target = tp4
         else:
             tp1 = max(entry_mid - risk_dist * 1.5, 1e-9)
             tp2 = max(entry_mid - risk_dist * 2.0, 1e-9)
-            liq_list = [x for x in (liq_4h.get("ssl_targets") or []) if 0 < float(x) <= entry_mid - risk_dist * 2.0]
+            liq_list = [
+                x
+                for x in (liq_4h.get("ssl_targets") or [])
+                if 0 < float(x) <= entry_mid - risk_dist * 2.0
+            ]
             tp3 = float(liq_list[0]) if liq_list else max(entry_mid - risk_dist * 3.0, 1e-9)
-            tp4 = float(liq_list[-1]) if len(liq_list) >= 2 else max(min(tp3 * 0.92, entry_mid - risk_dist * 3.8), 1e-9)
+            tp4 = (
+                float(liq_list[-1])
+                if len(liq_list) >= 2
+                else max(min(tp3 * 0.92, entry_mid - risk_dist * 3.8), 1e-9)
+            )
             final_target = tp4
 
         tp2_rr = abs(tp2 - entry_mid) / max(risk_dist, 1e-9)
 
-        # Strict Rule Checks (No chasing candle, Min 2:1 R:R, Sweep + Reclaim + CVD + 15M BOS/Retest)
         block_reasons: List[str] = []
         if not trend_ok:
             block_reasons.append("1D/4H bias misaligned")
@@ -882,7 +937,9 @@ class StrategyEngine:
                 block_reasons.append("BTC strong bullish reversal")
 
         if risk_pct > self.max_stop_pct:
-            block_reasons.append(f"Stop too wide ({risk_pct:.2f}% > {self.max_stop_pct:.2f}%)")
+            block_reasons.append(
+                f"Stop too wide ({risk_pct:.2f}% > {self.max_stop_pct:.2f}%)"
+            )
         if tp2_rr < self.min_rr_ratio:
             block_reasons.append(f"R:R below 2:1 ({tp2_rr:.2f})")
         if total_score < self.min_score:
@@ -1037,17 +1094,25 @@ class StrategyEngine:
             if tp4 > 0 and cur <= tp4:
                 return {
                     "action": "TP4_REACHED",
-                    "new_stop_loss": min(sl, tp3) if (sl > 0 and tp3 > 0) else (tp3 if tp3 > 0 else entry),
+                    "new_stop_loss": min(sl, tp3)
+                    if (sl > 0 and tp3 > 0)
+                    else (tp3 if tp3 > 0 else entry),
                     "message": "🏆 تحقق هدف السيولة الرابع (TP4) بالكامل.",
                 }
             if tp3 > 0 and cur <= tp3:
                 return {
                     "action": "TP3_REACHED",
-                    "new_stop_loss": min(sl, tp2) if (sl > 0 and tp2 > 0) else (tp2 if tp2 > 0 else entry),
+                    "new_stop_loss": min(sl, tp2)
+                    if (sl > 0 and tp2 > 0)
+                    else (tp2 if tp2 > 0 else entry),
                     "message": "🏁 تحقق الهدف الثالث (TP3) وتأمين الوقف عند TP2.",
                 }
             if tp2 > 0 and cur <= tp2:
-                trail_sl = min(sl, tp1) if (sl > 0 and tp1 > 0 and sl > entry) else (tp1 if tp1 > 0 else entry)
+                trail_sl = (
+                    min(sl, tp1)
+                    if (sl > 0 and tp1 > 0 and sl > entry)
+                    else (tp1 if tp1 > 0 else entry)
+                )
                 return {
                     "action": "TP2_REACHED",
                     "new_stop_loss": trail_sl,
@@ -1090,7 +1155,9 @@ class StrategyEngine:
         df_15m = self._closed_df(df_15m_raw) if len(df_15m_raw) >= 6 else None
 
         if len(df_4h) < 5:
-            price = float(df_4h_raw["close"].iloc[-1]) if not df_4h_raw.empty else 0.0
+            price = (
+                float(df_4h_raw["close"].iloc[-1]) if not df_4h_raw.empty else 0.0
+            )
             return (
                 "WAIT",
                 price,
@@ -1103,8 +1170,18 @@ class StrategyEngine:
                         "regime": "Sideways Market",
                         "best_candidate": "WHALE-V1",
                         "diagnostics": {
-                            "LONG": {"1m": "NO_DATA", "1w": "4H bars < 5", "1d": "N/A", "15m": "N/A"},
-                            "SHORT": {"1m": "NO_DATA", "1w": "4H bars < 5", "1d": "N/A", "15m": "N/A"},
+                            "LONG": {
+                                "1m": "NO_DATA",
+                                "1w": "4H bars < 5",
+                                "1d": "N/A",
+                                "15m": "N/A",
+                            },
+                            "SHORT": {
+                                "1m": "NO_DATA",
+                                "1w": "4H bars < 5",
+                                "1d": "N/A",
+                                "15m": "N/A",
+                            },
                         },
                     },
                 },
@@ -1112,10 +1189,18 @@ class StrategyEngine:
 
         price = float(df_4h["close"].iloc[-1])
         atr_series = self._calculate_atr(df_4h, 14)
-        atr = float(atr_series.iloc[-1]) if not atr_series.empty else max(price * 0.015, 1e-8)
+        atr = (
+            float(atr_series.iloc[-1])
+            if not atr_series.empty
+            else max(price * 0.015, 1e-8)
+        )
         adx = self._calculate_adx(df_4h, 14)
 
-        struct_d = self._analyze_structure(df_d) if df_d is not None else self._analyze_structure(df_4h)
+        struct_d = (
+            self._analyze_structure(df_d)
+            if df_d is not None
+            else self._analyze_structure(df_4h)
+        )
         struct_4h = self._analyze_structure(df_4h)
         liq_4h = self._detect_liquidity(df_4h, struct_4h, atr)
         of_4h = self._detect_order_flow(df_4h, struct_4h, atr)
