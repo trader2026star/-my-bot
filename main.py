@@ -673,18 +673,35 @@ def tg_send(message, chat_id=None):
     clean_msg = _sanitize_for_telegram(message)
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     try:
-        response = _http_session.post(
-            url,
-            json={
-                "chat_id": target,
-                "text": clean_msg,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=15,
-        )
+        payload = {
+            "chat_id": target,
+            "text": clean_msg,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        response = _http_session.post(url, json=payload, timeout=15)
         if response.ok:
             return True
+
+        if response.status_code == 429:
+            retry_after = 0.0
+            try:
+                err_json = response.json()
+                retry_after = float(
+                    (err_json.get("parameters") or {}).get("retry_after") or 0.0
+                )
+            except Exception:
+                retry_after = 0.0
+            if 0 < retry_after <= 15.0:
+                time.sleep(retry_after + 0.5)
+                retry_resp = _http_session.post(url, json=payload, timeout=15)
+                if retry_resp.ok:
+                    return True
+            logger.error(
+                "Telegram send failed: 429 %s",
+                response.text[:300],
+            )
+            return False
 
         if response.status_code == 400:
             plain_msg = (
@@ -978,7 +995,12 @@ def monitor_tracked_positions(chat_id=None):
 
 
 def analyze_symbol(
-    symbol_raw, chat_id=None, manual=False, direction_counts=None, btc_bullish=None
+    symbol_raw,
+    chat_id=None,
+    manual=False,
+    direction_counts=None,
+    btc_bullish=None,
+    send_wait_report=True,
 ):
     sym_label = str(symbol_raw or "").strip() or "UNKNOWN"
     try:
@@ -990,7 +1012,7 @@ def analyze_symbol(
             symbol_raw, "4h", 160, use_cache=use_cache
         )
         if not resolved or not h4 or len(h4) < 8:
-            if manual:
+            if manual and send_wait_report:
                 tg_send(
                     f"❌ الأصل <code>{sym_label}</code> غير متوفر حالياً على BingX Futures أو بياناته غير كافية.",
                     chat_id,
@@ -1158,7 +1180,7 @@ def analyze_symbol(
                     direction_counts[direction] = direction_counts.get(direction, 0) + 1
             return sent, signal
 
-        if manual:
+        if manual and send_wait_report:
             reason = (signal or {}).get("reason") or "WAIT — NO TRADE"
             best_cand_str = str(details.get("best_candidate") or "WHALE-V1-LONG")
             pref_side = "SHORT" if "SHORT" in best_cand_str.upper() else "LONG"
@@ -1195,7 +1217,7 @@ def analyze_symbol(
     except Exception as exc:
         _inc_stat("errors", 1)
         logger.exception("Analyze %s error: %s", symbol_raw, exc)
-        if manual:
+        if manual and send_wait_report:
             tg_send(
                 f"⚪ <code>{sym_label}</code>\n"
                 "<code>WAIT — NO TRADE (تعذر إتمام الفحص المؤقت لبعض الفريمات، جرّب مجدداً بعد قليل)</code>",
@@ -1241,6 +1263,7 @@ def run_full_scan(chat_id=None):
                     manual=is_manual_scan,
                     direction_counts=direction_counts,
                     btc_bullish=btc_bullish,
+                    send_wait_report=False,
                 )
                 if ok:
                     found += 1
@@ -1357,7 +1380,9 @@ def handle_update(data):
             clear_tracked_positions()
             tg_send("🧹 تم مسح قائمة الصفقات المتابعة.", chat_id)
         else:
-            analyze_symbol(parts[0], chat_id=chat_id, manual=True)
+            analyze_symbol(
+                parts[0], chat_id=chat_id, manual=True, send_wait_report=True
+            )
     except Exception:
         logger.exception("handle_update error")
 
