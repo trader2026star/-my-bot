@@ -20,9 +20,12 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("MainBotV139")
+logger = logging.getLogger("WhaleIntelligenceBot")
 app = Flask(__name__)
 
+# ------------------------------------------------------------------
+# Telegram & Connection Tools (Preserved Intact)
+# ------------------------------------------------------------------
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 ALLOWED_CHAT_IDS = {
@@ -56,7 +59,7 @@ _http_session.headers.update(
 )
 
 # ------------------------------------------------------------------
-# MY EXPERT V139 Configuration Defaults (Signal-Only, Crypto Futures)
+# MY EXPERT - WHALE INTELLIGENCE V1 Configuration (Crypto Only, Swing)
 # ------------------------------------------------------------------
 BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "80")), 50)
 AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "80")), 50)
@@ -168,7 +171,7 @@ def _is_excluded_crypto(symbol):
     return False
 
 
-def _passes_v139_filters(direction, signal, details, manual=False):
+def _passes_whale_filters(direction, signal, details, manual=False):
     if direction not in ("LONG", "SHORT") or not signal or not details:
         return False
     try:
@@ -187,6 +190,14 @@ def _passes_v139_filters(direction, signal, details, manual=False):
     if stop_pct <= 0 or stop_pct > MAX_STOP_PCT:
         return False
 
+    rr_str = str(signal.get("rr_ratio") or details.get("rr_ratio") or "")
+    try:
+        rr_val = float(rr_str.split(":")[-1].strip()) if ":" in rr_str else 2.0
+    except Exception:
+        rr_val = 0.0
+    if rr_val < 2.0:
+        return False
+
     if manual:
         return True
 
@@ -196,10 +207,10 @@ def _passes_v139_filters(direction, signal, details, manual=False):
         rvol = 0.0
 
     regime = str(details.get("regime") or "")
-    obv_ok = bool(details.get("obv_aligned"))
+    flow_ok = bool(details.get("obv_aligned"))
     ignition = bool(details.get("ignition_ready"))
 
-    if regime == "High Volatility" and not (score >= 88 and obv_ok and rvol >= 1.5):
+    if regime == "High Volatility" and not (score >= 88 and flow_ok and rvol >= 1.5):
         return False
     if regime == "Sideways Market" and score < max(85, AUTO_MIN_SCORE):
         return False
@@ -279,9 +290,7 @@ def _ensure_tp4_column():
         cols = db_query("PRAGMA table_info(tracked_positions)")
         col_names = {c["name"] for c in cols}
         if "tp4" not in col_names:
-            db_query(
-                "ALTER TABLE tracked_positions ADD COLUMN tp4 REAL DEFAULT 0.0"
-            )
+            db_query("ALTER TABLE tracked_positions ADD COLUMN tp4 REAL DEFAULT 0.0")
     except Exception as exc:
         logger.debug("ensure tp4 column note: %s", exc)
 
@@ -808,7 +817,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "🏛️ MY EXPERT V139 — SWING MARKET REGIME"
+    title = "🐋 MY EXPERT - WHALE INTELLIGENCE V1 — MARKET REGIME"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -839,9 +848,7 @@ def _build_leaders_diagnostics(btc_bullish=True):
             )
             det = (sig or {}).get("details") or {}
             rvol = det.get("rvol", "N/A")
-            cand = det.get("best_candidate", "V139")
-            harm = det.get("harmonic_pattern", "NONE")
-            harm_txt = f" | Harm:{harm}" if harm and harm != "NONE" else ""
+            cand = det.get("best_candidate", "WHALE-V1")
             reason = str((sig or {}).get("reason") or "")
             short_reason = (
                 reason.split("(")[-1].split(")")[0]
@@ -849,7 +856,7 @@ def _build_leaders_diagnostics(btc_bullish=True):
                 else reason[:50]
             )
             lines.append(
-                f"• {_extract_base_symbol(resolved)}: {cand} | RVOL {rvol}x{harm_txt} | {short_reason}"
+                f"• {_extract_base_symbol(resolved)}: {cand} | RVOL {rvol}x | {short_reason}"
             )
         except Exception:
             continue
@@ -940,7 +947,7 @@ def monitor_tracked_positions(chat_id=None):
 
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — MY EXPERT V139</b>\n"
+                "🛡️ <b>متابعة صفقة — MY EXPERT WHALE V1</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1033,7 +1040,7 @@ def analyze_symbol(
         except Exception:
             sig_score = 0
 
-        if direction in ("LONG", "SHORT") and _passes_v139_filters(
+        if direction in ("LONG", "SHORT") and _passes_whale_filters(
             direction, signal, details, manual=manual
         ):
             if not manual:
@@ -1085,16 +1092,13 @@ def analyze_symbol(
             expiry_text = (
                 signal.get("signal_expiry")
                 or details.get("time_window")
-                or "حد أقصى 7 أيام (أو إلغاء فوري عند تغير الهيكل)"
+                or "Swing (1-7 أيام — أو إلغاء فوري عند تغير الهيكل)"
             )
             news_status = details.get(
                 "news_filter", "UNAVAILABLE (No verified live news feed configured)"
             )
-            harm_pat = details.get("harmonic_pattern") or "NONE"
-            harm_line = (
-                f"📐 <b>نموذج الهارمونيك:</b> <code>{harm_pat}</code>\n"
-                if harm_pat and harm_pat != "NONE"
-                else ""
+            oi_status = details.get(
+                "oi_status", "UNAVAILABLE (No verified live Open Interest feed configured)"
             )
 
             dir_badge = "🟢 LONG (شراء)" if direction == "LONG" else "🔴 SHORT (بيع)"
@@ -1116,30 +1120,30 @@ def analyze_symbol(
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🏛️ <b>MY EXPERT V139 — {dir_badge}</b>\n"
+                f"🐋 <b>MY EXPERT WHALE V1 — {dir_badge}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>اسم الأصل:</b> <code>{resolved}</code>\n"
-                f"🏷️ <b>السوق:</b> 🪙 Crypto Swing | 🏦 <b>المنصة:</b> BingX Futures\n"
+                f"🏷️ <b>السوق:</b> 🪙 Crypto Only (Swing) | 🏦 <b>المنصة:</b> BingX Futures\n"
                 f"💵 <b>السعر اللحظي (Live):</b> <code>{format_num(live_price, d)}</code> | <b>إغلاق التحليل:</b> <code>{format_num(closed_price, d)}</code>\n"
                 f"⭐ <b>التقييم من 100:</b> <code>{sig_score}/100</code> ({details.get('quality', 'GOOD')})\n"
-                f"{harm_line}"
                 f"🧭 <b>الاتجاه على الفريمات:</b> <code>{details.get('tf_alignment', 'N/A')}</code>\n"
                 f"🌊 <b>حالة السوق:</b> <code>{details.get('regime', 'Trend')}</code> | <code>{details.get('volume_label', 'N/A')}</code>\n"
                 f"💧 <b>منطقة السيولة:</b> <code>{details.get('liquidity_zone_desc', 'Liquidity Pool')}</code>\n"
                 f"📍 <b>منطقة الدخول:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code> ({signal.get('zone_source', 'ZONE')})"
                 f"{pos_note}"
                 f"🛑 <b>وقف الخسارة:</b> <code>{format_num(signal.get('stop_loss'), d)}</code>\n"
-                f"🥇 <b>TP1 (1.5R):</b> <code>{format_num(tps[0], d)}</code>\n"
-                f"🥈 <b>TP2 (2.0R):</b> <code>{format_num(tps[1], d)}</code>\n"
-                f"🥉 <b>TP3 (3.0R):</b> <code>{format_num(tps[2], d)}</code>\n"
-                f"🏆 <b>TP4 (Strong Level):</b> <code>{format_num(tp4_val, d)}</code>\n"
+                f"🥇 <b>TP1:</b> <code>{format_num(tps[0], d)}</code>\n"
+                f"🥈 <b>TP2:</b> <code>{format_num(tps[1], d)}</code>\n"
+                f"🥉 <b>TP3:</b> <code>{format_num(tps[2], d)}</code>\n"
+                f"🏆 <b>TP4 (Liquidity):</b> <code>{format_num(tp4_val, d)}</code>\n"
                 f"🏁 <b>الهدف النهائي:</b> <code>{format_num(final_target, d)}</code>\n"
-                f"⚖️ <b>نسبة العائد إلى المخاطرة (TP2):</b> <code>{rr_text}</code>\n"
+                f"⚖️ <b>نسبة العائد إلى المخاطرة:</b> <code>{rr_text}</code>\n"
                 f"⚙️ <b>الرافعة المقترحة:</b> <code>{details.get('suggested_leverage', '2x (معتدلة)')}</code>\n"
-                f"⏳ <b>صلاحية الإشارة:</b> <code>{expiry_text}</code>\n"
+                f"⏳ <b>مدة / صلاحية الصفقة:</b> <code>{expiry_text}</code>\n"
                 f"📐 <b>Size ({details.get('effective_risk_budget_pct', 0.5)}% Risk):</b> <code>{details.get('position_size_units', 'N/A')}</code> units\n"
+                f"📈 <b>بيانات Open Interest:</b> <code>{oi_status}</code>\n"
                 f"📰 <b>فلتر الأخبار:</b> <code>{news_status}</code>\n\n"
-                f"✅ <b>أدلة التأكيد:</b> <code>{details.get('confirmation_evidence', 'Structure + Liquidity')}</code>\n"
+                f"✅ <b>أدلة التأكيد:</b> <code>{details.get('confirmation_evidence', 'Sweep + CVD + 15M BOS')}</code>\n"
                 f"🧠 <b>تفصيل التقييم:</b>\n<code>{signal.get('reason', '')}</code>\n"
                 f"⚠️ <b>مستوى إبطال الفكرة:</b> <code>{format_num(invalidation_val, d)}</code> — {invalidation_txt}"
             )
@@ -1156,18 +1160,18 @@ def analyze_symbol(
 
         if manual:
             reason = (signal or {}).get("reason") or "WAIT — NO TRADE"
-            best_cand_str = str(details.get("best_candidate") or "V139-LONG")
+            best_cand_str = str(details.get("best_candidate") or "WHALE-V1-LONG")
             pref_side = "SHORT" if "SHORT" in best_cand_str.upper() else "LONG"
             diag_map = details.get("diagnostics") or {}
             dir_d = diag_map.get(pref_side) or diag_map.get("LONG") or {}
             d_live = decimals_for(display_price)
             diag_text = (
                 f"• السعر اللحظي (Live): {format_num(live_price, d_live)} | إغلاق التحليل: {format_num(closed_price, d_live)}\n"
-                f"• المرشح: {details.get('best_candidate', 'V139')}\n"
-                f"• الحالة: {dir_d.get('1m', 'N/A')}\n"
+                f"• المرشح: {details.get('best_candidate', 'WHALE-V1')}\n"
+                f"• الحالة/OI: {dir_d.get('1m', 'N/A')}\n"
                 f"• الفريمات: {dir_d.get('1w', 'N/A')}\n"
-                f"• السيولة/القوة النسبية: {dir_d.get('1d', 'N/A')}\n"
-                f"• تأكيد 15M / الهارمونيك: {dir_d.get('15m', 'N/A')}"
+                f"• السيولة/CVD: {dir_d.get('1d', 'N/A')}\n"
+                f"• تأكيد 15M: {dir_d.get('15m', 'N/A')}"
             )
             pos_block = ""
             if active_pos:
@@ -1183,7 +1187,7 @@ def analyze_symbol(
                 f"<code>{reason}</code>\n"
                 f"{pos_block}"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 MY EXPERT V139 — Institutional Swing Engine (Signal Only | Min {BASE_MIN_SCORE}/100)\n\n"
+                f"📌 MY EXPERT - WHALE INTELLIGENCE V1 (Crypto Swing | Telegram Signals Only | Min {BASE_MIN_SCORE}/100)\n\n"
                 f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
                 chat_id,
             )
@@ -1216,7 +1220,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"🏛️ جارٍ فحص أزواج BingX Futures وفق محرك MY EXPERT V139 (Min {BASE_MIN_SCORE}/100)...\n"
+                f"🐋 جارٍ فحص أزواج BingX Futures وفق MY EXPERT WHALE INTELLIGENCE V1 (Min {BASE_MIN_SCORE}/100)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1246,19 +1250,19 @@ def run_full_scan(chat_id=None):
             time.sleep(0.03)
 
         leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
-        logger.info("V139 Leaders check:\n%s", leaders_diag)
+        logger.info("WHALE-V1 Leaders check:\n%s", leaders_diag)
 
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "V139 Market scan complete: total=%s, found=%s, stats=%s",
+            "WHALE-V1 Market scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (V139).\n\n"
+                f"✅ انتهى فحص BingX Futures (WHALE INTELLIGENCE V1).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
                 f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
@@ -1292,13 +1296,13 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "🏛️ MY EXPERT V139 — INSTITUTIONAL SWING ENGINE\n━━━━━━━━━━━━━━━━━━\n\n"
+    "🐋 MY EXPERT - WHALE INTELLIGENCE V1\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة رقمية (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لملخص حالة السوق والاتجاه على 4H و 1H.\n"
     "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
     "💚 أرسل /health للتحقق من حالة البوت.\n"
-    "📌 Signal Only — لا يتم تنفيذ أي أمر شراء أو بيع على المنصة."
+    "📌 Telegram Signals Only — لا يتم تنفيذ أي أمر شراء أو بيع على المنصة."
 )
 
 
@@ -1319,7 +1323,7 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                f"🟢 <b>BOT ONLINE</b> — MY EXPERT V139 (Swing Engine | Min {BASE_MIN_SCORE}/100)",
+                f"🟢 <b>BOT ONLINE</b> — MY EXPERT WHALE INTELLIGENCE V1 (Swing | Min {BASE_MIN_SCORE}/100)",
                 chat_id,
             )
         elif cmd == "/regime":
@@ -1365,7 +1369,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "MY_EXPERT_V139_SWING",
+            "strategy": "MY_EXPERT_WHALE_INTELLIGENCE_V1",
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
@@ -1394,7 +1398,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with MY_EXPERT_V139_SWING.")
+    logger.info("Bot bootstrapped with MY_EXPERT_WHALE_INTELLIGENCE_V1.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
