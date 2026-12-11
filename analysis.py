@@ -18,7 +18,7 @@ class StrategyEngine:
     - Liquidity Sweep & Reclaim: SSL / BSL Sweep + Close Reclaim
     - Harmonic / Fib Extension & Swing Reversal Support (1D / 4H)
     - Institutional Confirmation: Order Flow + Displacement + OI status
-    - Entry: 15M BOS + Retest / FVG or Swing Zone (No chasing extended candles)
+    - Entry: 15M BOS + Retest / FVG or Swing Zone + Entry Zone & Flow Alignment Check
     - Targets: 4 Ordered Liquidity/Harmonic Targets (TP1..TP4) with minimum 2:1 R:R
     - Protection: ATR + Structure Stop
     """
@@ -161,7 +161,6 @@ class StrategyEngine:
             return 0.0
 
     def _calculate_cvd(self, df: pd.DataFrame) -> pd.Series:
-        """Cumulative Volume Delta proxy using candle close position & body direction."""
         opens = df["open"].astype(float)
         highs = df["high"].astype(float)
         lows = df["low"].astype(float)
@@ -847,6 +846,61 @@ class StrategyEngine:
             return tp1, tp2, tp3, tp4
 
     # ------------------------------------------------------------------
+    # Entry Zone Proximity & Flow Alignment Helpers
+    # ------------------------------------------------------------------
+    def _assess_entry_and_alignment(
+        self,
+        is_long: bool,
+        price: float,
+        entry_low: float,
+        entry_high: float,
+        stop_loss: float,
+        d_bias: str,
+        h4_bias: str,
+        vol_cvd: Dict[str, Any],
+    ) -> Tuple[str, str, float]:
+        if is_long:
+            if price <= stop_loss:
+                entry_status = "EXTENDED_STOP_RISK"
+            elif entry_low * 0.985 <= price <= entry_high * 1.015:
+                entry_status = "IN_ZONE"
+            else:
+                entry_status = "PULLBACK"
+
+            tf_aligned = (d_bias == "BULL" and h4_bias == "BULL") or (
+                h4_bias == "BULL" and d_bias != "BEAR"
+            )
+            flow_conflict = bool(
+                vol_cvd.get("cvd_slope", 0.0) < 0 and vol_cvd.get("rvol", 0.0) >= 0.85
+            )
+        else:
+            if price >= stop_loss:
+                entry_status = "EXTENDED_STOP_RISK"
+            elif entry_low * 0.985 <= price <= entry_high * 1.015:
+                entry_status = "IN_ZONE"
+            else:
+                entry_status = "PULLBACK"
+
+            tf_aligned = (d_bias == "BEAR" and h4_bias == "BEAR") or (
+                h4_bias == "BEAR" and d_bias != "BULL"
+            )
+            flow_conflict = bool(
+                vol_cvd.get("cvd_slope", 0.0) > 0 and vol_cvd.get("rvol", 0.0) >= 0.85
+            )
+
+        if tf_aligned and not flow_conflict:
+            alignment_status = "ALIGNED"
+            adj = 2.0
+        elif flow_conflict:
+            alignment_status = "MIXED_FLOW"
+            adj = -4.0
+        else:
+            alignment_status = "PARTIAL_ALIGN"
+            adj = 0.0
+
+        return entry_status, alignment_status, adj
+
+    # ------------------------------------------------------------------
     # Candidate Evaluation (Whale Intelligence V1 + Harmonic Swing)
     # ------------------------------------------------------------------
     def _evaluate_direction(
@@ -1010,15 +1064,6 @@ class StrategyEngine:
                 else (10.0 if btc_ctx.get("btc_4h_bias") == "BEAR" else 7.0)
             )
 
-        total_score = int(
-            round(
-                min(
-                    max(p_trend + p_liq + p_vol_cvd + p_of + p_15m + p_btc, 0.0),
-                    100.0,
-                )
-            )
-        )
-
         if fvg_zone and len(fvg_zone) == 2 and float(fvg_zone[1]) > float(fvg_zone[0]) > 0:
             z_low, z_high = float(fvg_zone[0]), float(fvg_zone[1])
             if is_long:
@@ -1050,6 +1095,29 @@ class StrategyEngine:
                 entry_mid = (entry_low + entry_high) / 2.0
                 stop_loss = max(liq_lvl + atr * 0.35, entry_high + atr * 0.95)
 
+        entry_status, alignment_status, align_adj = self._assess_entry_and_alignment(
+            is_long=is_long,
+            price=price,
+            entry_low=entry_low,
+            entry_high=entry_high,
+            stop_loss=stop_loss,
+            d_bias=d_bias,
+            h4_bias=h4_bias,
+            vol_cvd=vol_cvd,
+        )
+
+        total_score = int(
+            round(
+                min(
+                    max(
+                        p_trend + p_liq + p_vol_cvd + p_of + p_15m + p_btc + align_adj,
+                        0.0,
+                    ),
+                    100.0,
+                )
+            )
+        )
+
         risk_dist = max(abs(entry_mid - stop_loss), entry_mid * 0.002)
         risk_pct = (risk_dist / max(entry_mid, 1e-9)) * 100.0
 
@@ -1076,6 +1144,8 @@ class StrategyEngine:
         block_reasons: List[str] = []
         if not trend_ok:
             block_reasons.append("1D/4H bias misaligned")
+        if entry_status == "EXTENDED_STOP_RISK":
+            block_reasons.append("Price past stop/invalidation level")
         if is_long and vol_cvd.get("weak_bull_pump"):
             block_reasons.append("Weak volume on bullish move")
         if risk_pct > self.max_stop_pct:
@@ -1093,6 +1163,8 @@ class StrategyEngine:
             "entry_low": round(entry_low, 8),
             "entry_high": round(entry_high, 8),
             "entry_price": round(entry_mid, 8),
+            "entry_status": entry_status,
+            "alignment_status": alignment_status,
             "stop_loss": round(stop_loss, 8),
             "tp1": round(tp1, 8),
             "tp2": round(tp2, 8),
@@ -1435,6 +1507,8 @@ class StrategyEngine:
 
         details: Dict[str, Any] = {
             "quality": tier,
+            "entry_status": best["entry_status"],
+            "alignment_status": best["alignment_status"],
             "tf_alignment": tf_align,
             "regime": regime,
             "volume_label": vol_cvd["vol_label"],
@@ -1465,10 +1539,11 @@ class StrategyEngine:
 
         if qualified:
             reason_txt = (
-                f"WHALE-V1 {chosen_dir} [{tier}] in {regime} | {best['zone_source']} | "
-                f"1D/4H:{best['breakdown']['1D_4H_Trend']:.0f}/20, Sweep:{best['breakdown']['Liquidity_Sweep']:.0f}/22, "
-                f"Vol/CVD:{best['breakdown']['Vol_CVD']:.0f}/20, OF/FVG:{best['breakdown']['OrderFlow_FVG']:.0f}/15, "
-                f"Swing:{best['breakdown']['15M_Swing']:.0f}/13, BTC:{best['breakdown']['BTC_Context']:.0f}/10"
+                f"WHALE-V1 {chosen_dir} [{tier}] [{best['entry_status']}/{best['alignment_status']}] in {regime} | "
+                f"{best['zone_source']} | 1D/4H:{best['breakdown']['1D_4H_Trend']:.0f}/20, "
+                f"Sweep:{best['breakdown']['Liquidity_Sweep']:.0f}/22, Vol/CVD:{best['breakdown']['Vol_CVD']:.0f}/20, "
+                f"OF/FVG:{best['breakdown']['OrderFlow_FVG']:.0f}/15, Swing:{best['breakdown']['15M_Swing']:.0f}/13, "
+                f"BTC:{best['breakdown']['BTC_Context']:.0f}/10"
             )
             signal_payload: Dict[str, Any] = {
                 "signal_id": uuid.uuid4().hex[:16],
@@ -1477,6 +1552,8 @@ class StrategyEngine:
                 "entry_low": best["entry_low"],
                 "entry_high": best["entry_high"],
                 "entry_price": best["entry_price"],
+                "entry_status": best["entry_status"],
+                "alignment_status": best["alignment_status"],
                 "stop_loss": best["stop_loss"],
                 "take_profits": [best["tp1"], best["tp2"], best["tp3"], best["tp4"]],
                 "tp4": best["tp4"],
@@ -1489,9 +1566,11 @@ class StrategyEngine:
                 "details": details,
             }
             logger.info(
-                "WHALE-V1 ACCEPTED %s score=%s/100 regime=%s rvol=%.2fx rr=%.2f",
+                "WHALE-V1 ACCEPTED %s score=%s/100 entry=%s align=%s regime=%s rvol=%.2fx rr=%.2f",
                 chosen_dir,
                 chosen_score,
+                best["entry_status"],
+                best["alignment_status"],
                 regime,
                 vol_cvd["rvol"],
                 best["tp2_rr"],
