@@ -183,6 +183,12 @@ def _passes_whale_filters(direction, signal, details, manual=False):
     if score < req_score:
         return False
 
+    entry_status = str(
+        signal.get("entry_status") or details.get("entry_status") or ""
+    ).upper()
+    if entry_status == "EXTENDED_STOP_RISK":
+        return False
+
     try:
         stop_pct = float(details.get("risk_pct") or 0.0)
     except Exception:
@@ -222,6 +228,11 @@ def _is_signal_stale_by_live_price(direction, live_price, signal):
         lp = float(live_price or 0.0)
         if lp <= 0:
             return False
+        sl = float(signal.get("stop_loss") or 0.0)
+        if direction == "LONG" and sl > 0 and lp <= sl:
+            return True
+        if direction == "SHORT" and sl > 0 and lp >= sl:
+            return True
         tps = list(signal.get("take_profits") or [])
         tp1 = float(tps[0]) if len(tps) > 0 and tps[0] is not None else 0.0
         entry_high = float(signal.get("entry_high") or 0.0)
@@ -1114,6 +1125,16 @@ def analyze_symbol(
                 or details.get("time_window")
                 or "Swing (1-7 أيام — أو إلغاء فوري عند تغير الهيكل)"
             )
+            entry_status_txt = (
+                signal.get("entry_status")
+                or details.get("entry_status")
+                or "IN_ZONE"
+            )
+            align_status_txt = (
+                signal.get("alignment_status")
+                or details.get("alignment_status")
+                or "ALIGNED"
+            )
             news_status = details.get(
                 "news_filter", "UNAVAILABLE (No verified live news feed configured)"
             )
@@ -1146,6 +1167,7 @@ def analyze_symbol(
                 f"🏷️ <b>السوق:</b> 🪙 Crypto Only (Swing) | 🏦 <b>المنصة:</b> BingX Futures\n"
                 f"💵 <b>السعر اللحظي (Live):</b> <code>{format_num(live_price, d)}</code> | <b>إغلاق التحليل:</b> <code>{format_num(closed_price, d)}</code>\n"
                 f"⭐ <b>التقييم من 100:</b> <code>{sig_score}/100</code> ({details.get('quality', 'GOOD')})\n"
+                f"🎯 <b>حالة الدخول:</b> <code>{entry_status_txt}</code> | <b>التوافق/التدفق:</b> <code>{align_status_txt}</code>\n"
                 f"🧭 <b>الاتجاه على الفريمات:</b> <code>{details.get('tf_alignment', 'N/A')}</code>\n"
                 f"🌊 <b>حالة السوق:</b> <code>{details.get('regime', 'Trend')}</code> | <code>{details.get('volume_label', 'N/A')}</code>\n"
                 f"💧 <b>منطقة السيولة:</b> <code>{details.get('liquidity_zone_desc', 'Liquidity Pool')}</code>\n"
@@ -1188,6 +1210,7 @@ def analyze_symbol(
             diag_text = (
                 f"• السعر اللحظي (Live): {format_num(live_price, d_live)} | إغلاق التحليل: {format_num(closed_price, d_live)}\n"
                 f"• المرشح: {details.get('best_candidate', 'WHALE-V1')}\n"
+                f"• الدخول/التوافق: {details.get('entry_status', 'N/A')} | {details.get('alignment_status', 'N/A')}\n"
                 f"• الحالة/OI: {dir_d.get('1m', 'N/A')}\n"
                 f"• الفريمات: {dir_d.get('1w', 'N/A')}\n"
                 f"• السيولة/CVD: {dir_d.get('1d', 'N/A')}\n"
