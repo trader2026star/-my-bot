@@ -61,9 +61,9 @@ _http_session.headers.update(
 # ------------------------------------------------------------------
 # MY EXPERT - WHALE INTELLIGENCE V1 Configuration (Crypto Only, Swing)
 # ------------------------------------------------------------------
-BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "80")), 50)
-AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "80")), 50)
-AUTO_MIN_RVOL = float(os.environ.get("AUTO_MIN_RVOL", "1.0"))
+BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "75")), 50)
+AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "75")), 50)
+AUTO_MIN_RVOL = float(os.environ.get("AUTO_MIN_RVOL", "0.70"))
 MAX_ALLOWED_RISK_PCT = float(os.environ.get("MAX_RISK_PCT", "6.5"))
 MAX_AUTO_RISK_PCT = min(float(os.environ.get("MAX_AUTO_RISK_PCT", "1.0")), 1.0)
 MAX_STOP_PCT = float(os.environ.get("MAX_STOP_PCT", "6.5"))
@@ -210,9 +210,7 @@ def _passes_whale_filters(direction, signal, details, manual=False):
     flow_ok = bool(details.get("obv_aligned"))
     ignition = bool(details.get("ignition_ready"))
 
-    if regime == "High Volatility" and not (score >= 88 and flow_ok and rvol >= 1.5):
-        return False
-    if regime == "Sideways Market" and score < max(85, AUTO_MIN_SCORE):
+    if regime == "High Volatility" and not (score >= 85 and flow_ok and rvol >= 1.2):
         return False
     if rvol < AUTO_MIN_RVOL and not ignition:
         return False
@@ -1165,7 +1163,7 @@ def analyze_symbol(
                 f"📐 <b>Size ({details.get('effective_risk_budget_pct', 0.5)}% Risk):</b> <code>{details.get('position_size_units', 'N/A')}</code> units\n"
                 f"📈 <b>بيانات Open Interest:</b> <code>{oi_status}</code>\n"
                 f"📰 <b>فلتر الأخبار:</b> <code>{news_status}</code>\n\n"
-                f"✅ <b>أدلة التأكيد:</b> <code>{details.get('confirmation_evidence', 'Sweep + CVD + 15M BOS')}</code>\n"
+                f"✅ <b>أدلة التأكيد:</b> <code>{details.get('confirmation_evidence', 'Sweep + CVD + Harmonic Swing')}</code>\n"
                 f"🧠 <b>تفصيل التقييم:</b>\n<code>{signal.get('reason', '')}</code>\n"
                 f"⚠️ <b>مستوى إبطال الفكرة:</b> <code>{format_num(invalidation_val, d)}</code> — {invalidation_txt}"
             )
@@ -1193,7 +1191,7 @@ def analyze_symbol(
                 f"• الحالة/OI: {dir_d.get('1m', 'N/A')}\n"
                 f"• الفريمات: {dir_d.get('1w', 'N/A')}\n"
                 f"• السيولة/CVD: {dir_d.get('1d', 'N/A')}\n"
-                f"• تأكيد 15M: {dir_d.get('15m', 'N/A')}"
+                f"• تأكيد السوينج: {dir_d.get('15m', 'N/A')}"
             )
             pos_block = ""
             if active_pos:
