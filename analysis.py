@@ -19,7 +19,7 @@ class StrategyEngine:
     - Harmonic / Fib Extension & Swing Reversal Support (1D / 4H)
     - Institutional Confirmation: Order Flow + Displacement + OI status
     - Entry: 15M BOS + Retest / FVG or Swing Zone (No chasing extended candles)
-    - Targets: 4 Liquidity/Harmonic Targets (TP1..TP4) with minimum 2:1 R:R
+    - Targets: 4 Ordered Liquidity/Harmonic Targets (TP1..TP4) with minimum 2:1 R:R
     - Protection: ATR + Structure Stop
     """
 
@@ -306,7 +306,6 @@ class StrategyEngine:
         recent_l = float(np.min(lows[-min(25, len(lows)) :]))
         leg_h = max(recent_h - recent_l, last_c * 0.02)
 
-        # Bullish harmonic rebound zone after extended drop (2.048 / 1.618 fib extension style)
         fib_1618_down = max(recent_h - leg_h * 1.618, 1e-9)
         fib_2048_down = max(recent_h - leg_h * 2.048, 1e-9)
         bull_harmonic_active = bool(
@@ -319,7 +318,6 @@ class StrategyEngine:
             round(max(last_c * 1.50, recent_h), 8),
         ]
 
-        # Bearish harmonic pullback/extension targets
         bear_harmonic_active = bool(
             last_c >= recent_h * 0.94 and closes[-1] <= closes[-2]
         )
@@ -777,6 +775,78 @@ class StrategyEngine:
         return "Sideways Market"
 
     # ------------------------------------------------------------------
+    # Ordered Target Builder (TP1 -> TP4)
+    # ------------------------------------------------------------------
+    def _build_ordered_targets(
+        self,
+        is_long: bool,
+        entry_mid: float,
+        risk_dist: float,
+        raw_candidates: List[float],
+    ) -> Tuple[float, float, float, float]:
+        min_step = max(risk_dist * 0.45, entry_mid * 0.004)
+        if is_long:
+            valid = sorted(
+                {
+                    float(x)
+                    for x in raw_candidates
+                    if x is not None and float(x) > entry_mid + (risk_dist * 0.5)
+                }
+            )
+            tp1 = valid[0] if len(valid) >= 1 else (entry_mid + risk_dist * 1.4)
+            tp2 = max(
+                tp1 + min_step,
+                entry_mid + risk_dist * 2.0,
+                next((v for v in valid if v > tp1 + min_step), 0.0),
+            )
+            tp3 = max(
+                tp2 + min_step,
+                entry_mid + risk_dist * 2.8,
+                next((v for v in valid if v > tp2 + min_step), 0.0),
+            )
+            tp4 = max(
+                tp3 + min_step,
+                entry_mid + risk_dist * 3.8,
+                next((v for v in valid if v > tp3 + min_step), 0.0),
+            )
+            return tp1, tp2, tp3, tp4
+        else:
+            valid = sorted(
+                {
+                    float(x)
+                    for x in raw_candidates
+                    if x is not None and 0 < float(x) < entry_mid - (risk_dist * 0.5)
+                },
+                reverse=True,
+            )
+            tp1 = (
+                valid[0]
+                if len(valid) >= 1
+                else max(entry_mid - risk_dist * 1.4, 1e-9)
+            )
+            tp2 = min(
+                max(tp1 - min_step, 1e-9),
+                max(entry_mid - risk_dist * 2.0, 1e-9),
+            )
+            cands_tp3 = [v for v in valid if v < tp2 - (min_step * 0.5)]
+            tp3 = min(
+                max(tp2 - min_step, 1e-9),
+                max(entry_mid - risk_dist * 2.8, 1e-9),
+                cands_tp3[0] if cands_tp3 else 0.0,
+            )
+            cands_tp4 = [v for v in valid if v < tp3 - (min_step * 0.5)]
+            tp4 = min(
+                max(tp3 - min_step, 1e-9),
+                max(entry_mid - risk_dist * 3.8, 1e-9),
+                cands_tp4[0] if cands_tp4 else 0.0,
+            )
+            tp1 = max(tp1, 1e-9)
+            tp2 = min(max(tp2, 1e-9), tp1)
+            tp3 = min(max(tp3, 1e-9), tp2)
+            tp4 = min(max(tp4, 1e-9), tp3)
+            return tp1, tp2, tp3, tp4
+
+    # ------------------------------------------------------------------
     # Candidate Evaluation (Whale Intelligence V1 + Harmonic Swing)
     # ------------------------------------------------------------------
     def _evaluate_direction(
@@ -949,7 +1019,6 @@ class StrategyEngine:
             )
         )
 
-        # Entry & ATR + Structure Stop (Swing friendly)
         if fvg_zone and len(fvg_zone) == 2 and float(fvg_zone[1]) > float(fvg_zone[0]) > 0:
             z_low, z_high = float(fvg_zone[0]), float(fvg_zone[1])
             if is_long:
@@ -984,69 +1053,24 @@ class StrategyEngine:
         risk_dist = max(abs(entry_mid - stop_loss), entry_mid * 0.002)
         risk_pct = (risk_dist / max(entry_mid, 1e-9)) * 100.0
 
-        # 4 Swing / Liquidity / Harmonic Targets with minimum 2.0 R:R
         if is_long:
-            h_tgts = [
-                float(x)
-                for x in (harm.get("bull_targets") or [])
-                if float(x) >= entry_mid + risk_dist * 1.2
-            ]
-            l_tgts = [
-                float(x)
-                for x in (liq_4h.get("bsl_targets") or [])
-                if float(x) >= entry_mid + risk_dist * 2.0
-            ]
-            tp1 = h_tgts[0] if len(h_tgts) >= 1 else (entry_mid + risk_dist * 1.5)
-            tp2 = max(
-                h_tgts[1] if len(h_tgts) >= 2 else (entry_mid + risk_dist * 2.2),
-                entry_mid + risk_dist * 2.0,
+            raw_cands = list(harm.get("bull_targets") or []) + list(
+                liq_4h.get("bsl_targets") or []
             )
-            tp3 = (
-                l_tgts[0]
-                if l_tgts
-                else (h_tgts[2] if len(h_tgts) >= 3 else (entry_mid + risk_dist * 3.0))
-            )
-            tp4 = max(
-                float(liq_4h.get("strong_high") or 0.0),
-                h_tgts[-1] if h_tgts else (entry_mid + risk_dist * 4.0),
-                tp3 * 1.05,
-            )
-            final_target = tp4
+            raw_cands.append(liq_4h.get("strong_high"))
         else:
-            h_tgts = [
-                float(x)
-                for x in (harm.get("bear_targets") or [])
-                if 0 < float(x) <= entry_mid - risk_dist * 1.2
-            ]
-            l_tgts = [
-                float(x)
-                for x in (liq_4h.get("ssl_targets") or [])
-                if 0 < float(x) <= entry_mid - risk_dist * 2.0
-            ]
-            tp1 = h_tgts[0] if len(h_tgts) >= 1 else max(entry_mid - risk_dist * 1.5, 1e-9)
-            tp2 = min(
-                h_tgts[1] if len(h_tgts) >= 2 else max(entry_mid - risk_dist * 2.2, 1e-9),
-                max(entry_mid - risk_dist * 2.0, 1e-9),
+            raw_cands = list(harm.get("bear_targets") or []) + list(
+                liq_4h.get("ssl_targets") or []
             )
-            tp3 = (
-                l_tgts[0]
-                if l_tgts
-                else (
-                    h_tgts[2]
-                    if len(h_tgts) >= 3
-                    else max(entry_mid - risk_dist * 3.0, 1e-9)
-                )
-            )
-            tp4 = max(
-                min(
-                    float(liq_4h.get("strong_low") or tp3 * 0.92),
-                    h_tgts[-1] if h_tgts else max(entry_mid - risk_dist * 4.0, 1e-9),
-                    tp3 * 0.95,
-                ),
-                1e-9,
-            )
-            final_target = tp4
+            raw_cands.append(liq_4h.get("strong_low"))
 
+        tp1, tp2, tp3, tp4 = self._build_ordered_targets(
+            is_long=is_long,
+            entry_mid=entry_mid,
+            risk_dist=risk_dist,
+            raw_candidates=raw_cands,
+        )
+        final_target = tp4
         tp2_rr = abs(tp2 - entry_mid) / max(risk_dist, 1e-9)
 
         block_reasons: List[str] = []
