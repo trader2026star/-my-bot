@@ -58,8 +58,8 @@ _http_session.headers.update(
 # ------------------------------------------------------------------
 # MY EXPERT V139 Configuration Defaults (Signal-Only, Crypto Futures)
 # ------------------------------------------------------------------
-BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "80")), 80)
-AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "80")), 80)
+BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "80")), 50)
+AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "80")), 50)
 AUTO_MIN_RVOL = float(os.environ.get("AUTO_MIN_RVOL", "1.0"))
 MAX_ALLOWED_RISK_PCT = float(os.environ.get("MAX_RISK_PCT", "6.5"))
 MAX_AUTO_RISK_PCT = min(float(os.environ.get("MAX_AUTO_RISK_PCT", "1.0")), 1.0)
@@ -175,7 +175,9 @@ def _passes_v139_filters(direction, signal, details, manual=False):
         score = int(signal.get("score") or 0)
     except Exception:
         score = 0
-    if score < max(80, AUTO_MIN_SCORE):
+
+    req_score = BASE_MIN_SCORE if manual else AUTO_MIN_SCORE
+    if score < req_score:
         return False
 
     try:
@@ -199,7 +201,7 @@ def _passes_v139_filters(direction, signal, details, manual=False):
 
     if regime == "High Volatility" and not (score >= 88 and obv_ok and rvol >= 1.5):
         return False
-    if regime == "Sideways Market" and score < 85:
+    if regime == "Sideways Market" and score < max(85, AUTO_MIN_SCORE):
         return False
     if rvol < AUTO_MIN_RVOL and not ignition:
         return False
@@ -232,6 +234,9 @@ def _inc_stat(key, delta=1):
 
 
 def _db():
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     return conn
@@ -269,6 +274,18 @@ def _get_state_kv(key, default=None):
         return default
 
 
+def _ensure_tp4_column():
+    try:
+        cols = db_query("PRAGMA table_info(tracked_positions)")
+        col_names = {c["name"] for c in cols}
+        if "tp4" not in col_names:
+            db_query(
+                "ALTER TABLE tracked_positions ADD COLUMN tp4 REAL DEFAULT 0.0"
+            )
+    except Exception as exc:
+        logger.debug("ensure tp4 column note: %s", exc)
+
+
 def db_init():
     try:
         db_query(
@@ -286,22 +303,26 @@ def db_init():
                 tp1 REAL NOT NULL,
                 tp2 REAL NOT NULL,
                 tp3 REAL NOT NULL,
+                tp4 REAL DEFAULT 0.0,
                 last_action TEXT DEFAULT 'NEW',
                 created_ts REAL NOT NULL,
                 updated_ts REAL NOT NULL
             )
             """
         )
+        _ensure_tp4_column()
         existing = db_query("SELECT COUNT(*) AS cnt FROM tracked_positions", one=True)
         if existing and int(existing["cnt"] or 0) == 0:
             snap = _get_state_kv("positions_snapshot", [])
             if isinstance(snap, list) and snap:
                 for p in snap[:MAX_TRACKED_POSITIONS]:
+                    tp3_v = float(p.get("tp3") or 0.0)
+                    tp4_v = float(p.get("tp4") or tp3_v)
                     db_query(
                         """
                         INSERT OR IGNORE INTO tracked_positions
-                        (signal_id, symbol_raw, resolved, direction, entry_price, stop_loss, tp1, tp2, tp3, last_action, created_ts, updated_ts)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        (signal_id, symbol_raw, resolved, direction, entry_price, stop_loss, tp1, tp2, tp3, tp4, last_action, created_ts, updated_ts)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             p.get("signal_id") or uuid.uuid4().hex[:16],
@@ -312,7 +333,8 @@ def db_init():
                             float(p.get("stop_loss") or 0.0),
                             float(p.get("tp1") or 0.0),
                             float(p.get("tp2") or 0.0),
-                            float(p.get("tp3") or 0.0),
+                            tp3_v,
+                            tp4_v,
                             p.get("last_action", "NEW"),
                             float(p.get("created_ts") or time.time()),
                             float(p.get("updated_ts") or time.time()),
@@ -339,8 +361,10 @@ def _invalidate_positions_cache():
 def save_tracked_position(signal, symbol_raw, resolved):
     try:
         tps = list(signal.get("take_profits") or [])
-        while len(tps) < 3:
+        while len(tps) < 4:
             tps.append(0.0)
+        tp3_v = float(tps[2] or 0.0)
+        tp4_v = float(signal.get("tp4") or tps[3] or tp3_v)
         e_low = float(signal.get("entry_low") or 0.0)
         e_high = float(signal.get("entry_high") or 0.0)
         entry_price = float(signal.get("entry_price") or 0.0)
@@ -356,8 +380,8 @@ def save_tracked_position(signal, symbol_raw, resolved):
         db_query(
             """
             INSERT OR REPLACE INTO tracked_positions
-            (signal_id, symbol_raw, resolved, direction, entry_price, stop_loss, tp1, tp2, tp3, last_action, created_ts, updated_ts)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'NEW', ?, ?)
+            (signal_id, symbol_raw, resolved, direction, entry_price, stop_loss, tp1, tp2, tp3, tp4, last_action, created_ts, updated_ts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NEW', ?, ?)
             """,
             (
                 sig_id,
@@ -366,9 +390,10 @@ def save_tracked_position(signal, symbol_raw, resolved):
                 direction,
                 entry_price,
                 float(signal.get("stop_loss") or 0.0),
-                float(tps[0]),
-                float(tps[1]),
-                float(tps[2]),
+                float(tps[0] or 0.0),
+                float(tps[1] or 0.0),
+                tp3_v,
+                tp4_v,
                 now_ts,
                 now_ts,
             ),
@@ -581,7 +606,7 @@ def _set_cached_ohlcv(cache_key, data):
         _ohlcv_cache[cache_key] = {"data": data, "ts": now_ts}
 
 
-def fetch_ohlcv(symbol_raw, timeframe, limit=220, use_cache=True):
+def fetch_ohlcv(symbol_raw, timeframe, limit=160, use_cache=True):
     try:
         sym = clean_symbol_input(symbol_raw)
         if not sym:
@@ -733,7 +758,7 @@ def get_btc_bullish_status(force=False):
         if not force and (now_ts - _btc_regime_cache["ts"]) < 900:
             return bool(_btc_regime_cache["bullish"])
     try:
-        _, h4_bars, _ = fetch_ohlcv("BTC/USDT:USDT", "4h", 160, use_cache=not force)
+        _, h4_bars, _ = fetch_ohlcv("BTC/USDT:USDT", "4h", 150, use_cache=not force)
         if not h4_bars or len(h4_bars) < 8:
             return True
         lbl = _simple_trend_label(h4_bars, "4H")
@@ -748,7 +773,7 @@ def get_btc_bullish_status(force=False):
 
 def get_btc_closes(force=False):
     try:
-        _, h4_bars, _ = fetch_ohlcv("BTC/USDT:USDT", "4h", 160, use_cache=not force)
+        _, h4_bars, _ = fetch_ohlcv("BTC/USDT:USDT", "4h", 150, use_cache=not force)
         if not h4_bars or len(h4_bars) < 8:
             return None
         df_b = engine._closed_df(engine.prepare_dataframe(h4_bars))
@@ -765,8 +790,8 @@ def get_macro_long_regime(force=False):
 
     for sym in LEAD_CRYPTO_SYMBOLS:
         try:
-            resolved, h4_bars, _ = fetch_ohlcv(sym, "4h", 160, use_cache=not force)
-            h1_bars = _safe_secondary_tf(sym, "1h", 160, not force)
+            resolved, h4_bars, _ = fetch_ohlcv(sym, "4h", 150, use_cache=not force)
+            h1_bars = _safe_secondary_tf(sym, "1h", 150, not force)
             if not resolved or not h4_bars or len(h4_bars) < 8:
                 continue
             h4_lbl = _simple_trend_label(h4_bars, "4H")
@@ -797,12 +822,12 @@ def _build_leaders_diagnostics(btc_bullish=True):
     lines = []
     for sym in LEAD_CRYPTO_SYMBOLS:
         try:
-            resolved, h4, asset_type = fetch_ohlcv(sym, "4h", 220, use_cache=True)
+            resolved, h4, asset_type = fetch_ohlcv(sym, "4h", 160, use_cache=True)
             if not resolved or not h4 or len(h4) < 8:
                 continue
-            daily = _safe_secondary_tf(sym, "1d", 120, True)
-            h1 = _safe_secondary_tf(sym, "1h", 220, True)
-            m15 = _safe_secondary_tf(sym, "15m", 160, True)
+            daily = _safe_secondary_tf(sym, "1d", 100, True)
+            h1 = _safe_secondary_tf(sym, "1h", 150, True)
+            m15 = _safe_secondary_tf(sym, "15m", 120, True)
             _, _, sig = engine.analyze_multi_timeframe(
                 ohlcv_daily=daily,
                 ohlcv_4h=h4,
@@ -815,6 +840,8 @@ def _build_leaders_diagnostics(btc_bullish=True):
             det = (sig or {}).get("details") or {}
             rvol = det.get("rvol", "N/A")
             cand = det.get("best_candidate", "V139")
+            harm = det.get("harmonic_pattern", "NONE")
+            harm_txt = f" | Harm:{harm}" if harm and harm != "NONE" else ""
             reason = str((sig or {}).get("reason") or "")
             short_reason = (
                 reason.split("(")[-1].split(")")[0]
@@ -822,7 +849,7 @@ def _build_leaders_diagnostics(btc_bullish=True):
                 else reason[:50]
             )
             lines.append(
-                f"• {_extract_base_symbol(resolved)}: {cand} | RVOL {rvol}x | {short_reason} (Min 80)"
+                f"• {_extract_base_symbol(resolved)}: {cand} | RVOL {rvol}x{harm_txt} | {short_reason}"
             )
         except Exception:
             continue
@@ -891,7 +918,8 @@ def monitor_tracked_positions(chat_id=None):
                 continue
 
             side = str(pos.get("direction") or "LONG").upper()
-            tps = [pos["tp1"], pos["tp2"], pos["tp3"]]
+            tp4_val = float(pos.get("tp4") or pos.get("tp3") or 0.0)
+            tps = [pos["tp1"], pos["tp2"], pos["tp3"], tp4_val]
             res = engine.evaluate_open_position(
                 direction=side,
                 entry_price=pos["entry_price"],
@@ -918,13 +946,13 @@ def monitor_tracked_positions(chat_id=None):
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
                 f"📍 <b>الدخول المرجعي:</b> <code>{format_num(pos['entry_price'], d)}</code>\n"
                 f"🛑 <b>الوقف المحدّث:</b> <code>{format_num(new_sl, d)}</code>\n"
-                f"🎯 <b>الأهداف:</b> TP1 <code>{format_num(pos['tp1'], d)}</code> | TP2 <code>{format_num(pos['tp2'], d)}</code> | TP3 <code>{format_num(pos['tp3'], d)}</code>\n\n"
+                f"🎯 <b>الأهداف:</b> TP1 <code>{format_num(pos['tp1'], d)}</code> | TP2 <code>{format_num(pos['tp2'], d)}</code> | TP3 <code>{format_num(pos['tp3'], d)}</code> | TP4 <code>{format_num(tp4_val, d)}</code>\n\n"
                 f"{res.get('message', '')}"
             )
             target_chat = chat_id or TELEGRAM_CHAT_ID
             if tg_send(msg, target_chat):
                 _inc_stat("guard_alerts_sent", 1)
-            if action in ("STOP_HIT", "TP3_REACHED"):
+            if action in ("STOP_HIT", "TP4_REACHED"):
                 db_query(
                     "DELETE FROM tracked_positions WHERE signal_id = ?",
                     (pos["signal_id"],),
@@ -952,7 +980,7 @@ def analyze_symbol(
 
         use_cache = not manual
         resolved, h4, asset_type = fetch_ohlcv(
-            symbol_raw, "4h", 220, use_cache=use_cache
+            symbol_raw, "4h", 160, use_cache=use_cache
         )
         if not resolved or not h4 or len(h4) < 8:
             if manual:
@@ -962,9 +990,9 @@ def analyze_symbol(
                 )
             return False, None
 
-        daily = _safe_secondary_tf(symbol_raw, "1d", 120, use_cache)
-        h1 = _safe_secondary_tf(symbol_raw, "1h", 220, use_cache)
-        m15 = _safe_secondary_tf(symbol_raw, "15m", 160, use_cache)
+        daily = _safe_secondary_tf(symbol_raw, "1d", 100, use_cache)
+        h1 = _safe_secondary_tf(symbol_raw, "1h", 150, use_cache)
+        m15 = _safe_secondary_tf(symbol_raw, "15m", 120, use_cache)
 
         active_pos = None
         if manual:
@@ -1030,10 +1058,14 @@ def analyze_symbol(
 
             d = decimals_for(display_price)
             tps = list(signal.get("take_profits") or [])
-            while len(tps) < 3:
+            while len(tps) < 4:
                 tps.append(0)
+            tp4_val = signal.get("tp4") or details.get("tp4") or tps[3] or tps[2]
             final_target = (
-                signal.get("final_target") or details.get("final_target") or tps[2]
+                signal.get("final_target")
+                or details.get("final_target")
+                or tp4_val
+                or tps[2]
             )
             rr_text = (
                 signal.get("rr_ratio")
@@ -1057,6 +1089,12 @@ def analyze_symbol(
             )
             news_status = details.get(
                 "news_filter", "UNAVAILABLE (No verified live news feed configured)"
+            )
+            harm_pat = details.get("harmonic_pattern") or "NONE"
+            harm_line = (
+                f"📐 <b>نموذج الهارمونيك:</b> <code>{harm_pat}</code>\n"
+                if harm_pat and harm_pat != "NONE"
+                else ""
             )
 
             dir_badge = "🟢 LONG (شراء)" if direction == "LONG" else "🔴 SHORT (بيع)"
@@ -1084,6 +1122,7 @@ def analyze_symbol(
                 f"🏷️ <b>السوق:</b> 🪙 Crypto Swing | 🏦 <b>المنصة:</b> BingX Futures\n"
                 f"💵 <b>السعر اللحظي (Live):</b> <code>{format_num(live_price, d)}</code> | <b>إغلاق التحليل:</b> <code>{format_num(closed_price, d)}</code>\n"
                 f"⭐ <b>التقييم من 100:</b> <code>{sig_score}/100</code> ({details.get('quality', 'GOOD')})\n"
+                f"{harm_line}"
                 f"🧭 <b>الاتجاه على الفريمات:</b> <code>{details.get('tf_alignment', 'N/A')}</code>\n"
                 f"🌊 <b>حالة السوق:</b> <code>{details.get('regime', 'Trend')}</code> | <code>{details.get('volume_label', 'N/A')}</code>\n"
                 f"💧 <b>منطقة السيولة:</b> <code>{details.get('liquidity_zone_desc', 'Liquidity Pool')}</code>\n"
@@ -1093,6 +1132,7 @@ def analyze_symbol(
                 f"🥇 <b>TP1 (1.5R):</b> <code>{format_num(tps[0], d)}</code>\n"
                 f"🥈 <b>TP2 (2.0R):</b> <code>{format_num(tps[1], d)}</code>\n"
                 f"🥉 <b>TP3 (3.0R):</b> <code>{format_num(tps[2], d)}</code>\n"
+                f"🏆 <b>TP4 (Strong Level):</b> <code>{format_num(tp4_val, d)}</code>\n"
                 f"🏁 <b>الهدف النهائي:</b> <code>{format_num(final_target, d)}</code>\n"
                 f"⚖️ <b>نسبة العائد إلى المخاطرة (TP2):</b> <code>{rr_text}</code>\n"
                 f"⚙️ <b>الرافعة المقترحة:</b> <code>{details.get('suggested_leverage', '2x (معتدلة)')}</code>\n"
@@ -1116,15 +1156,18 @@ def analyze_symbol(
 
         if manual:
             reason = (signal or {}).get("reason") or "WAIT — NO TRADE"
-            l_d = (details.get("diagnostics") or {}).get("LONG") or {}
+            best_cand_str = str(details.get("best_candidate") or "V139-LONG")
+            pref_side = "SHORT" if "SHORT" in best_cand_str.upper() else "LONG"
+            diag_map = details.get("diagnostics") or {}
+            dir_d = diag_map.get(pref_side) or diag_map.get("LONG") or {}
             d_live = decimals_for(display_price)
             diag_text = (
                 f"• السعر اللحظي (Live): {format_num(live_price, d_live)} | إغلاق التحليل: {format_num(closed_price, d_live)}\n"
                 f"• المرشح: {details.get('best_candidate', 'V139')}\n"
-                f"• الحالة: {l_d.get('1m', 'N/A')}\n"
-                f"• الفريمات: {l_d.get('1w', 'N/A')}\n"
-                f"• السيولة/القوة النسبية: {l_d.get('1d', 'N/A')}\n"
-                f"• تأكيد 15M: {l_d.get('15m', 'N/A')}"
+                f"• الحالة: {dir_d.get('1m', 'N/A')}\n"
+                f"• الفريمات: {dir_d.get('1w', 'N/A')}\n"
+                f"• السيولة/القوة النسبية: {dir_d.get('1d', 'N/A')}\n"
+                f"• تأكيد 15M / الهارمونيك: {dir_d.get('15m', 'N/A')}"
             )
             pos_block = ""
             if active_pos:
@@ -1140,7 +1183,7 @@ def analyze_symbol(
                 f"<code>{reason}</code>\n"
                 f"{pos_block}"
                 "━━━━━━━━━━━━━━━━━━\n"
-                "📌 MY EXPERT V139 — Institutional Swing Engine (Signal Only | Min 80/100)\n\n"
+                f"📌 MY EXPERT V139 — Institutional Swing Engine (Signal Only | Min {BASE_MIN_SCORE}/100)\n\n"
                 f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
                 chat_id,
             )
@@ -1158,8 +1201,9 @@ def analyze_symbol(
 
 
 def run_full_scan(chat_id=None):
+    is_manual_scan = chat_id is not None
     if not scan_lock.acquire(blocking=False):
-        if chat_id:
+        if is_manual_scan:
             tg_send("⏳ يوجد فحص قيد التشغيل حاليًا.", chat_id)
         return
     try:
@@ -1170,14 +1214,14 @@ def run_full_scan(chat_id=None):
 
         btc_bullish = get_btc_bullish_status(force=True)
         macro_info = get_macro_long_regime(force=True)
-        if chat_id:
+        if is_manual_scan:
             tg_send(
-                "🏛️ جارٍ فحص أزواج BingX Futures وفق محرك MY EXPERT V139 (Min 80/100)...\n"
+                f"🏛️ جارٍ فحص أزواج BingX Futures وفق محرك MY EXPERT V139 (Min {BASE_MIN_SCORE}/100)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
         symbols = get_full_market_universe(
-            auto_scan=(chat_id is None), manual_scan=(chat_id is not None)
+            auto_scan=(not is_manual_scan), manual_scan=is_manual_scan
         )
         found = 0
         direction_counts = {
@@ -1190,7 +1234,7 @@ def run_full_scan(chat_id=None):
                 ok, _ = analyze_symbol(
                     sym,
                     chat_id=chat_id,
-                    manual=False,
+                    manual=is_manual_scan,
                     direction_counts=direction_counts,
                     btc_bullish=btc_bullish,
                 )
@@ -1212,18 +1256,18 @@ def run_full_scan(chat_id=None):
             found,
             stats_snap,
         )
-        if chat_id:
+        if is_manual_scan:
             tg_send(
                 f"✅ انتهى فحص BingX Futures (V139).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
-                f"🔥 فرص مؤهلة (80+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
+                f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
                 chat_id,
             )
     except Exception as exc:
         _inc_stat("errors", 1)
         logger.exception("Full scan error: %s", exc)
-        if chat_id:
+        if is_manual_scan:
             tg_send("❌ حدث خطأ أثناء الفحص.", chat_id)
     finally:
         scan_lock.release()
@@ -1275,7 +1319,7 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                "🟢 <b>BOT ONLINE</b> — MY EXPERT V139 (Swing Engine | Min 80/100)",
+                f"🟢 <b>BOT ONLINE</b> — MY EXPERT V139 (Swing Engine | Min {BASE_MIN_SCORE}/100)",
                 chat_id,
             )
         elif cmd == "/regime":
@@ -1296,10 +1340,12 @@ def handle_update(data):
                 lines = ["🛡️ الصفقات المتابعة حاليًا:\n"]
                 for p in pos_list:
                     d = decimals_for(p["entry_price"])
+                    tp4_v = float(p.get("tp4") or p.get("tp3") or 0.0)
                     lines.append(
                         f"• {p['resolved']} ({p['direction']}) | دخول: {format_num(p['entry_price'], d)} | "
                         f"وقف: {format_num(p['stop_loss'], d)} | "
                         f"TP1: {format_num(p['tp1'], d)} | TP2: {format_num(p['tp2'], d)} | "
+                        f"TP3: {format_num(p['tp3'], d)} | TP4: {format_num(tp4_v, d)} | "
                         f"حالة: {p['last_action']}"
                     )
                 tg_send("\n".join(lines), chat_id)
