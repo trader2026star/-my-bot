@@ -11,9 +11,9 @@ logger = logging.getLogger("Crt1h15mEngine")
 
 class StrategyEngine:
     """
-    MY EXPERT - CRT 1H RANGE + 15M LIQUIDITY GRAB + 50% LEVEL ENGINE (Crypto Swing)
+    MY EXPERT - 1H CRT RANGE + 15M LIQUIDITY GRAB + 50% LEVEL ENGINE (Crypto Swing)
     - 1H Reference Candle Range (High, Low, 50% Midpoint)
-    - 15M Liquidity Grab (Sweep of 1H Low/High) & Reclaim/Shift
+    - 15M Mandatory Liquidity Grab (Sweep of 1H Low/High) & Reclaim/Shift
     - 50% Equilibrium Entry/Confirmation & 4 Ordered Targets (TP1..TP4, min 2:1 R:R)
     """
 
@@ -50,7 +50,7 @@ class StrategyEngine:
 
     def prepare_dataframe(self, bars: Optional[List[Any]]) -> pd.DataFrame:
         cols = ["ts", "open", "high", "low", "close", "volume"]
-        if not bars or not isinstance(bars, list):
+        if not bars or isinstance(bars, list) is False:
             return pd.DataFrame(columns=cols)
         clean_rows = []
         for b in bars:
@@ -163,8 +163,9 @@ class StrategyEngine:
         crt_50 = (crt_high + crt_low) / 2.0
         crt_range = crt_high - crt_low
 
-        sweep_low_1h = bool(float(cur["low"]) < crt_low and float(cur["close"]) >= crt_low * 0.998)
-        sweep_high_1h = bool(float(cur["high"]) > crt_high and float(cur["close"]) <= crt_high * 1.002)
+        # Reclaim tighter check: close must recover inside or very close to the 1H CRT boundary
+        sweep_low_1h = bool(float(cur["low"]) < crt_low and float(cur["close"]) >= crt_low * 0.999)
+        sweep_high_1h = bool(float(cur["high"]) > crt_high and float(cur["close"]) <= crt_high * 1.001)
 
         return {
             "crt_high": round(crt_high, 8),
@@ -205,33 +206,41 @@ class StrategyEngine:
         crt_high = float(crt_1h["crt_high"])
         crt_50 = float(crt_1h["crt_50"])
 
-        recent_15m_low = float(np.min(lows[max(0, n - 8) :]))
-        recent_15m_high = float(np.max(highs[max(0, n - 8) :]))
+        lookback_bars = min(6, n)
+        recent_15m_low = float(np.min(lows[n - lookback_bars :]))
+        recent_15m_high = float(np.max(highs[n - lookback_bars :]))
         last_c = float(closes[-1])
         prev_c = float(closes[-2]) if n >= 2 else last_c
         prev_h = float(highs[-2]) if n >= 2 else float(highs[-1])
         prev_l = float(lows[-2]) if n >= 2 else float(lows[-1])
 
+        # Tighter reclaim confirmation after sweeping 1H CRT Low/High
         grab_low_15m = bool(
             (recent_15m_low < crt_low or bool(crt_1h.get("sweep_low_1h")))
-            and (last_c >= crt_low * 0.998 or prev_c >= crt_low * 0.998)
+            and (last_c >= crt_low * 0.999 or prev_c >= crt_low * 0.999)
         )
         grab_high_15m = bool(
             (recent_15m_high > crt_high or bool(crt_1h.get("sweep_high_1h")))
-            and (last_c <= crt_high * 1.002 or prev_c <= crt_high * 1.002)
+            and (last_c <= crt_high * 1.001 or prev_c <= crt_high * 1.001)
         )
 
+        # Bullish/Bearish 15m structural shift with strong close
         shift_bull_15m = bool(last_c > prev_h and last_c > opens[-1])
         shift_bear_15m = bool(last_c < prev_l and last_c < opens[-1])
 
-        at_or_above_50 = bool(last_c >= crt_50 * 0.992)
-        at_or_below_50 = bool(last_c <= crt_50 * 1.008)
+        at_or_above_50 = bool(last_c >= crt_50 * 0.994)
+        at_or_below_50 = bool(last_c <= crt_50 * 1.006)
 
-        clv = ((pd.Series(closes) - pd.Series(lows)) - (pd.Series(highs) - pd.Series(closes))) / (
-            pd.Series(highs) - pd.Series(lows)
-        ).replace(0.0, np.nan)
-        cvd = (pd.Series(vols) * clv.fillna(0.0)).cumsum()
-        cvd_slope = float(cvd.iloc[-1] - cvd.iloc[-min(5, len(cvd))]) if len(cvd) >= 2 else 0.0
+        # Normalized CVD slope (dimensionless across low & high priced coins)
+        hl_span = (pd.Series(highs) - pd.Series(lows)).replace(0.0, np.nan)
+        clv = ((pd.Series(closes) - pd.Series(lows)) - (pd.Series(highs) - pd.Series(closes))) / hl_span
+        norm_vols = pd.Series(vols) / max(avg_vol, 1e-9)
+        cvd_norm = (norm_vols * clv.fillna(0.0)).cumsum()
+        cvd_slope = (
+            float(cvd_norm.iloc[-1] - cvd_norm.iloc[-min(5, len(cvd_norm))])
+            if len(cvd_norm) >= 2
+            else 0.0
+        )
 
         return {
             "rvol": round(rvol, 2),
@@ -244,7 +253,7 @@ class StrategyEngine:
             "shift_bear_15m": shift_bear_15m,
             "at_or_above_50": at_or_above_50,
             "at_or_below_50": at_or_below_50,
-            "cvd_slope": cvd_slope,
+            "cvd_slope": round(cvd_slope, 3),
             "atr_15m": atr_15m,
         }
 
@@ -271,62 +280,49 @@ class StrategyEngine:
         risk_dist: float,
         raw_candidates: List[float],
     ) -> Tuple[float, float, float, float]:
-        min_step = max(risk_dist * 0.45, entry_mid * 0.004)
+        min_step = max(risk_dist * 0.5, entry_mid * 0.004)
         if is_long:
             valid = sorted(
                 {
                     float(x)
                     for x in raw_candidates
-                    if x is not None and float(x) > entry_mid + (risk_dist * 0.5)
+                    if x is not None and float(x) > entry_mid + (risk_dist * 0.8)
                 }
             )
-            tp1 = valid[0] if len(valid) >= 1 else (entry_mid + risk_dist * 1.4)
-            tp2 = max(
-                tp1 + min_step,
-                entry_mid + risk_dist * 2.0,
-                next((v for v in valid if v > tp1 + min_step), 0.0),
-            )
-            tp3 = max(
-                tp2 + min_step,
-                entry_mid + risk_dist * 3.0,
-                next((v for v in valid if v > tp2 + min_step), 0.0),
-            )
-            tp4 = max(
-                tp3 + min_step,
-                entry_mid + risk_dist * 4.0,
-                next((v for v in valid if v > tp3 + min_step), 0.0),
-            )
+            tp1 = valid[0] if len(valid) >= 1 else (entry_mid + risk_dist * 1.35)
+            cand2 = next((v for v in valid if v >= tp1 + min_step), 0.0)
+            tp2 = max(tp1 + min_step, entry_mid + risk_dist * 2.05, cand2)
+            cand3 = next((v for v in valid if v >= tp2 + min_step), 0.0)
+            tp3 = max(tp2 + min_step, entry_mid + risk_dist * 3.05, cand3)
+            cand4 = next((v for v in valid if v >= tp3 + min_step), 0.0)
+            tp4 = max(tp3 + min_step, entry_mid + risk_dist * 4.10, cand4)
             return tp1, tp2, tp3, tp4
         else:
             valid = sorted(
                 {
                     float(x)
                     for x in raw_candidates
-                    if x is not None and 0 < float(x) < entry_mid - (risk_dist * 0.5)
+                    if x is not None and 0 < float(x) < entry_mid - (risk_dist * 0.8)
                 },
                 reverse=True,
             )
             tp1 = (
                 valid[0]
                 if len(valid) >= 1
-                else max(entry_mid - risk_dist * 1.4, 1e-9)
+                else max(entry_mid - risk_dist * 1.35, 1e-9)
             )
-            tp2 = min(
-                max(tp1 - min_step, 1e-9),
-                max(entry_mid - risk_dist * 2.0, 1e-9),
-            )
-            cands_tp3 = [v for v in valid if v < tp2 - (min_step * 0.5)]
-            tp3 = min(
-                max(tp2 - min_step, 1e-9),
-                max(entry_mid - risk_dist * 3.0, 1e-9),
-                cands_tp3[0] if cands_tp3 else 0.0,
-            )
-            cands_tp4 = [v for v in valid if v < tp3 - (min_step * 0.5)]
-            tp4 = min(
-                max(tp3 - min_step, 1e-9),
-                max(entry_mid - risk_dist * 4.0, 1e-9),
-                cands_tp4[0] if cands_tp4 else 0.0,
-            )
+            cands_tp2 = [v for v in valid if v <= tp1 - min_step]
+            tp2_base = min(max(tp1 - min_step, 1e-9), max(entry_mid - risk_dist * 2.05, 1e-9))
+            tp2 = min(tp2_base, cands_tp2[0]) if cands_tp2 else tp2_base
+
+            cands_tp3 = [v for v in valid if v <= tp2 - min_step]
+            tp3_base = min(max(tp2 - min_step, 1e-9), max(entry_mid - risk_dist * 3.05, 1e-9))
+            tp3 = min(tp3_base, cands_tp3[0]) if cands_tp3 else tp3_base
+
+            cands_tp4 = [v for v in valid if v <= tp3 - min_step]
+            tp4_base = min(max(tp3 - min_step, 1e-9), max(entry_mid - risk_dist * 4.10, 1e-9))
+            tp4 = min(tp4_base, cands_tp4[0]) if cands_tp4 else tp4_base
+
             tp1 = max(tp1, 1e-9)
             tp2 = min(max(tp2, 1e-9), tp1)
             tp3 = min(max(tp3, 1e-9), tp2)
@@ -357,88 +353,88 @@ class StrategyEngine:
             shift_ok = bool(exec_15m.get("shift_bull_15m"))
             lvl50_ok = bool(exec_15m.get("at_or_above_50"))
 
-            p_range = 22.0 if (crt_low * 0.97 <= price <= crt_high * 1.04) else 15.0
-            p_grab = 28.0 if grab_ok else 12.0
-            p_50 = 24.0 if (lvl50_ok and shift_ok) else (19.0 if (lvl50_ok or shift_ok) else 10.0)
+            p_range = 22.0 if (crt_low * 0.985 <= price <= crt_high * 1.02) else 10.0
+            p_grab = 28.0 if grab_ok else 0.0
+            p_50 = 24.0 if (lvl50_ok and shift_ok) else (16.0 if shift_ok else 0.0)
             p_flow = (
                 16.0
-                if (cvd_slope >= 0 and rvol >= 0.85)
-                else (12.0 if (cvd_slope >= 0 or rvol >= 0.85) else 7.0)
+                if (cvd_slope > 0 and rvol >= 0.85)
+                else (11.0 if (cvd_slope >= 0 or rvol >= 0.85) else 5.0)
             )
-            p_btc = 10.0 if btc_bullish is not False else 5.0
+            p_btc = 10.0 if btc_bullish is not False else 4.0
 
             anchor_low = min(crt_50, price)
             anchor_high = max(crt_50, price)
-            entry_low = max(min(anchor_low, price * 0.996), min(crt_low, price * 0.975))
-            entry_high = min(max(anchor_high, price * 0.999), max(crt_50 * 1.005, price * 1.005))
+            entry_low = max(min(anchor_low, price * 0.996), min(crt_low, price * 0.985))
+            entry_high = min(max(anchor_high, price * 0.999), max(crt_50 * 1.005, price * 1.004))
             if entry_high <= entry_low:
-                entry_low = price * 0.995
+                entry_low = price * 0.996
                 entry_high = price
 
             entry_mid = (entry_low + entry_high) / 2.0
             lowest_grab = min(crt_low, float(exec_15m.get("recent_15m_low") or crt_low))
             stop_loss = min(
-                lowest_grab - max(atr_15m * 1.1, atr * 0.25),
+                lowest_grab - max(atr_15m * 1.05, atr * 0.22),
                 entry_mid * 0.990,
             )
 
             if price <= stop_loss:
                 entry_status = "EXTENDED_STOP_RISK"
-            elif entry_low * 0.985 <= price <= entry_high * 1.015:
+            elif entry_low * 0.990 <= price <= entry_high * 1.010:
                 entry_status = "IN_ZONE"
             else:
                 entry_status = "PULLBACK"
 
-            flow_conflict = bool(cvd_slope < 0 and rvol >= 0.85)
-            ext_127 = crt_high + max(crt_range * 0.272, entry_mid * 0.04)
-            ext_161 = crt_high + max(crt_range * 0.618, entry_mid * 0.08)
-            raw_cands = [crt_50, crt_high, ext_127, ext_161, entry_mid * 1.18]
-            zone_src = "CRT_1H_LOW_GRAB + 15M_SHIFT + 50%_LEVEL"
+            flow_conflict = bool(cvd_slope < -0.15 and rvol >= 0.85)
+            ext_127 = crt_high + max(crt_range * 0.272, entry_mid * 0.035)
+            ext_161 = crt_high + max(crt_range * 0.618, entry_mid * 0.07)
+            raw_cands = [crt_50, crt_high, ext_127, ext_161, entry_mid * 1.15]
+            zone_src = "1H_CRT_LOW_GRAB + 15M_SHIFT + 50%_LEVEL"
         else:
             grab_ok = bool(exec_15m.get("grab_high_15m") or crt_1h.get("sweep_high_1h"))
             shift_ok = bool(exec_15m.get("shift_bear_15m"))
             lvl50_ok = bool(exec_15m.get("at_or_below_50"))
 
-            p_range = 22.0 if (crt_low * 0.96 <= price <= crt_high * 1.03) else 15.0
-            p_grab = 28.0 if grab_ok else 12.0
-            p_50 = 24.0 if (lvl50_ok and shift_ok) else (19.0 if (lvl50_ok or shift_ok) else 10.0)
+            p_range = 22.0 if (crt_low * 0.98 <= price <= crt_high * 1.015) else 10.0
+            p_grab = 28.0 if grab_ok else 0.0
+            p_50 = 24.0 if (lvl50_ok and shift_ok) else (16.0 if shift_ok else 0.0)
             p_flow = (
                 16.0
-                if (cvd_slope <= 0 and rvol >= 0.85)
-                else (12.0 if (cvd_slope <= 0 or rvol >= 0.85) else 7.0)
+                if (cvd_slope < 0 and rvol >= 0.85)
+                else (11.0 if (cvd_slope <= 0 or rvol >= 0.85) else 5.0)
             )
-            p_btc = 10.0 if btc_bullish is False else 6.0
+            p_btc = 10.0 if btc_bullish is False else 5.0
 
             anchor_low = min(crt_50, price)
             anchor_high = max(crt_50, price)
-            entry_low = max(min(anchor_low, price * 1.001), min(crt_50 * 0.995, price * 0.995))
-            entry_high = min(max(anchor_high, price * 1.004), max(crt_high, price * 1.025))
+            entry_low = max(min(anchor_low, price * 1.001), min(crt_50 * 0.995, price * 0.996))
+            entry_high = min(max(anchor_high, price * 1.004), max(crt_high, price * 1.015))
             if entry_high <= entry_low:
                 entry_low = price
-                entry_high = price * 1.005
+                entry_high = price * 1.004
 
             entry_mid = (entry_low + entry_high) / 2.0
             highest_grab = max(crt_high, float(exec_15m.get("recent_15m_high") or crt_high))
             stop_loss = max(
-                highest_grab + max(atr_15m * 1.1, atr * 0.25),
+                highest_grab + max(atr_15m * 1.05, atr * 0.22),
                 entry_mid * 1.010,
             )
 
             if price >= stop_loss:
                 entry_status = "EXTENDED_STOP_RISK"
-            elif entry_low * 0.985 <= price <= entry_high * 1.015:
+            elif entry_low * 0.990 <= price <= entry_high * 1.010:
                 entry_status = "IN_ZONE"
             else:
                 entry_status = "PULLBACK"
 
-            flow_conflict = bool(cvd_slope > 0 and rvol >= 0.85)
-            ext_127 = max(crt_low - max(crt_range * 0.272, entry_mid * 0.04), 1e-9)
-            ext_161 = max(crt_low - max(crt_range * 0.618, entry_mid * 0.08), 1e-9)
-            raw_cands = [crt_50, crt_low, ext_127, ext_161, max(entry_mid * 0.82, 1e-9)]
-            zone_src = "CRT_1H_HIGH_GRAB + 15M_SHIFT + 50%_LEVEL"
+            flow_conflict = bool(cvd_slope > 0.15 and rvol >= 0.85)
+            ext_127 = max(crt_low - max(crt_range * 0.272, entry_mid * 0.035), 1e-9)
+            ext_161 = max(crt_low - max(crt_range * 0.618, entry_mid * 0.07), 1e-9)
+            raw_cands = [crt_50, crt_low, ext_127, ext_161, max(entry_mid * 0.85, 1e-9)]
+            zone_src = "1H_CRT_HIGH_GRAB + 15M_SHIFT + 50%_LEVEL"
 
         alignment_status = "MIXED_FLOW" if flow_conflict else "ALIGNED"
-        flow_adj = -4.0 if flow_conflict else 0.0
+        flow_adj = -5.0 if flow_conflict else 0.0
 
         total_score = int(
             round(
@@ -459,9 +455,16 @@ class StrategyEngine:
         )
         tp2_rr = abs(tp2 - entry_mid) / max(risk_dist, 1e-9)
 
+        # Mandatory Gatekeepers: Grab + Shift + Valid Zone
         block_reasons: List[str] = []
+        if not grab_ok:
+            block_reasons.append("No 15M/1H Liquidity Grab")
+        if not shift_ok:
+            block_reasons.append("No 15M Structural Shift")
         if entry_status == "EXTENDED_STOP_RISK":
             block_reasons.append("Price past stop/invalidation level")
+        elif entry_status == "PULLBACK":
+            block_reasons.append("Price outside entry zone (awaiting retest)")
         if risk_pct > self.max_stop_pct:
             block_reasons.append(f"Stop too wide ({risk_pct:.2f}% > {self.max_stop_pct:.2f}%)")
         if tp2_rr < self.min_rr_ratio:
@@ -616,37 +619,34 @@ class StrategyEngine:
                     "message": "❌ تم ملامسة/اختراق وقف الخسارة وإبطال الصفقة.",
                 }
             if tp4 > 0 and cur <= tp4:
+                cand_sl = tp3 if tp3 > 0 else entry
+                new_sl = min(sl, cand_sl) if sl > 0 else cand_sl
                 return {
                     "action": "TP4_REACHED",
-                    "new_stop_loss": min(sl, tp3)
-                    if (sl > 0 and tp3 > 0)
-                    else (tp3 if tp3 > 0 else entry),
+                    "new_stop_loss": new_sl,
                     "message": "🏆 تحقق هدف السيولة الرابع (TP4) بالكامل.",
                 }
             if tp3 > 0 and cur <= tp3:
+                cand_sl = tp2 if tp2 > 0 else entry
+                new_sl = min(sl, cand_sl) if sl > 0 else cand_sl
                 return {
                     "action": "TP3_REACHED",
-                    "new_stop_loss": min(sl, tp2)
-                    if (sl > 0 and tp2 > 0)
-                    else (tp2 if tp2 > 0 else entry),
+                    "new_stop_loss": new_sl,
                     "message": "🏁 تحقق الهدف الثالث (TP3) وتأمين الوقف عند TP2.",
                 }
             if tp2 > 0 and cur <= tp2:
-                trail_sl = (
-                    min(sl, tp1)
-                    if (sl > 0 and tp1 > 0 and sl > entry)
-                    else (tp1 if tp1 > 0 else entry)
-                )
+                cand_sl = tp1 if tp1 > 0 else entry
+                new_sl = min(sl, cand_sl) if sl > 0 else cand_sl
                 return {
                     "action": "TP2_REACHED",
-                    "new_stop_loss": trail_sl,
+                    "new_stop_loss": new_sl,
                     "message": "🥈 تحقق الهدف الثاني (TP2 / 2R) وتأمين الوقف عند TP1.",
                 }
             if tp1 > 0 and cur <= tp1:
-                be_sl = entry if sl <= 0 or sl > entry else sl
+                new_sl = min(sl, entry) if sl > 0 else entry
                 return {
                     "action": "TP1_REACHED",
-                    "new_stop_loss": be_sl,
+                    "new_stop_loss": new_sl,
                     "message": "🥇 تحقق الهدف الأول (TP1) — يُنصح بتأمين جزء من الربح ونقل الوقف إلى الدخول.",
                 }
 
@@ -689,7 +689,7 @@ class StrategyEngine:
                     "details": {
                         "quality": "REJECTED",
                         "regime": "Sideways Market",
-                        "best_candidate": "CRT-1H-15M-GRAB-50",
+                        "best_candidate": "1H-CRT-15M-GRAB-50",
                         "diagnostics": {
                             "LONG": {
                                 "1m": "NO_DATA",
@@ -731,7 +731,16 @@ class StrategyEngine:
             "SHORT", price, atr, regime, crt_1h, exec_15m, btc_bullish
         )
 
-        best = cand_long if cand_long["score"] >= cand_short["score"] else cand_short
+        # Prefer valid candidate with zero block reasons first, then highest score
+        long_valid = len(cand_long["chase_reasons"]) == 0
+        short_valid = len(cand_short["chase_reasons"]) == 0
+        if long_valid and not short_valid:
+            best = cand_long
+        elif short_valid and not long_valid:
+            best = cand_short
+        else:
+            best = cand_long if cand_long["score"] >= cand_short["score"] else cand_short
+
         chosen_dir = best["direction"]
         chosen_score = int(best["score"])
         tier = self._quality_tier(chosen_score)
@@ -751,7 +760,7 @@ class StrategyEngine:
         )
         tf_align = (
             f"1H CRT Range | 15M Grab:{'YES' if best['grab_ok'] else 'NO'} | "
-            f"50% Level:{crt_1h['crt_50']:.6g}"
+            f"Shift:{'YES' if best['shift_ok'] else 'NO'} | 50%:{crt_1h['crt_50']:.6g}"
         )
         liq_desc = (
             f"1H High @ {crt_1h['crt_high']:.6g} | 50% @ {crt_1h['crt_50']:.6g} | 1H Low @ {crt_1h['crt_low']:.6g}"
@@ -769,13 +778,13 @@ class StrategyEngine:
             "LONG": {
                 "1m": f"Regime: {regime} | ADX: {adx:.1f}",
                 "1w": f"1H Low:{crt_1h['crt_low']:.6g} | 50%:{crt_1h['crt_50']:.6g} | 1H High:{crt_1h['crt_high']:.6g}",
-                "1d": f"{vol_label} | CVD Slope:{exec_15m['cvd_slope']:.1f}",
+                "1d": f"{vol_label} | NormCVD:{exec_15m['cvd_slope']:.2f}",
                 "15m": f"GrabLow:{exec_15m['grab_low_15m']} | Shift:{exec_15m['shift_bull_15m']} | LongScore:{cand_long['score']}/100",
             },
             "SHORT": {
                 "1m": f"Regime: {regime} | ADX: {adx:.1f}",
                 "1w": f"1H Low:{crt_1h['crt_low']:.6g} | 50%:{crt_1h['crt_50']:.6g} | 1H High:{crt_1h['crt_high']:.6g}",
-                "1d": f"{vol_label} | CVD Slope:{exec_15m['cvd_slope']:.1f}",
+                "1d": f"{vol_label} | NormCVD:{exec_15m['cvd_slope']:.2f}",
                 "15m": f"GrabHigh:{exec_15m['grab_high_15m']} | Shift:{exec_15m['shift_bear_15m']} | ShortScore:{cand_short['score']}/100",
             },
         }
@@ -797,10 +806,11 @@ class StrategyEngine:
             "ignition_ready": bool(
                 exec_15m.get("vol_spike")
                 and best["grab_ok"]
+                and best["shift_ok"]
                 and len(best["chase_reasons"]) == 0
             ),
             "confirmation_evidence": evidence_str,
-            "best_candidate": f"CRT-1H-15M-GRAB-50-{chosen_dir} ({chosen_score}/100)",
+            "best_candidate": f"1H-CRT-15M-GRAB-50-{chosen_dir} ({chosen_score}/100)",
             "tp4": best["tp4"],
             "final_target": best["final_target"],
             "rr_ratio": f"1 : {best['tp2_rr']:.2f}",
@@ -814,7 +824,7 @@ class StrategyEngine:
 
         if qualified:
             reason_txt = (
-                f"CRT-1H-15M-GRAB-50 {chosen_dir} [{tier}] [{best['entry_status']}/{best['alignment_status']}] in {regime} | "
+                f"1H-CRT-15M-GRAB-50 {chosen_dir} [{tier}] [{best['entry_status']}/{best['alignment_status']}] in {regime} | "
                 f"CRT_1H:{best['breakdown']['CRT_1H']:.0f}/22, Grab_15M:{best['breakdown']['Grab_15M']:.0f}/28, "
                 f"50%_Lvl:{best['breakdown']['Level_50']:.0f}/24, Flow:{best['breakdown']['Flow_Vol']:.0f}/16, "
                 f"BTC:{best['breakdown']['BTC_Context']:.0f}/10"
@@ -840,7 +850,7 @@ class StrategyEngine:
                 "details": details,
             }
             logger.info(
-                "CRT-1H-15M-GRAB-50 ACCEPTED %s score=%s/100 entry=%s align=%s regime=%s rvol=%.2fx rr=%.2f",
+                "1H-CRT-15M-GRAB-50 ACCEPTED %s score=%s/100 entry=%s align=%s regime=%s rvol=%.2fx rr=%.2f",
                 chosen_dir,
                 chosen_score,
                 best["entry_status"],
@@ -862,7 +872,7 @@ class StrategyEngine:
         )
         wait_reason = f"WAIT — NO TRADE ({block_note} | {regime})"
         logger.debug(
-            "CRT-1H-15M-GRAB-50 REJECTED candidate=%s score=%s/100 reason=%s",
+            "1H-CRT-15M-GRAB-50 REJECTED candidate=%s score=%s/100 reason=%s",
             best["direction"],
             chosen_score,
             block_note,
