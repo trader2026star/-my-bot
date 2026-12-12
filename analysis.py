@@ -6,15 +6,14 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("ProfileEngulfingVWAP")
+logger = logging.getLogger("SweepMssFvgEngine")
 
 
 class StrategyEngine:
     """
-    MY EXPERT - PROFILE + ENGULFING + VWAP ENGINE (Crypto Swing)
-    - Market Profile (Rolling Value Area: VAL, POC, VAH)
-    - Engulfing Candle Confirmation + Volume Spike
-    - VWAP + CVD Trend/Flow Alignment
+    MY EXPERT - 4H WICK + 15M SWEEP + MSS/BOS + FVG ENGINE (Crypto Swing)
+    - 4H Wick / Liquidity Zone Context
+    - 15M Liquidity Sweep + MSS/BOS + FVG Entry Zone
     - 4 Ordered Targets (TP1..TP4) with minimum 2:1 R:R
     """
 
@@ -152,199 +151,134 @@ class StrategyEngine:
         except Exception:
             return 0.0
 
-    def _calculate_vwap(self, df: pd.DataFrame, window: int = 42) -> float:
-        try:
-            if df is None or df.empty:
-                return 0.0
-            sub = df.tail(min(len(df), max(int(window or 42), 5)))
-            typical = (
-                sub["high"].astype(float)
-                + sub["low"].astype(float)
-                + sub["close"].astype(float)
-            ) / 3.0
-            vols = sub["volume"].astype(float)
-            tot_vol = float(vols.sum())
-            if tot_vol > 0:
-                return float((typical * vols).sum() / tot_vol)
-            return float(typical.mean())
-        except Exception:
-            return float(df["close"].iloc[-1]) if df is not None and not df.empty else 0.0
+    def _4h_wick_context(self, df_4h: pd.DataFrame) -> Dict[str, Any]:
+        last = df_4h.iloc[-1]
+        prev = df_4h.iloc[-2] if len(df_4h) >= 2 else last
+        o_p, h_p, l_p, c_p = (
+            float(prev["open"]),
+            float(prev["high"]),
+            float(prev["low"]),
+            float(prev["close"]),
+        )
+        lower_wick_low = min(l_p, float(df_4h["low"].tail(8).min()))
+        lower_wick_high = min(o_p, c_p)
+        upper_wick_low = max(o_p, c_p)
+        upper_wick_high = max(h_p, float(df_4h["high"].tail(8).max()))
 
-    def _calculate_market_profile(
-        self, df: pd.DataFrame, lookback: int = 60, bins: int = 24
-    ) -> Dict[str, Any]:
-        sub = df.tail(min(len(df), max(lookback, 10)))
-        low_min = float(sub["low"].min())
-        high_max = float(sub["high"].max())
-        last_c = float(sub["close"].iloc[-1])
-
-        if high_max <= low_min:
-            return {
-                "val": round(last_c * 0.985, 8),
-                "poc": round(last_c, 8),
-                "vah": round(last_c * 1.015, 8),
-                "high_max": round(last_c * 1.03, 8),
-                "low_min": round(last_c * 0.97, 8),
-            }
-
-        edges = np.linspace(low_min, high_max, bins + 1)
-        vol_profile = np.zeros(bins, dtype=float)
-
-        for _, row in sub.iterrows():
-            lo = float(row["low"])
-            hi = float(row["high"])
-            vol = float(row["volume"])
-            if vol <= 0.0:
-                vol = 1.0
-            if hi <= lo:
-                idx = min(max(int(np.searchsorted(edges, lo, side="right")) - 1, 0), bins - 1)
-                vol_profile[idx] += vol
-                continue
-            overlap_mask = (edges[:-1] < hi) & (edges[1:] > lo)
-            overlap_lens = np.maximum(
-                0.0,
-                np.minimum(edges[1:], hi) - np.maximum(edges[:-1], lo),
-            )
-            total_ov = float(np.sum(overlap_lens))
-            if total_ov > 0:
-                vol_profile += vol * (overlap_lens / total_ov)
-            else:
-                idx = min(max(int(np.searchsorted(edges, float(row["close"]), side="right")) - 1, 0), bins - 1)
-                vol_profile[idx] += vol
-
-        poc_idx = int(np.argmax(vol_profile))
-        poc_price = float((edges[poc_idx] + edges[poc_idx + 1]) / 2.0)
-
-        total_vp = float(np.sum(vol_profile))
-        target_vp = total_vp * 0.70
-        acc_vol = float(vol_profile[poc_idx])
-        lo_idx = poc_idx
-        hi_idx = poc_idx
-
-        while acc_vol < target_vp and (lo_idx > 0 or hi_idx < bins - 1):
-            can_lo = lo_idx > 0
-            can_hi = hi_idx < bins - 1
-            next_lo_vol = float(vol_profile[lo_idx - 1]) if can_lo else -1.0
-            next_hi_vol = float(vol_profile[hi_idx + 1]) if can_hi else -1.0
-
-            if next_lo_vol >= next_hi_vol and can_lo:
-                lo_idx -= 1
-                acc_vol += next_lo_vol
-            elif can_hi:
-                hi_idx += 1
-                acc_vol += next_hi_vol
-            elif can_lo:
-                lo_idx -= 1
-                acc_vol += next_lo_vol
-            else:
-                break
-
-        val_price = float(edges[lo_idx])
-        vah_price = float(edges[hi_idx + 1])
+        bsl_ref = max(
+            float(df_4h["high"].tail(20).max()),
+            float(last["high"]),
+        )
+        ssl_ref = min(
+            float(df_4h["low"].tail(20).min()),
+            float(last["low"]),
+        )
 
         return {
-            "val": round(max(val_price, 1e-9), 8),
-            "poc": round(max(poc_price, 1e-9), 8),
-            "vah": round(max(vah_price, 1e-9), 8),
-            "high_max": round(high_max, 8),
-            "low_min": round(low_min, 8),
+            "lower_wick_zone": (
+                min(lower_wick_low, lower_wick_high),
+                max(lower_wick_low, lower_wick_high),
+            ),
+            "upper_wick_zone": (
+                min(upper_wick_low, upper_wick_high),
+                max(upper_wick_low, upper_wick_high),
+            ),
+            "bsl_ref": round(bsl_ref, 8),
+            "ssl_ref": round(ssl_ref, 8),
         }
 
-    def _detect_engulfing_and_volume(self, df: pd.DataFrame) -> Dict[str, Any]:
-        n = len(df)
-        opens = df["open"].astype(float)
-        highs = df["high"].astype(float)
-        lows = df["low"].astype(float)
-        closes = df["close"].astype(float)
-        vols = df["volume"].astype(float)
+    def _analyze_15m_sweep_mss_fvg(
+        self,
+        df_15m: Optional[pd.DataFrame],
+        df_4h: pd.DataFrame,
+        atr_4h: float,
+    ) -> Dict[str, Any]:
+        src = df_15m if (df_15m is not None and len(df_15m) >= 10) else df_4h
+        n = len(src)
+        opens = src["open"].astype(float).values
+        highs = src["high"].astype(float).values
+        lows = src["low"].astype(float).values
+        closes = src["close"].astype(float).values
+        vols = src["volume"].astype(float).values
+
+        atr_s = self._calculate_atr(src, 14)
+        atr_exec = float(atr_s.iloc[-1]) if not atr_s.empty else max(atr_4h * 0.25, 1e-8)
 
         win = min(20, max(1, n - 1))
-        prev_vols = vols.iloc[-(win + 1) : -1] if n > win else vols.iloc[:-1]
-        avg_vol_20 = (
-            float(prev_vols.mean())
-            if len(prev_vols) > 0 and float(prev_vols.mean()) > 0
-            else max(float(vols.iloc[-1]), 1.0)
+        prev_vols = vols[-(win + 1) : -1] if n > win else vols[:-1]
+        avg_vol = (
+            float(np.mean(prev_vols))
+            if len(prev_vols) > 0 and float(np.mean(prev_vols)) > 0
+            else max(float(vols[-1]), 1.0)
         )
-        last_vol = float(vols.iloc[-1])
-        rvol = last_vol / max(avg_vol_20, 1e-9)
-        vol_spike = rvol >= 1.35
+        rvol = float(vols[-1]) / max(avg_vol, 1e-9)
 
-        bull_engulf = False
-        bear_engulf = False
+        recent_lows = lows[max(0, n - 18) : max(1, n - 1)]
+        recent_highs = highs[max(0, n - 18) : max(1, n - 1)]
+        swing_low = float(np.min(recent_lows)) if len(recent_lows) > 0 else float(lows[-1])
+        swing_high = float(np.max(recent_highs)) if len(recent_highs) > 0 else float(highs[-1])
 
-        if n >= 2:
-            o1, c1 = float(opens.iloc[-2]), float(closes.iloc[-2])
-            o2, c2 = float(opens.iloc[-1]), float(closes.iloc[-1])
-            body1 = abs(c1 - o1)
-            body2 = abs(c2 - o2)
-
-            if c1 < o1 and c2 > o2:
-                if c2 >= max(o1, c1) and o2 <= min(o1, c1) * 1.002 and body2 >= body1 * 0.9:
-                    bull_engulf = True
-            if c1 > o1 and c2 < o2:
-                if c2 <= min(o1, c1) and o2 >= max(o1, c1) * 0.998 and body2 >= body1 * 0.9:
-                    bear_engulf = True
-
-        clv = ((closes - lows) - (highs - closes)) / (highs - lows).replace(0.0, np.nan)
-        fallback_clv = pd.Series(
-            np.where(closes > opens, 0.6, np.where(closes < opens, -0.6, 0.0)),
-            index=df.index,
-            dtype=float,
+        sweep_bull = bool(
+            float(np.min(lows[max(0, n - 6) :])) < swing_low
+            and float(closes[-1]) >= swing_low * 0.998
         )
-        cvd = (vols * clv.fillna(fallback_clv).fillna(0.0)).cumsum()
-        cvd_slope = float(cvd.iloc[-1] - cvd.iloc[-min(5, n)]) if n >= 2 else 0.0
-        price_slope = float(closes.iloc[-1] - closes.iloc[-min(5, n)]) if n >= 2 else 0.0
-
-        last_green = float(closes.iloc[-1]) > float(opens.iloc[-1])
-        last_red = float(closes.iloc[-1]) < float(opens.iloc[-1])
-
-        if rvol >= 2.0:
-            vol_label = f"RVOL {rvol:.2f}x (Spike)"
-        elif rvol >= 0.85:
-            vol_label = f"RVOL {rvol:.2f}x (Confirmed)"
-        else:
-            vol_label = f"RVOL {rvol:.2f}x (Low)"
-
-        flow_phase = (
-            "BULL ENGULF + CVD UP"
-            if (bull_engulf and cvd_slope > 0)
-            else (
-                "BEAR ENGULF + CVD DOWN"
-                if (bear_engulf and cvd_slope < 0)
-                else ("CVD RISING" if cvd_slope > 0 else "CVD FALLING")
-            )
+        sweep_bear = bool(
+            float(np.max(highs[max(0, n - 6) :])) > swing_high
+            and float(closes[-1]) <= swing_high * 1.002
         )
+
+        prev_sh = float(np.max(highs[max(0, n - 10) : max(1, n - 2)])) if n >= 3 else swing_high
+        prev_sl = float(np.min(lows[max(0, n - 10) : max(1, n - 2)])) if n >= 3 else swing_low
+
+        mss_bull = bool(float(closes[-1]) > prev_sh)
+        mss_bear = bool(float(closes[-1]) < prev_sl)
+
+        bull_fvgs: List[Tuple[float, float]] = []
+        bear_fvgs: List[Tuple[float, float]] = []
+        for i in range(max(1, n - 15), n - 1):
+            if lows[i + 1] > highs[i - 1] and closes[i] > opens[i]:
+                g_lo, g_hi = float(highs[i - 1]), float(lows[i + 1])
+                if g_hi > g_lo and (g_hi - g_lo) >= atr_exec * 0.05:
+                    bull_fvgs.append((g_lo, g_hi))
+            if highs[i + 1] < lows[i - 1] and closes[i] < opens[i]:
+                g_lo, g_hi = float(highs[i + 1]), float(lows[i - 1])
+                if g_hi > g_lo and (g_hi - g_lo) >= atr_exec * 0.05:
+                    bear_fvgs.append((g_lo, g_hi))
+
+        last_c = float(closes[-1])
+        bull_fvg = (
+            min(bull_fvgs, key=lambda z: abs(((z[0] + z[1]) / 2.0) - last_c))
+            if bull_fvgs
+            else None
+        )
+        bear_fvg = (
+            min(bear_fvgs, key=lambda z: abs(((z[0] + z[1]) / 2.0) - last_c))
+            if bear_fvgs
+            else None
+        )
+
+        clv = ((pd.Series(closes) - pd.Series(lows)) - (pd.Series(highs) - pd.Series(closes))) / (
+            pd.Series(highs) - pd.Series(lows)
+        ).replace(0.0, np.nan)
+        cvd = (pd.Series(vols) * clv.fillna(0.0)).cumsum()
+        cvd_slope = float(cvd.iloc[-1] - cvd.iloc[-min(5, len(cvd))]) if len(cvd) >= 2 else 0.0
 
         return {
-            "rvol": round(float(rvol), 2),
-            "vol_spike": vol_spike,
-            "bull_engulf": bull_engulf,
-            "bear_engulf": bear_engulf,
+            "rvol": round(rvol, 2),
+            "vol_spike": rvol >= 1.30,
+            "swing_low": swing_low,
+            "swing_high": swing_high,
+            "sweep_bull": sweep_bull,
+            "sweep_bear": sweep_bear,
+            "mss_bull": mss_bull,
+            "mss_bear": mss_bear,
+            "bull_fvg": bull_fvg,
+            "bear_fvg": bear_fvg,
             "cvd_slope": cvd_slope,
-            "cvd_bull_aligned": cvd_slope > 0 and (price_slope >= 0 or last_green),
-            "cvd_bear_aligned": cvd_slope < 0 and (price_slope <= 0 or last_red),
-            "real_buy_pressure": bool(cvd_slope > 0 or last_green or rvol >= 0.9),
-            "real_sell_pressure": bool(cvd_slope < 0 or last_red or rvol >= 0.9),
-            "weak_bull_pump": bool(price_slope > 0 and rvol < 0.70),
-            "vol_label": vol_label,
-            "flow_phase": flow_phase,
+            "atr_exec": atr_exec,
         }
 
-    def _trend_bias(self, df: Optional[pd.DataFrame], vwap_val: float) -> str:
-        if df is None or len(df) < 5:
-            return "NEUTRAL"
-        c = float(df["close"].iloc[-1])
-        ema21 = float(self.calculate_ema(df["close"], min(21, len(df))).iloc[-1])
-        ema50 = float(self.calculate_ema(df["close"], min(50, len(df))).iloc[-1])
-        if c > ema21 and ema21 >= ema50 * 0.992 and (vwap_val <= 0 or c >= vwap_val * 0.992):
-            return "BULL"
-        if c < ema21 and ema21 <= ema50 * 1.008 and (vwap_val <= 0 or c <= vwap_val * 1.008):
-            return "BEAR"
-        return "NEUTRAL"
-
-    def _classify_regime(
-        self, df_4h: pd.DataFrame, adx: float, atr: float, vwap_4h: float
-    ) -> str:
+    def _classify_regime(self, df_4h: pd.DataFrame, adx: float, atr: float) -> str:
         closes = df_4h["close"].astype(float)
         last_c = float(closes.iloc[-1])
         atr_pct = (atr / max(last_c, 1e-9)) * 100.0
@@ -354,9 +288,9 @@ class StrategyEngine:
             return "High Volatility"
         if atr_pct <= 1.0:
             return "Low Volatility"
-        if adx >= 22.0 and last_c > ema50 and last_c >= vwap_4h * 0.99:
+        if adx >= 22.0 and last_c > ema50:
             return "Strong Bullish Trend"
-        if adx >= 22.0 and last_c < ema50 and last_c <= vwap_4h * 1.01:
+        if adx >= 22.0 and last_c < ema50:
             return "Strong Bearish Trend"
         return "Sideways Market"
 
@@ -435,145 +369,113 @@ class StrategyEngine:
         price: float,
         atr: float,
         regime: str,
-        d_bias: str,
-        h4_bias: str,
-        vwap_4h: float,
-        vp: Dict[str, Any],
-        eng_vol: Dict[str, Any],
+        wick_ctx: Dict[str, Any],
+        exec_15m: Dict[str, Any],
         btc_bullish: Optional[bool],
     ) -> Dict[str, Any]:
         is_long = direction == "LONG"
-        val_p = float(vp["val"])
-        poc_p = float(vp["poc"])
-        vah_p = float(vp["vah"])
-        hi_max = float(vp["high_max"])
-        lo_min = float(vp["low_min"])
+        rvol = float(exec_15m.get("rvol") or 1.0)
+        cvd_slope = float(exec_15m.get("cvd_slope") or 0.0)
+        atr_exec = float(exec_15m.get("atr_exec") or atr * 0.25)
 
         if is_long:
-            trend_ok = h4_bias in ("BULL", "NEUTRAL") or d_bias == "BULL"
-            p_trend = (
-                22.0
-                if (d_bias == "BULL" and h4_bias == "BULL")
-                else (17.0 if trend_ok else 8.0)
-            )
+            sweep_ok = bool(exec_15m.get("sweep_bull"))
+            mss_ok = bool(exec_15m.get("mss_bull"))
+            fvg = exec_15m.get("bull_fvg")
+            wick_z = wick_ctx["lower_wick_zone"]
 
-            near_val_or_poc = (
-                abs(price - val_p) / max(price, 1e-9) <= 0.035
-                or abs(price - poc_p) / max(price, 1e-9) <= 0.035
-                or price <= poc_p
+            p_wick = 24.0 if (wick_z[0] * 0.97 <= price <= wick_z[1] * 1.04) else 16.0
+            p_sweep = 26.0 if sweep_ok else 12.0
+            p_mss = 24.0 if (mss_ok and fvg) else (19.0 if (mss_ok or fvg) else 10.0)
+            p_flow = (
+                16.0
+                if (cvd_slope >= 0 and rvol >= 0.85)
+                else (12.0 if (cvd_slope >= 0 or rvol >= 0.85) else 7.0)
             )
-            p_profile = (
-                22.0
-                if (near_val_or_poc and price >= val_p * 0.97)
-                else (16.0 if near_val_or_poc else 10.0)
-            )
+            p_btc = 10.0 if btc_bullish is not False else 5.0
 
-            eng_ok = bool(eng_vol.get("bull_engulf"))
-            spike_ok = bool(eng_vol.get("vol_spike"))
-            p_eng = (
-                22.0
-                if (eng_ok and spike_ok)
-                else (17.0 if (eng_ok or spike_ok) else 10.0)
-            )
-
-            above_vwap = price >= vwap_4h * 0.992
-            cvd_ok = bool(eng_vol.get("cvd_bull_aligned") or eng_vol.get("real_buy_pressure"))
-            p_vwap = (
-                22.0
-                if (above_vwap and cvd_ok)
-                else (17.0 if (above_vwap or cvd_ok) else 9.0)
-            )
-
-            btc_ok = btc_bullish is not False
-            p_btc = 12.0 if btc_ok else 6.0
-
-            zone_low = min(val_p, poc_p) if abs(price - val_p) <= abs(price - poc_p) else min(poc_p, price)
-            zone_high = max(val_p, poc_p) if abs(price - val_p) <= abs(price - poc_p) else max(poc_p, price)
-            entry_low = max(min(zone_low, price * 0.996), price * 0.975)
-            entry_high = min(max(zone_high, price * 0.999), price * 1.005)
-            if entry_high <= entry_low:
-                entry_low = price * 0.995
+            if fvg and float(fvg[1]) > float(fvg[0]) > 0:
+                entry_low = max(float(fvg[0]), price * 0.975)
+                entry_high = min(max(float(fvg[1]), price * 0.999), price * 1.005)
+                if entry_high <= entry_low:
+                    entry_low, entry_high = price * 0.995, price
+                zone_src = "4H_WICK + 15M_SWEEP + MSS/BOS + FVG"
+            else:
+                buf = max(atr_exec * 1.2, price * 0.004)
+                entry_low = price - buf
                 entry_high = price
+                zone_src = "4H_WICK + 15M_SWEEP + MSS/BOS"
+
             entry_mid = (entry_low + entry_high) / 2.0
             stop_loss = min(
-                entry_low - atr * 0.95,
-                min(val_p, lo_min) - atr * 0.35,
+                entry_low - max(atr_exec * 1.5, atr * 0.35),
+                min(float(exec_15m.get("swing_low") or entry_low), wick_z[0]) - atr * 0.25,
             )
             stop_loss = min(stop_loss, entry_mid * 0.990)
 
-            raw_cands = [poc_p, vah_p, hi_max, entry_mid * 1.08, entry_mid * 1.16]
-            zone_src = "MP_VAL_POC + BULL_ENGULF + VWAP"
-        else:
-            trend_ok = h4_bias in ("BEAR", "NEUTRAL") or d_bias == "BEAR"
-            p_trend = (
-                22.0
-                if (d_bias == "BEAR" and h4_bias == "BEAR")
-                else (17.0 if trend_ok else 8.0)
-            )
-
-            near_vah_or_poc = (
-                abs(price - vah_p) / max(price, 1e-9) <= 0.035
-                or abs(price - poc_p) / max(price, 1e-9) <= 0.035
-                or price >= poc_p
-            )
-            p_profile = (
-                22.0
-                if (near_vah_or_poc and price <= vah_p * 1.03)
-                else (16.0 if near_vah_or_poc else 10.0)
-            )
-
-            eng_ok = bool(eng_vol.get("bear_engulf"))
-            spike_ok = bool(eng_vol.get("vol_spike"))
-            p_eng = (
-                22.0
-                if (eng_ok and spike_ok)
-                else (17.0 if (eng_ok or spike_ok) else 10.0)
-            )
-
-            below_vwap = price <= vwap_4h * 1.008
-            cvd_ok = bool(eng_vol.get("cvd_bear_aligned") or eng_vol.get("real_sell_pressure"))
-            p_vwap = (
-                22.0
-                if (below_vwap and cvd_ok)
-                else (17.0 if (below_vwap or cvd_ok) else 9.0)
-            )
-
-            btc_ok = btc_bullish is False
-            p_btc = 12.0 if btc_ok else 7.0
-
-            zone_low = min(vah_p, poc_p) if abs(price - vah_p) <= abs(price - poc_p) else min(poc_p, price)
-            zone_high = max(vah_p, poc_p) if abs(price - vah_p) <= abs(price - poc_p) else max(poc_p, price)
-            entry_low = max(min(zone_low, price * 1.001), price * 0.995)
-            entry_high = min(max(zone_high, price * 1.004), price * 1.025)
-            if entry_high <= entry_low:
-                entry_low = price
-                entry_high = price * 1.005
-            entry_mid = (entry_low + entry_high) / 2.0
-            stop_loss = max(
-                entry_high + atr * 0.95,
-                max(vah_p, hi_max) + atr * 0.35,
-            )
-            stop_loss = max(stop_loss, entry_mid * 1.010)
-
-            raw_cands = [poc_p, val_p, lo_min, entry_mid * 0.92, entry_mid * 0.84]
-            zone_src = "MP_VAH_POC + BEAR_ENGULF + VWAP"
-
-        if is_long:
             if price <= stop_loss:
                 entry_status = "EXTENDED_STOP_RISK"
             elif entry_low * 0.985 <= price <= entry_high * 1.015:
                 entry_status = "IN_ZONE"
             else:
                 entry_status = "PULLBACK"
-            flow_conflict = bool(eng_vol.get("cvd_slope", 0.0) < 0 and eng_vol.get("rvol", 0.0) >= 0.85)
+
+            flow_conflict = bool(cvd_slope < 0 and rvol >= 0.85)
+            raw_cands = [
+                wick_ctx["bsl_ref"],
+                entry_mid * 1.07,
+                entry_mid * 1.15,
+                entry_mid * 1.25,
+            ]
         else:
+            sweep_ok = bool(exec_15m.get("sweep_bear"))
+            mss_ok = bool(exec_15m.get("mss_bear"))
+            fvg = exec_15m.get("bear_fvg")
+            wick_z = wick_ctx["upper_wick_zone"]
+
+            p_wick = 24.0 if (wick_z[0] * 0.96 <= price <= wick_z[1] * 1.03) else 16.0
+            p_sweep = 26.0 if sweep_ok else 12.0
+            p_mss = 24.0 if (mss_ok and fvg) else (19.0 if (mss_ok or fvg) else 10.0)
+            p_flow = (
+                16.0
+                if (cvd_slope <= 0 and rvol >= 0.85)
+                else (12.0 if (cvd_slope <= 0 or rvol >= 0.85) else 7.0)
+            )
+            p_btc = 10.0 if btc_bullish is False else 6.0
+
+            if fvg and float(fvg[1]) > float(fvg[0]) > 0:
+                entry_low = max(min(float(fvg[0]), price * 1.001), price * 0.995)
+                entry_high = min(float(fvg[1]), price * 1.025)
+                if entry_high <= entry_low:
+                    entry_low, entry_high = price, price * 1.005
+                zone_src = "4H_WICK + 15M_SWEEP + MSS/BOS + FVG"
+            else:
+                buf = max(atr_exec * 1.2, price * 0.004)
+                entry_low = price
+                entry_high = price + buf
+                zone_src = "4H_WICK + 15M_SWEEP + MSS/BOS"
+
+            entry_mid = (entry_low + entry_high) / 2.0
+            stop_loss = max(
+                entry_high + max(atr_exec * 1.5, atr * 0.35),
+                max(float(exec_15m.get("swing_high") or entry_high), wick_z[1]) + atr * 0.25,
+            )
+            stop_loss = max(stop_loss, entry_mid * 1.010)
+
             if price >= stop_loss:
                 entry_status = "EXTENDED_STOP_RISK"
             elif entry_low * 0.985 <= price <= entry_high * 1.015:
                 entry_status = "IN_ZONE"
             else:
                 entry_status = "PULLBACK"
-            flow_conflict = bool(eng_vol.get("cvd_slope", 0.0) > 0 and eng_vol.get("rvol", 0.0) >= 0.85)
+
+            flow_conflict = bool(cvd_slope > 0 and rvol >= 0.85)
+            raw_cands = [
+                wick_ctx["ssl_ref"],
+                entry_mid * 0.93,
+                entry_mid * 0.85,
+                entry_mid * 0.75,
+            ]
 
         alignment_status = "MIXED_FLOW" if flow_conflict else "ALIGNED"
         flow_adj = -4.0 if flow_conflict else 0.0
@@ -581,7 +483,7 @@ class StrategyEngine:
         total_score = int(
             round(
                 min(
-                    max(p_trend + p_profile + p_eng + p_vwap + p_btc + flow_adj, 0.0),
+                    max(p_wick + p_sweep + p_mss + p_flow + p_btc + flow_adj, 0.0),
                     100.0,
                 )
             )
@@ -598,12 +500,8 @@ class StrategyEngine:
         tp2_rr = abs(tp2 - entry_mid) / max(risk_dist, 1e-9)
 
         block_reasons: List[str] = []
-        if not trend_ok:
-            block_reasons.append("1D/4H trend misaligned")
         if entry_status == "EXTENDED_STOP_RISK":
             block_reasons.append("Price past stop/invalidation level")
-        if is_long and eng_vol.get("weak_bull_pump"):
-            block_reasons.append("Weak volume on bullish move")
         if risk_pct > self.max_stop_pct:
             block_reasons.append(f"Stop too wide ({risk_pct:.2f}% > {self.max_stop_pct:.2f}%)")
         if tp2_rr < self.min_rr_ratio:
@@ -628,14 +526,15 @@ class StrategyEngine:
             "tp2_rr": round(tp2_rr, 2),
             "risk_pct": round(risk_pct, 2),
             "zone_source": zone_src,
-            "engulf_ok": eng_ok,
-            "cvd_ok": cvd_ok,
+            "sweep_ok": sweep_ok,
+            "mss_ok": mss_ok,
+            "flow_ok": not flow_conflict,
             "chase_reasons": block_reasons,
             "breakdown": {
-                "Trend": p_trend,
-                "MarketProfile": p_profile,
-                "Engulfing_Vol": p_eng,
-                "VWAP_CVD": p_vwap,
+                "Wick_4H": p_wick,
+                "Sweep_15M": p_sweep,
+                "MSS_BOS_FVG": p_mss,
+                "Flow_Vol": p_flow,
                 "BTC_Context": p_btc,
             },
         }
@@ -728,7 +627,7 @@ class StrategyEngine:
                 return {
                     "action": "TP4_REACHED",
                     "new_stop_loss": max(sl, tp3 if tp3 > 0 else entry),
-                    "message": "🏆 تحقق الهدف الرابع (TP4) بالكامل.",
+                    "message": "🏆 تحقق هدف السيولة الرابع (TP4) بالكامل.",
                 }
             if tp3 > 0 and cur >= tp3:
                 return {
@@ -761,7 +660,7 @@ class StrategyEngine:
                     "new_stop_loss": min(sl, tp3)
                     if (sl > 0 and tp3 > 0)
                     else (tp3 if tp3 > 0 else entry),
-                    "message": "🏆 تحقق الهدف الرابع (TP4) بالكامل.",
+                    "message": "🏆 تحقق هدف السيولة الرابع (TP4) بالكامل.",
                 }
             if tp3 > 0 and cur <= tp3:
                 return {
@@ -803,13 +702,14 @@ class StrategyEngine:
         btc_closes: Optional[List[float]] = None,
     ) -> Tuple[str, float, Dict[str, Any]]:
         df_4h_raw = self.prepare_dataframe(ohlcv_4h)
+        df_15m_raw = self.prepare_dataframe(ohlcv_15m)
         df_d_raw = self.prepare_dataframe(ohlcv_daily)
 
         df_4h = self._closed_df(df_4h_raw)
         if len(df_4h) < 8 and len(df_d_raw) >= 8:
             df_4h = self._closed_df(df_d_raw)
 
-        df_d = self._closed_df(df_d_raw) if len(df_d_raw) >= 6 else None
+        df_15m = self._closed_df(df_15m_raw) if len(df_15m_raw) >= 10 else None
 
         if len(df_4h) < 5:
             price = (
@@ -825,7 +725,7 @@ class StrategyEngine:
                     "details": {
                         "quality": "REJECTED",
                         "regime": "Sideways Market",
-                        "best_candidate": "MP-ENGULF-VWAP",
+                        "best_candidate": "4H-15M-SWEEP-MSS-FVG",
                         "diagnostics": {
                             "LONG": {
                                 "1m": "NO_DATA",
@@ -852,20 +752,15 @@ class StrategyEngine:
             else max(price * 0.015, 1e-8)
         )
         adx = self._calculate_adx(df_4h, 14)
-        vwap_4h = self._calculate_vwap(df_4h, window=42)
-        vwap_d = self._calculate_vwap(df_d, window=30) if df_d is not None else vwap_4h
-
-        d_bias = self._trend_bias(df_d if df_d is not None else df_4h, vwap_d)
-        h4_bias = self._trend_bias(df_4h, vwap_4h)
-        vp = self._calculate_market_profile(df_4h, lookback=60, bins=24)
-        eng_vol = self._detect_engulfing_and_volume(df_4h)
-        regime = self._classify_regime(df_4h, adx, atr, vwap_4h)
+        regime = self._classify_regime(df_4h, adx, atr)
+        wick_ctx = self._4h_wick_context(df_4h)
+        exec_15m = self._analyze_15m_sweep_mss_fvg(df_15m, df_4h, atr)
 
         cand_long = self._evaluate_direction(
-            "LONG", price, atr, regime, d_bias, h4_bias, vwap_4h, vp, eng_vol, btc_bullish
+            "LONG", price, atr, regime, wick_ctx, exec_15m, btc_bullish
         )
         cand_short = self._evaluate_direction(
-            "SHORT", price, atr, regime, d_bias, h4_bias, vwap_4h, vp, eng_vol, btc_bullish
+            "SHORT", price, atr, regime, wick_ctx, exec_15m, btc_bullish
         )
 
         best = cand_long if cand_long["score"] >= cand_short["score"] else cand_short
@@ -880,9 +775,18 @@ class StrategyEngine:
             and len(best["chase_reasons"]) == 0
         )
 
-        tf_align = f"1D:{d_bias} | 4H:{h4_bias} | VWAP:{vwap_4h:.6g}"
+        rvol_val = float(exec_15m.get("rvol") or 1.0)
+        vol_label = (
+            f"RVOL {rvol_val:.2f}x (Spike)"
+            if rvol_val >= 2.0
+            else (f"RVOL {rvol_val:.2f}x (Confirmed)" if rvol_val >= 0.85 else f"RVOL {rvol_val:.2f}x (Low)")
+        )
+        tf_align = (
+            f"4H Wick Zone | 15M Sweep:{'YES' if best['sweep_ok'] else 'NO'} | "
+            f"MSS/BOS:{'YES' if best['mss_ok'] else 'NO'}"
+        )
         liq_desc = (
-            f"VAH @ {vp['vah']:.6g} | POC @ {vp['poc']:.6g} | VAL @ {vp['val']:.6g}"
+            f"BSL @ {wick_ctx['bsl_ref']:.6g} | SSL @ {wick_ctx['ssl_ref']:.6g}"
         )
         risk_rm = self.calculate_risk_management(
             entry_price=best["entry_price"],
@@ -891,21 +795,20 @@ class StrategyEngine:
             regime=regime,
         )
 
-        evidence_parts = [best["zone_source"], eng_vol["flow_phase"], eng_vol["vol_label"]]
-        evidence_str = " + ".join(evidence_parts)
+        evidence_str = f"{best['zone_source']} + {vol_label}"
 
         diagnostics = {
             "LONG": {
-                "1m": f"Regime: {regime} | ADX: {adx:.1f} | VWAP: {vwap_4h:.6g}",
-                "1w": f"1D:{d_bias} | 4H:{h4_bias} | POC:{vp['poc']:.6g}",
-                "1d": f"{eng_vol['vol_label']} | {eng_vol['flow_phase']}",
-                "15m": f"VAL:{vp['val']:.6g} / VAH:{vp['vah']:.6g} | LongScore:{cand_long['score']}/100",
+                "1m": f"Regime: {regime} | ADX: {adx:.1f}",
+                "1w": f"4H WickLow:{wick_ctx['lower_wick_zone'][0]:.6g} | BSL:{wick_ctx['bsl_ref']:.6g}",
+                "1d": f"{vol_label} | CVD Slope:{exec_15m['cvd_slope']:.1f}",
+                "15m": f"Sweep:{exec_15m['sweep_bull']} | MSS:{exec_15m['mss_bull']} | LongScore:{cand_long['score']}/100",
             },
             "SHORT": {
-                "1m": f"Regime: {regime} | ADX: {adx:.1f} | VWAP: {vwap_4h:.6g}",
-                "1w": f"1D:{d_bias} | 4H:{h4_bias} | POC:{vp['poc']:.6g}",
-                "1d": f"{eng_vol['vol_label']} | {eng_vol['flow_phase']}",
-                "15m": f"VAL:{vp['val']:.6g} / VAH:{vp['vah']:.6g} | ShortScore:{cand_short['score']}/100",
+                "1m": f"Regime: {regime} | ADX: {adx:.1f}",
+                "1w": f"4H WickHigh:{wick_ctx['upper_wick_zone'][1]:.6g} | SSL:{wick_ctx['ssl_ref']:.6g}",
+                "1d": f"{vol_label} | CVD Slope:{exec_15m['cvd_slope']:.1f}",
+                "15m": f"Sweep:{exec_15m['sweep_bear']} | MSS:{exec_15m['mss_bear']} | ShortScore:{cand_short['score']}/100",
             },
         }
 
@@ -915,26 +818,26 @@ class StrategyEngine:
             "alignment_status": best["alignment_status"],
             "tf_alignment": tf_align,
             "regime": regime,
-            "volume_label": eng_vol["vol_label"],
+            "volume_label": vol_label,
             "liquidity_zone_desc": liq_desc,
             "suggested_leverage": risk_rm["suggested_leverage"],
             "effective_risk_budget_pct": risk_rm["effective_risk_budget_pct"],
             "position_size_units": risk_rm["position_size_units"],
             "risk_pct": best["risk_pct"],
-            "rvol": eng_vol["rvol"],
-            "obv_aligned": best["cvd_ok"],
+            "rvol": rvol_val,
+            "obv_aligned": best["flow_ok"],
             "ignition_ready": bool(
-                eng_vol["vol_spike"]
-                and best["engulf_ok"]
+                exec_15m.get("vol_spike")
+                and best["sweep_ok"]
                 and len(best["chase_reasons"]) == 0
             ),
             "confirmation_evidence": evidence_str,
-            "best_candidate": f"MP-ENGULF-VWAP-{chosen_dir} ({chosen_score}/100)",
+            "best_candidate": f"4H-15M-SWEEP-MSS-FVG-{chosen_dir} ({chosen_score}/100)",
             "tp4": best["tp4"],
             "final_target": best["final_target"],
             "rr_ratio": f"1 : {best['tp2_rr']:.2f}",
             "invalidation_level": best["stop_loss"],
-            "time_window": "Swing (1-7 أيام — أو إلغاء فوري عند تغير الهيكل)",
+            "time_window": "Swing (1-7 أيام — أو إلغاء فوري عند كسر مستوى الإبطال)",
             "score_breakdown": best["breakdown"],
             "news_filter": self.news_filter_status,
             "oi_status": self.oi_status,
@@ -943,10 +846,10 @@ class StrategyEngine:
 
         if qualified:
             reason_txt = (
-                f"MP-ENGULF-VWAP {chosen_dir} [{tier}] [{best['entry_status']}/{best['alignment_status']}] in {regime} | "
-                f"Trend:{best['breakdown']['Trend']:.0f}/22, MP:{best['breakdown']['MarketProfile']:.0f}/22, "
-                f"Engulf/Vol:{best['breakdown']['Engulfing_Vol']:.0f}/22, VWAP/CVD:{best['breakdown']['VWAP_CVD']:.0f}/22, "
-                f"BTC:{best['breakdown']['BTC_Context']:.0f}/12"
+                f"4H-15M-SWEEP-MSS-FVG {chosen_dir} [{tier}] [{best['entry_status']}/{best['alignment_status']}] in {regime} | "
+                f"4H_Wick:{best['breakdown']['Wick_4H']:.0f}/24, 15M_Sweep:{best['breakdown']['Sweep_15M']:.0f}/26, "
+                f"MSS/FVG:{best['breakdown']['MSS_BOS_FVG']:.0f}/24, Flow:{best['breakdown']['Flow_Vol']:.0f}/16, "
+                f"BTC:{best['breakdown']['BTC_Context']:.0f}/10"
             )
             signal_payload: Dict[str, Any] = {
                 "signal_id": uuid.uuid4().hex[:16],
@@ -963,19 +866,19 @@ class StrategyEngine:
                 "final_target": best["final_target"],
                 "rr_ratio": f"1 : {best['tp2_rr']:.2f}",
                 "invalidation_level": best["stop_loss"],
-                "signal_expiry": "Swing (1-7 أيام — أو إلغاء فوري عند تغير الهيكل)",
+                "signal_expiry": "Swing (1-7 أيام — أو إلغاء فوري عند كسر مستوى الإبطال)",
                 "zone_source": best["zone_source"],
                 "reason": reason_txt,
                 "details": details,
             }
             logger.info(
-                "MP-ENGULF-VWAP ACCEPTED %s score=%s/100 entry=%s align=%s regime=%s rvol=%.2fx rr=%.2f",
+                "4H-15M-SWEEP-MSS-FVG ACCEPTED %s score=%s/100 entry=%s align=%s regime=%s rvol=%.2fx rr=%.2f",
                 chosen_dir,
                 chosen_score,
                 best["entry_status"],
                 best["alignment_status"],
                 regime,
-                eng_vol["rvol"],
+                rvol_val,
                 best["tp2_rr"],
             )
             return chosen_dir, price, signal_payload
@@ -991,7 +894,7 @@ class StrategyEngine:
         )
         wait_reason = f"WAIT — NO TRADE ({block_note} | {regime})"
         logger.debug(
-            "MP-ENGULF-VWAP REJECTED candidate=%s score=%s/100 reason=%s",
+            "4H-15M-SWEEP-MSS-FVG REJECTED candidate=%s score=%s/100 reason=%s",
             best["direction"],
             chosen_score,
             block_note,
