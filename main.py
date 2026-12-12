@@ -20,11 +20,11 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("SweepMssFvgBot")
+logger = logging.getLogger("Crt1h15mBot")
 app = Flask(__name__)
 
 # ------------------------------------------------------------------
-# Telegram & Connection Tools (Preserved Intact)
+# Telegram & Connection Tools
 # ------------------------------------------------------------------
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
@@ -59,11 +59,11 @@ _http_session.headers.update(
 )
 
 # ------------------------------------------------------------------
-# MY EXPERT - 4H WICK + 15M SWEEP + MSS/BOS + FVG Configuration
+# MY EXPERT - 1H CRT RANGE + 15M LIQUIDITY GRAB + 50% LEVEL Config
 # ------------------------------------------------------------------
-BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "75")), 50)
-AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "75")), 50)
-AUTO_MIN_RVOL = float(os.environ.get("AUTO_MIN_RVOL", "0.70"))
+BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "80")), 50)
+AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "80")), 50)
+AUTO_MIN_RVOL = float(os.environ.get("AUTO_MIN_RVOL", "0.75"))
 MAX_ALLOWED_RISK_PCT = float(os.environ.get("MAX_RISK_PCT", "6.5"))
 MAX_AUTO_RISK_PCT = min(float(os.environ.get("MAX_AUTO_RISK_PCT", "1.0")), 1.0)
 MAX_STOP_PCT = float(os.environ.get("MAX_STOP_PCT", "6.5"))
@@ -100,9 +100,9 @@ _all_markets_cache = []
 _markets_cache_time = 0.0
 _sent_signals_cache = {}
 _active_pos_cache = {"items": [], "ts": 0.0}
-_btc_regime_cache = {"bullish": True, "ts": 0.0}
+_btc_context_cache = {"bullish": True, "closes": None, "ts": 0.0}
 _ohlcv_cache = {}
-OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "30"))
+OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "45"))
 
 SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "7200"))
 MAX_TOTAL_SIGNALS_PER_SCAN = 3
@@ -186,7 +186,7 @@ def _passes_whale_filters(direction, signal, details, manual=False):
     entry_status = str(
         signal.get("entry_status") or details.get("entry_status") or ""
     ).upper()
-    if entry_status == "EXTENDED_STOP_RISK":
+    if entry_status in ("EXTENDED_STOP_RISK", "PULLBACK"):
         return False
 
     try:
@@ -259,6 +259,11 @@ def _db():
         os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+    except Exception:
+        pass
     return conn
 
 
@@ -630,21 +635,20 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=160, use_cache=True):
         if not sym:
             return None, None, "unknown"
 
-        cache_key = f"{sym}:{timeframe}:{limit}"
+        base = _extract_base_symbol(sym)
+        cache_key = f"{base}:{timeframe}:{limit}"
         if use_cache:
             cached = _get_cached_ohlcv(cache_key)
             if cached is not None:
                 return cached
 
-        base = _extract_base_symbol(sym)
         min_bars = 8
         for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
             try:
                 bars = ex_call(bingx.fetch_ohlcv, c_sym, timeframe=timeframe, limit=limit)
                 if bars and len(bars) >= min_bars:
                     res = (c_sym, bars, "crypto")
-                    if use_cache:
-                        _set_cached_ohlcv(cache_key, res)
+                    _set_cached_ohlcv(cache_key, res)
                     return res
             except Exception as exc:
                 logger.debug("BingX OHLCV %s %s: %s", c_sym, timeframe, exc)
@@ -784,36 +788,31 @@ def _simple_trend_label(bars, tf_name):
         return f"{tf_name}: NEUTRAL"
 
 
-def get_btc_bullish_status(force=False):
+def get_btc_context(force=False):
+    """Fetch BTC 4H once and return both bullish flag and closed prices."""
     now_ts = time.time()
     with cache_lock:
-        if not force and (now_ts - _btc_regime_cache["ts"]) < 900:
-            return bool(_btc_regime_cache["bullish"])
+        if not force and (now_ts - _btc_context_cache["ts"]) < 300:
+            return bool(_btc_context_cache["bullish"]), _btc_context_cache["closes"]
     try:
         _, h4_bars, _ = fetch_ohlcv("BTC/USDT:USDT", "4h", 150, use_cache=not force)
         if not h4_bars or len(h4_bars) < 8:
-            return True
+            return True, None
         lbl = _simple_trend_label(h4_bars, "4H")
         is_bull = "BEARISH" not in lbl
-        with cache_lock:
-            _btc_regime_cache["bullish"] = is_bull
-            _btc_regime_cache["ts"] = now_ts
-        return is_bull
-    except Exception:
-        return True
-
-
-def get_btc_closes(force=False):
-    try:
-        _, h4_bars, _ = fetch_ohlcv("BTC/USDT:USDT", "4h", 150, use_cache=not force)
-        if not h4_bars or len(h4_bars) < 8:
-            return None
         df_b = engine._closed_df(engine.prepare_dataframe(h4_bars))
-        if df_b is None or len(df_b) < 6:
-            return None
-        return [float(x) for x in df_b["close"].tolist() if float(x) > 0]
+        closes = (
+            [float(x) for x in df_b["close"].tolist() if float(x) > 0]
+            if (df_b is not None and len(df_b) >= 6)
+            else None
+        )
+        with cache_lock:
+            _btc_context_cache["bullish"] = is_bull
+            _btc_context_cache["closes"] = closes
+            _btc_context_cache["ts"] = now_ts
+        return is_bull, closes
     except Exception:
-        return None
+        return True, None
 
 
 def get_macro_long_regime(force=False):
@@ -840,7 +839,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "⚡ MY EXPERT - 4H WICK + 15M SWEEP/MSS/FVG — MARKET REGIME"
+    title = "⚡ MY EXPERT - 1H CRT + 15M GRAB + 50% LEVEL — MARKET REGIME"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -849,19 +848,19 @@ def get_macro_long_regime(force=False):
     return {"summary": summary, "ready_count": ready_count}
 
 
-def _build_leaders_diagnostics(btc_bullish=True):
-    btc_closes = get_btc_closes(force=False)
+def _build_leaders_diagnostics(btc_bullish=True, btc_closes=None):
+    if btc_closes is None:
+        btc_bullish, btc_closes = get_btc_context(force=False)
     lines = []
     for sym in LEAD_CRYPTO_SYMBOLS:
         try:
             resolved, h4, asset_type = fetch_ohlcv(sym, "4h", 160, use_cache=True)
             if not resolved or not h4 or len(h4) < 8:
                 continue
-            daily = _safe_secondary_tf(sym, "1d", 100, True)
             h1 = _safe_secondary_tf(sym, "1h", 150, True)
             m15 = _safe_secondary_tf(sym, "15m", 120, True)
             _, _, sig = engine.analyze_multi_timeframe(
-                ohlcv_daily=daily,
+                ohlcv_daily=None,
                 ohlcv_4h=h4,
                 ohlcv_1h=h1,
                 ohlcv_15m=m15,
@@ -871,7 +870,7 @@ def _build_leaders_diagnostics(btc_bullish=True):
             )
             det = (sig or {}).get("details") or {}
             rvol = det.get("rvol", "N/A")
-            cand = det.get("best_candidate", "4H-15M-SWEEP-MSS-FVG")
+            cand = det.get("best_candidate", "1H-CRT-15M-GRAB-50")
             reason = str((sig or {}).get("reason") or "")
             short_reason = (
                 reason.split("(")[-1].split(")")[0]
@@ -962,15 +961,19 @@ def monitor_tracked_positions(chat_id=None):
             if action == "HOLD" or action == pos.get("last_action"):
                 continue
 
-            new_sl = float(pos["stop_loss"])
-            if float(res.get("new_stop_loss") or 0.0) > 0:
-                new_sl = float(res["new_stop_loss"])
-            elif action == "TP1_REACHED" and float(pos.get("entry_price") or 0.0) > 0:
-                new_sl = float(pos["entry_price"])
+            old_sl = float(pos["stop_loss"])
+            cand_sl = float(res.get("new_stop_loss") or 0.0)
+            if cand_sl > 0:
+                if side == "LONG":
+                    new_sl = max(old_sl, cand_sl)
+                else:
+                    new_sl = min(old_sl, cand_sl) if old_sl > 0 else cand_sl
+            else:
+                new_sl = old_sl
 
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — 4H WICK + 15M SWEEP/MSS/FVG</b>\n"
+                "🛡️ <b>متابعة صفقة — 1H CRT + 15M GRAB + 50% LEVEL</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1006,6 +1009,7 @@ def analyze_symbol(
     manual=False,
     direction_counts=None,
     btc_bullish=None,
+    btc_closes=None,
     send_wait_report=True,
 ):
     sym_label = str(symbol_raw or "").strip() or "UNKNOWN"
@@ -1013,7 +1017,8 @@ def analyze_symbol(
         if not manual and _is_excluded_crypto(symbol_raw):
             return False, None
 
-        use_cache = not manual
+        # Use short TTL cache even on single manual queries to avoid redundant API hits
+        use_cache = True
         resolved, h4, asset_type = fetch_ohlcv(
             symbol_raw, "4h", 160, use_cache=use_cache
         )
@@ -1025,7 +1030,6 @@ def analyze_symbol(
                 )
             return False, None
 
-        daily = _safe_secondary_tf(symbol_raw, "1d", 100, use_cache)
         h1 = _safe_secondary_tf(symbol_raw, "1h", 150, use_cache)
         m15 = _safe_secondary_tf(symbol_raw, "15m", 120, use_cache)
 
@@ -1036,21 +1040,15 @@ def analyze_symbol(
             except Exception:
                 active_pos = None
 
-        if btc_bullish is None:
+        if btc_bullish is None or btc_closes is None:
             try:
-                btc_bullish = get_btc_bullish_status(force=not manual)
+                btc_bullish, btc_closes = get_btc_context(force=False)
             except Exception:
-                btc_bullish = True
-
-        btc_closes = None
-        try:
-            btc_closes = get_btc_closes(force=not manual)
-        except Exception:
-            btc_closes = None
+                btc_bullish, btc_closes = True, None
 
         _inc_stat("scanned_pairs", 1)
         direction, closed_price, signal = engine.analyze_multi_timeframe(
-            ohlcv_daily=daily,
+            ohlcv_daily=None,
             ohlcv_4h=h4,
             ohlcv_1h=h1,
             ohlcv_15m=m15,
@@ -1059,14 +1057,24 @@ def analyze_symbol(
             btc_closes=btc_closes,
         )
 
-        live_price = fetch_live_price(resolved, fallback_price=closed_price)
-        display_price = live_price if live_price > 0 else closed_price
-
         details = (signal or {}).get("details") or {}
         try:
             sig_score = int((signal or {}).get("score") or 0)
         except Exception:
             sig_score = 0
+
+        # Only fetch live ticker when signal passes initial filters or manual report is requested
+        should_fetch_live = (
+            direction in ("LONG", "SHORT")
+            and _passes_whale_filters(direction, signal, details, manual=manual)
+        ) or (manual and send_wait_report)
+
+        live_price = (
+            fetch_live_price(resolved, fallback_price=closed_price)
+            if should_fetch_live
+            else closed_price
+        )
+        display_price = live_price if live_price > 0 else closed_price
 
         if direction in ("LONG", "SHORT") and _passes_whale_filters(
             direction, signal, details, manual=manual
@@ -1120,7 +1128,7 @@ def analyze_symbol(
             expiry_text = (
                 signal.get("signal_expiry")
                 or details.get("time_window")
-                or "Swing (1-7 أيام — أو إلغاء فوري عند كسر مستوى الإبطال)"
+                or "Swing / Intraday CRT (أو إلغاء فوري عند كسر مستوى الإبطال)"
             )
             entry_status_txt = (
                 signal.get("entry_status")
@@ -1141,9 +1149,9 @@ def analyze_symbol(
 
             dir_badge = "🟢 LONG (شراء)" if direction == "LONG" else "🔴 SHORT (بيع)"
             invalidation_txt = (
-                f"إغلاق شمعة أسفل مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو كسر منطقة 15M/4H."
+                f"إغلاق شمعة أسفل مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو كسر قاع سحب السيولة."
                 if direction == "LONG"
-                else f"إغلاق شمعة أعلى مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو اختراق منطقة 15M/4H."
+                else f"إغلاق شمعة أعلى مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو اختراق قمة سحب السيولة."
             )
 
             pos_note = ""
@@ -1158,7 +1166,7 @@ def analyze_symbol(
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"⚡ <b>4H WICK + 15M SWEEP/MSS/FVG — {dir_badge}</b>\n"
+                f"⚡ <b>1H CRT + 15M GRAB + 50% LEVEL — {dir_badge}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>اسم الأصل:</b> <code>{resolved}</code>\n"
                 f"🏷️ <b>السوق:</b> 🪙 Crypto Only (Swing) | 🏦 <b>المنصة:</b> BingX Futures\n"
@@ -1167,7 +1175,7 @@ def analyze_symbol(
                 f"🎯 <b>حالة الدخول:</b> <code>{entry_status_txt}</code> | <b>التوافق/التدفق:</b> <code>{align_status_txt}</code>\n"
                 f"🧭 <b>تأكيد الفريمات:</b> <code>{details.get('tf_alignment', 'N/A')}</code>\n"
                 f"🌊 <b>حالة السوق:</b> <code>{details.get('regime', 'Trend')}</code> | <code>{details.get('volume_label', 'N/A')}</code>\n"
-                f"💧 <b>مستويات السيولة:</b> <code>{details.get('liquidity_zone_desc', 'BSL/SSL')}</code>\n"
+                f"💧 <b>مستويات السيولة:</b> <code>{details.get('liquidity_zone_desc', '1H CRT')}</code>\n"
                 f"📍 <b>منطقة الدخول:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code> ({signal.get('zone_source', 'ZONE')})"
                 f"{pos_note}"
                 f"🛑 <b>وقف الخسارة:</b> <code>{format_num(signal.get('stop_loss'), d)}</code>\n"
@@ -1182,7 +1190,7 @@ def analyze_symbol(
                 f"📐 <b>Size ({details.get('effective_risk_budget_pct', 0.5)}% Risk):</b> <code>{details.get('position_size_units', 'N/A')}</code> units\n"
                 f"📈 <b>بيانات Open Interest:</b> <code>{oi_status}</code>\n"
                 f"📰 <b>فلتر الأخبار:</b> <code>{news_status}</code>\n\n"
-                f"✅ <b>أدلة التأكيد:</b> <code>{details.get('confirmation_evidence', '4H Wick + 15M Sweep + MSS/BOS + FVG')}</code>\n"
+                f"✅ <b>أدلة التأكيد:</b> <code>{details.get('confirmation_evidence', '1H CRT + 15M Grab + Shift + 50%')}</code>\n"
                 f"🧠 <b>تفصيل التقييم:</b>\n<code>{signal.get('reason', '')}</code>\n"
                 f"⚠️ <b>مستوى إبطال الفكرة:</b> <code>{format_num(invalidation_val, d)}</code> — {invalidation_txt}"
             )
@@ -1200,7 +1208,7 @@ def analyze_symbol(
         if manual and send_wait_report:
             reason = (signal or {}).get("reason") or "WAIT — NO TRADE"
             best_cand_str = str(
-                details.get("best_candidate") or "4H-15M-SWEEP-MSS-FVG-LONG"
+                details.get("best_candidate") or "1H-CRT-15M-GRAB-50-LONG"
             )
             pref_side = "SHORT" if "SHORT" in best_cand_str.upper() else "LONG"
             diag_map = details.get("diagnostics") or {}
@@ -1208,10 +1216,10 @@ def analyze_symbol(
             d_live = decimals_for(display_price)
             diag_text = (
                 f"• السعر اللحظي (Live): {format_num(live_price, d_live)} | إغلاق التحليل: {format_num(closed_price, d_live)}\n"
-                f"• المرشح: {details.get('best_candidate', '4H-15M-SWEEP-MSS-FVG')}\n"
+                f"• المرشح: {details.get('best_candidate', '1H-CRT-15M-GRAB-50')}\n"
                 f"• الدخول/التوافق: {details.get('entry_status', 'N/A')} | {details.get('alignment_status', 'N/A')}\n"
                 f"• الحالة: {dir_d.get('1m', 'N/A')}\n"
-                f"• منطقة 4H: {dir_d.get('1w', 'N/A')}\n"
+                f"• نطاق 1H CRT: {dir_d.get('1w', 'N/A')}\n"
                 f"• الحجم/CVD: {dir_d.get('1d', 'N/A')}\n"
                 f"• تأكيد 15m: {dir_d.get('15m', 'N/A')}"
             )
@@ -1229,7 +1237,7 @@ def analyze_symbol(
                 f"<code>{reason}</code>\n"
                 f"{pos_block}"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 MY EXPERT - 4H WICK + 15M SWEEP/MSS/FVG (Crypto Swing | Min {BASE_MIN_SCORE}/100)\n\n"
+                f"📌 MY EXPERT - 1H CRT + 15M GRAB + 50% LEVEL (Crypto Swing | Min {BASE_MIN_SCORE}/100)\n\n"
                 f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
                 chat_id,
             )
@@ -1258,11 +1266,11 @@ def run_full_scan(chat_id=None):
         except Exception as exc:
             logger.debug("Monitor step error: %s", exc)
 
-        btc_bullish = get_btc_bullish_status(force=True)
+        btc_bullish, btc_closes = get_btc_context(force=True)
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"⚡ جارٍ فحص أزواج BingX Futures وفق 4H WICK + 15M SWEEP/MSS/FVG (Min {BASE_MIN_SCORE}/100)...\n"
+                f"⚡ جارٍ فحص أزواج BingX Futures وفق 1H CRT + 15M GRAB + 50% LEVEL (Min {BASE_MIN_SCORE}/100)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1283,6 +1291,7 @@ def run_full_scan(chat_id=None):
                     manual=is_manual_scan,
                     direction_counts=direction_counts,
                     btc_bullish=btc_bullish,
+                    btc_closes=btc_closes,
                     send_wait_report=False,
                 )
                 if ok:
@@ -1290,22 +1299,24 @@ def run_full_scan(chat_id=None):
             except Exception as exc:
                 _inc_stat("errors", 1)
                 logger.debug("Scan skip %s: %s", sym, exc)
-            time.sleep(0.03)
+            time.sleep(0.025)
 
-        leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
-        logger.info("4H-15M-SWEEP-MSS-FVG Leaders check:\n%s", leaders_diag)
+        leaders_diag = _build_leaders_diagnostics(
+            btc_bullish=btc_bullish, btc_closes=btc_closes
+        )
+        logger.info("1H-CRT-15M-GRAB-50 Leaders check:\n%s", leaders_diag)
 
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "4H-15M-SWEEP-MSS-FVG Market scan complete: total=%s, found=%s, stats=%s",
+            "1H-CRT-15M-GRAB-50 Market scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (4H WICK + 15M SWEEP/MSS/FVG).\n\n"
+                f"✅ انتهى فحص BingX Futures (1H CRT + 15M GRAB + 50% LEVEL).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
                 f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
@@ -1339,7 +1350,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "⚡ MY EXPERT - 4H WICK + 15M SWEEP/MSS/FVG\n━━━━━━━━━━━━━━━━━━\n\n"
+    "⚡ MY EXPERT - 1H CRT + 15M GRAB + 50% LEVEL\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة رقمية (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لملخص حالة السوق والاتجاه على 4H و 1H.\n"
@@ -1366,7 +1377,7 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                f"🟢 <b>BOT ONLINE</b> — 4H WICK + 15M SWEEP/MSS/FVG (Swing | Min {BASE_MIN_SCORE}/100)",
+                f"🟢 <b>BOT ONLINE</b> — 1H CRT + 15M GRAB + 50% LEVEL (Swing | Min {BASE_MIN_SCORE}/100)",
                 chat_id,
             )
         elif cmd == "/regime":
@@ -1414,7 +1425,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "MY_EXPERT_4H_WICK_15M_SWEEP_MSS_FVG",
+            "strategy": "MY_EXPERT_1H_CRT_15M_GRAB_50_LEVEL",
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
@@ -1443,7 +1454,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with MY_EXPERT_4H_WICK_15M_SWEEP_MSS_FVG.")
+    logger.info("Bot bootstrapped with MY_EXPERT_1H_CRT_15M_GRAB_50_LEVEL.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
