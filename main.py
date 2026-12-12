@@ -20,7 +20,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("ProfileEngulfingVWAPBot")
+logger = logging.getLogger("SweepMssFvgBot")
 app = Flask(__name__)
 
 # ------------------------------------------------------------------
@@ -59,7 +59,7 @@ _http_session.headers.update(
 )
 
 # ------------------------------------------------------------------
-# MY EXPERT - MARKET PROFILE + ENGULFING + VWAP Configuration
+# MY EXPERT - 4H WICK + 15M SWEEP + MSS/BOS + FVG Configuration
 # ------------------------------------------------------------------
 BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "75")), 50)
 AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "75")), 50)
@@ -840,7 +840,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "📊 MY EXPERT - MP + ENGULFING + VWAP — MARKET REGIME"
+    title = "⚡ MY EXPERT - 4H WICK + 15M SWEEP/MSS/FVG — MARKET REGIME"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -871,7 +871,7 @@ def _build_leaders_diagnostics(btc_bullish=True):
             )
             det = (sig or {}).get("details") or {}
             rvol = det.get("rvol", "N/A")
-            cand = det.get("best_candidate", "MP-ENGULF-VWAP")
+            cand = det.get("best_candidate", "4H-15M-SWEEP-MSS-FVG")
             reason = str((sig or {}).get("reason") or "")
             short_reason = (
                 reason.split("(")[-1].split(")")[0]
@@ -970,7 +970,7 @@ def monitor_tracked_positions(chat_id=None):
 
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — MP + ENGULFING + VWAP</b>\n"
+                "🛡️ <b>متابعة صفقة — 4H WICK + 15M SWEEP/MSS/FVG</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1120,7 +1120,7 @@ def analyze_symbol(
             expiry_text = (
                 signal.get("signal_expiry")
                 or details.get("time_window")
-                or "Swing (1-7 أيام — أو إلغاء فوري عند تغير الهيكل)"
+                or "Swing (1-7 أيام — أو إلغاء فوري عند كسر مستوى الإبطال)"
             )
             entry_status_txt = (
                 signal.get("entry_status")
@@ -1141,9 +1141,9 @@ def analyze_symbol(
 
             dir_badge = "🟢 LONG (شراء)" if direction == "LONG" else "🔴 SHORT (بيع)"
             invalidation_txt = (
-                f"إغلاق شمعة أسفل مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو كسر منطقة القيمة."
+                f"إغلاق شمعة أسفل مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو كسر منطقة 15M/4H."
                 if direction == "LONG"
-                else f"إغلاق شمعة أعلى مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو اختراق منطقة القيمة."
+                else f"إغلاق شمعة أعلى مستوى الإبطال/الوقف <code>{format_num(invalidation_val, d)}</code> أو اختراق منطقة 15M/4H."
             )
 
             pos_note = ""
@@ -1158,16 +1158,16 @@ def analyze_symbol(
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📊 <b>MP + ENGULFING + VWAP — {dir_badge}</b>\n"
+                f"⚡ <b>4H WICK + 15M SWEEP/MSS/FVG — {dir_badge}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>اسم الأصل:</b> <code>{resolved}</code>\n"
                 f"🏷️ <b>السوق:</b> 🪙 Crypto Only (Swing) | 🏦 <b>المنصة:</b> BingX Futures\n"
                 f"💵 <b>السعر اللحظي (Live):</b> <code>{format_num(live_price, d)}</code> | <b>إغلاق التحليل:</b> <code>{format_num(closed_price, d)}</code>\n"
                 f"⭐ <b>التقييم من 100:</b> <code>{sig_score}/100</code> ({details.get('quality', 'GOOD')})\n"
                 f"🎯 <b>حالة الدخول:</b> <code>{entry_status_txt}</code> | <b>التوافق/التدفق:</b> <code>{align_status_txt}</code>\n"
-                f"🧭 <b>الاتجاه و VWAP:</b> <code>{details.get('tf_alignment', 'N/A')}</code>\n"
+                f"🧭 <b>تأكيد الفريمات:</b> <code>{details.get('tf_alignment', 'N/A')}</code>\n"
                 f"🌊 <b>حالة السوق:</b> <code>{details.get('regime', 'Trend')}</code> | <code>{details.get('volume_label', 'N/A')}</code>\n"
-                f"💧 <b>مستويات Market Profile:</b> <code>{details.get('liquidity_zone_desc', 'POC/VAH/VAL')}</code>\n"
+                f"💧 <b>مستويات السيولة:</b> <code>{details.get('liquidity_zone_desc', 'BSL/SSL')}</code>\n"
                 f"📍 <b>منطقة الدخول:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code> ({signal.get('zone_source', 'ZONE')})"
                 f"{pos_note}"
                 f"🛑 <b>وقف الخسارة:</b> <code>{format_num(signal.get('stop_loss'), d)}</code>\n"
@@ -1182,7 +1182,7 @@ def analyze_symbol(
                 f"📐 <b>Size ({details.get('effective_risk_budget_pct', 0.5)}% Risk):</b> <code>{details.get('position_size_units', 'N/A')}</code> units\n"
                 f"📈 <b>بيانات Open Interest:</b> <code>{oi_status}</code>\n"
                 f"📰 <b>فلتر الأخبار:</b> <code>{news_status}</code>\n\n"
-                f"✅ <b>أدلة التأكيد:</b> <code>{details.get('confirmation_evidence', 'Market Profile + Engulfing + VWAP')}</code>\n"
+                f"✅ <b>أدلة التأكيد:</b> <code>{details.get('confirmation_evidence', '4H Wick + 15M Sweep + MSS/BOS + FVG')}</code>\n"
                 f"🧠 <b>تفصيل التقييم:</b>\n<code>{signal.get('reason', '')}</code>\n"
                 f"⚠️ <b>مستوى إبطال الفكرة:</b> <code>{format_num(invalidation_val, d)}</code> — {invalidation_txt}"
             )
@@ -1199,19 +1199,21 @@ def analyze_symbol(
 
         if manual and send_wait_report:
             reason = (signal or {}).get("reason") or "WAIT — NO TRADE"
-            best_cand_str = str(details.get("best_candidate") or "MP-ENGULF-VWAP-LONG")
+            best_cand_str = str(
+                details.get("best_candidate") or "4H-15M-SWEEP-MSS-FVG-LONG"
+            )
             pref_side = "SHORT" if "SHORT" in best_cand_str.upper() else "LONG"
             diag_map = details.get("diagnostics") or {}
             dir_d = diag_map.get(pref_side) or diag_map.get("LONG") or {}
             d_live = decimals_for(display_price)
             diag_text = (
                 f"• السعر اللحظي (Live): {format_num(live_price, d_live)} | إغلاق التحليل: {format_num(closed_price, d_live)}\n"
-                f"• المرشح: {details.get('best_candidate', 'MP-ENGULF-VWAP')}\n"
+                f"• المرشح: {details.get('best_candidate', '4H-15M-SWEEP-MSS-FVG')}\n"
                 f"• الدخول/التوافق: {details.get('entry_status', 'N/A')} | {details.get('alignment_status', 'N/A')}\n"
-                f"• الحالة/VWAP: {dir_d.get('1m', 'N/A')}\n"
-                f"• الفريمات/POC: {dir_d.get('1w', 'N/A')}\n"
+                f"• الحالة: {dir_d.get('1m', 'N/A')}\n"
+                f"• منطقة 4H: {dir_d.get('1w', 'N/A')}\n"
                 f"• الحجم/CVD: {dir_d.get('1d', 'N/A')}\n"
-                f"• منطقة القيمة: {dir_d.get('15m', 'N/A')}"
+                f"• تأكيد 15m: {dir_d.get('15m', 'N/A')}"
             )
             pos_block = ""
             if active_pos:
@@ -1227,7 +1229,7 @@ def analyze_symbol(
                 f"<code>{reason}</code>\n"
                 f"{pos_block}"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 MY EXPERT - MARKET PROFILE + ENGULFING + VWAP (Crypto Swing | Min {BASE_MIN_SCORE}/100)\n\n"
+                f"📌 MY EXPERT - 4H WICK + 15M SWEEP/MSS/FVG (Crypto Swing | Min {BASE_MIN_SCORE}/100)\n\n"
                 f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
                 chat_id,
             )
@@ -1260,7 +1262,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"📊 جارٍ فحص أزواج BingX Futures وفق MARKET PROFILE + ENGULFING + VWAP (Min {BASE_MIN_SCORE}/100)...\n"
+                f"⚡ جارٍ فحص أزواج BingX Futures وفق 4H WICK + 15M SWEEP/MSS/FVG (Min {BASE_MIN_SCORE}/100)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1291,19 +1293,19 @@ def run_full_scan(chat_id=None):
             time.sleep(0.03)
 
         leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
-        logger.info("MP-ENGULF-VWAP Leaders check:\n%s", leaders_diag)
+        logger.info("4H-15M-SWEEP-MSS-FVG Leaders check:\n%s", leaders_diag)
 
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "MP-ENGULF-VWAP Market scan complete: total=%s, found=%s, stats=%s",
+            "4H-15M-SWEEP-MSS-FVG Market scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (MP + ENGULFING + VWAP).\n\n"
+                f"✅ انتهى فحص BingX Futures (4H WICK + 15M SWEEP/MSS/FVG).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
                 f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
@@ -1337,7 +1339,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "📊 MY EXPERT - MARKET PROFILE + ENGULFING + VWAP\n━━━━━━━━━━━━━━━━━━\n\n"
+    "⚡ MY EXPERT - 4H WICK + 15M SWEEP/MSS/FVG\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة رقمية (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لملخص حالة السوق والاتجاه على 4H و 1H.\n"
@@ -1364,7 +1366,7 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                f"🟢 <b>BOT ONLINE</b> — MP + ENGULFING + VWAP (Swing | Min {BASE_MIN_SCORE}/100)",
+                f"🟢 <b>BOT ONLINE</b> — 4H WICK + 15M SWEEP/MSS/FVG (Swing | Min {BASE_MIN_SCORE}/100)",
                 chat_id,
             )
         elif cmd == "/regime":
@@ -1412,7 +1414,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "MY_EXPERT_MP_ENGULFING_VWAP",
+            "strategy": "MY_EXPERT_4H_WICK_15M_SWEEP_MSS_FVG",
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
@@ -1441,7 +1443,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with MY_EXPERT_MP_ENGULFING_VWAP.")
+    logger.info("Bot bootstrapped with MY_EXPERT_4H_WICK_15M_SWEEP_MSS_FVG.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
