@@ -6,41 +6,44 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("Crt1h15mEngine")
+logger = logging.getLogger("SweepStructureAtrEngine")
 
 
 class StrategyEngine:
     """
-    MY EXPERT - 1H CRT RANGE + 15M LIQUIDITY GRAB + 50% LEVEL ENGINE (Crypto Swing)
-    - 1H Reference Candle Range (High, Low, 50% Midpoint)
-    - 15M Mandatory Liquidity Grab (Sweep of 1H Low/High) & Reclaim/Shift
-    - 50% Equilibrium Entry/Confirmation & 4 Ordered Targets (TP1..TP4, min 2:1 R:R)
+    MY EXPERT - LIQUIDITY SWEEP + STRUCTURE CONFIRMATION (SMC + ATR)
+    1. Filter 1: Liquidity Sweep of swing high/low with close back inside level (reject true breakouts).
+    2. Filter 2: BOS / CHoCH confirmation within 3 candles after reclaim.
+    3. Filter 3: 4H EMA50 vs EMA200 bias (halves position size on counter-trend if allowed).
+    4. Execution & Risk: Stop = 2*ATR (<= 3.0% of entry), Limit Entry = 0.5*ATR from current price (4h expiry),
+       +1R half-close & Breakeven, Final Target 2R-3R or EMA20 close, risk 1%-2%.
     """
 
     def __init__(
         self,
         capital: float = 10000.0,
-        risk_per_trade: float = 0.005,
-        min_score: int = 80,
-        max_stop_pct: float = 6.5,
-        auto_min_score: int = 80,
-        max_auto_risk_pct: float = 1.0,
+        risk_per_trade: float = 0.015,
+        min_score: int = 75,
+        max_stop_pct: float = 3.0,
+        auto_min_score: int = 75,
+        max_auto_risk_pct: float = 2.0,
     ) -> None:
         self.capital = max(float(capital or 10000.0), 100.0)
-        raw_risk = float(risk_per_trade if risk_per_trade is not None else 0.005)
+        raw_risk = float(risk_per_trade if risk_per_trade is not None else 0.015)
         if raw_risk > 1.0:
             raw_risk = raw_risk / 100.0
-        self.default_risk_pct = min(max(raw_risk, 0.001), 0.01)
+        self.default_risk_pct = min(max(raw_risk, 0.01), 0.02)
         self.max_risk_cap_pct = min(
-            max(float(max_auto_risk_pct or 1.0), 0.1), 1.0
-        )
+            max(float(max_auto_risk_pct or 2.0), 1.0), 2.0
+        ) / 100.0
         self.risk_per_trade = self.default_risk_pct
-        self.min_score = max(int(min_score if min_score is not None else 80), 0)
+        self.min_score = max(int(min_score if min_score is not None else 75), 0)
         self.auto_min_score = max(
-            int(auto_min_score if auto_min_score is not None else 80), 0
+            int(auto_min_score if auto_min_score is not None else 75), 0
         )
-        self.max_stop_pct = max(float(max_stop_pct or 6.5), 0.5)
-        self.min_rr_ratio = 2.0
+        self.max_stop_pct = min(max(float(max_stop_pct or 3.0), 0.2), 3.0)
+        self.max_funding_rate = 0.001  # 0.1% per 8h
+        self.min_volume_24h_usd = 50_000_000.0
 
         self.fee_rate = 0.0006
         self.slippage_rate = 0.0005
@@ -50,7 +53,7 @@ class StrategyEngine:
 
     def prepare_dataframe(self, bars: Optional[List[Any]]) -> pd.DataFrame:
         cols = ["ts", "open", "high", "low", "close", "volume"]
-        if not bars or isinstance(bars, list) is False:
+        if not bars or not isinstance(bars, list):
             return pd.DataFrame(columns=cols)
         clean_rows = []
         for b in bars:
@@ -151,47 +154,38 @@ class StrategyEngine:
         except Exception:
             return 0.0
 
-    def _crt_1h_range(self, df_1h: Optional[pd.DataFrame], df_4h: pd.DataFrame) -> Dict[str, Any]:
-        src = df_1h if (df_1h is not None and len(df_1h) >= 3) else df_4h
-        ref = src.iloc[-2] if len(src) >= 2 else src.iloc[-1]
-        cur = src.iloc[-1]
-
-        crt_high = float(ref["high"])
-        crt_low = float(ref["low"])
-        if crt_high <= crt_low:
-            crt_high = max(crt_low * 1.015, crt_low + 1e-8)
-        crt_50 = (crt_high + crt_low) / 2.0
-        crt_range = crt_high - crt_low
-
-        # Reclaim tighter check: close must recover inside or very close to the 1H CRT boundary
-        sweep_low_1h = bool(float(cur["low"]) < crt_low and float(cur["close"]) >= crt_low * 0.999)
-        sweep_high_1h = bool(float(cur["high"]) > crt_high and float(cur["close"]) <= crt_high * 1.001)
-
+    def _trend_4h_bias(self, df_4h: pd.DataFrame) -> Dict[str, Any]:
+        closes = df_4h["close"].astype(float)
+        ema50 = float(self.calculate_ema(closes, min(50, len(closes))).iloc[-1])
+        ema200 = float(self.calculate_ema(closes, min(200, len(closes))).iloc[-1])
+        ema20 = float(self.calculate_ema(closes, min(20, len(closes))).iloc[-1])
+        if ema50 > ema200:
+            bias = "BULLISH"
+        elif ema50 < ema200:
+            bias = "BEARISH"
+        else:
+            bias = "NEUTRAL"
         return {
-            "crt_high": round(crt_high, 8),
-            "crt_low": round(crt_low, 8),
-            "crt_50": round(crt_50, 8),
-            "crt_range": round(crt_range, 8),
-            "sweep_low_1h": sweep_low_1h,
-            "sweep_high_1h": sweep_high_1h,
+            "bias": bias,
+            "ema50": ema50,
+            "ema200": ema200,
+            "ema20": ema20,
         }
 
-    def _analyze_15m_crt_grab(
-        self,
-        df_15m: Optional[pd.DataFrame],
-        df_1h_or_4h: pd.DataFrame,
-        crt_1h: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        src = df_15m if (df_15m is not None and len(df_15m) >= 8) else df_1h_or_4h
-        n = len(src)
-        opens = src["open"].astype(float).values
-        highs = src["high"].astype(float).values
-        lows = src["low"].astype(float).values
-        closes = src["close"].astype(float).values
-        vols = src["volume"].astype(float).values
+    def _detect_sweep_and_structure(self, df: pd.DataFrame) -> Dict[str, Any]:
+        """
+        Detects:
+        - Filter 1: Liquidity Sweep of prior structural swing low/high with close back inside level.
+          Rejects true breakouts that close outside the swept level on the sweep candle.
+        - Filter 2: BOS / CHoCH confirmation within 3 candles after reclaim.
+        """
+        n = len(df)
+        highs = df["high"].astype(float).values
+        lows = df["low"].astype(float).values
+        closes = df["close"].astype(float).values
+        vols = df["volume"].astype(float).values
 
-        atr_s = self._calculate_atr(src, 14)
-        atr_15m = float(atr_s.iloc[-1]) if not atr_s.empty else max(float(closes[-1]) * 0.008, 1e-8)
+        ema20 = float(self.calculate_ema(df["close"], min(20, n)).iloc[-1])
 
         win = min(20, max(1, n - 1))
         prev_vols = vols[-(win + 1) : -1] if n > win else vols[:-1]
@@ -202,59 +196,106 @@ class StrategyEngine:
         )
         rvol = float(vols[-1]) / max(avg_vol, 1e-9)
 
-        crt_low = float(crt_1h["crt_low"])
-        crt_high = float(crt_1h["crt_high"])
-        crt_50 = float(crt_1h["crt_50"])
+        # Bullish sweep: look back up to 6 candles for a sweep of prior swing low with close >= level
+        bull_sweep_idx: Optional[int] = None
+        bull_level: Optional[float] = None
+        bull_true_break = False
 
-        lookback_bars = min(6, n)
-        recent_15m_low = float(np.min(lows[n - lookback_bars :]))
-        recent_15m_high = float(np.max(highs[n - lookback_bars :]))
-        last_c = float(closes[-1])
-        prev_c = float(closes[-2]) if n >= 2 else last_c
-        prev_h = float(highs[-2]) if n >= 2 else float(highs[-1])
-        prev_l = float(lows[-2]) if n >= 2 else float(lows[-1])
+        look_start = max(5, n - 6)
+        for idx in range(look_start, n):
+            ref_slice_low = lows[max(0, idx - 12) : idx - 1]
+            if len(ref_slice_low) < 2:
+                continue
+            struct_low = float(np.min(ref_slice_low))
+            # Check if candle idx pierced below struct_low
+            if lows[idx] < struct_low:
+                if closes[idx] >= struct_low:
+                    # Closed back inside level -> valid sweep reclaim
+                    bull_sweep_idx = idx
+                    bull_level = struct_low
+                    bull_true_break = False
+                else:
+                    # Closed outside level -> true breakdown
+                    bull_true_break = True
 
-        # Tighter reclaim confirmation after sweeping 1H CRT Low/High
-        grab_low_15m = bool(
-            (recent_15m_low < crt_low or bool(crt_1h.get("sweep_low_1h")))
-            and (last_c >= crt_low * 0.999 or prev_c >= crt_low * 0.999)
-        )
-        grab_high_15m = bool(
-            (recent_15m_high > crt_high or bool(crt_1h.get("sweep_high_1h")))
-            and (last_c <= crt_high * 1.001 or prev_c <= crt_high * 1.001)
-        )
+        # Bearish sweep: look back up to 6 candles for a sweep of prior swing high with close <= level
+        bear_sweep_idx: Optional[int] = None
+        bear_level: Optional[float] = None
+        bear_true_break = False
 
-        # Bullish/Bearish 15m structural shift with strong close
-        shift_bull_15m = bool(last_c > prev_h and last_c > opens[-1])
-        shift_bear_15m = bool(last_c < prev_l and last_c < opens[-1])
+        for idx in range(look_start, n):
+            ref_slice_high = highs[max(0, idx - 12) : idx - 1]
+            if len(ref_slice_high) < 2:
+                continue
+            struct_high = float(np.max(ref_slice_high))
+            if highs[idx] > struct_high:
+                if closes[idx] <= struct_high:
+                    bear_sweep_idx = idx
+                    bear_level = struct_high
+                    bear_true_break = False
+                else:
+                    bear_true_break = True
 
-        at_or_above_50 = bool(last_c >= crt_50 * 0.994)
-        at_or_below_50 = bool(last_c <= crt_50 * 1.006)
+        # Filter 2: BOS / CHoCH within 3 candles from sweep reclaim
+        bull_confirmed = False
+        bull_struct_type = "NONE"
+        bull_within_3 = False
+        if bull_sweep_idx is not None and bull_level is not None:
+            candles_since = (n - 1) - bull_sweep_idx
+            bull_within_3 = 0 <= candles_since <= 3
+            if bull_within_3:
+                start_c = max(1, bull_sweep_idx)
+                for c_idx in range(start_c, n):
+                    prev_swing_high = float(np.max(highs[max(0, c_idx - 5) : c_idx]))
+                    prev_swing_low = float(np.min(lows[max(0, c_idx - 5) : c_idx]))
+                    if closes[c_idx] > prev_swing_high:
+                        bull_confirmed = True
+                        if closes[bull_sweep_idx] < prev_swing_low:
+                            bull_struct_type = "CHoCH"
+                        else:
+                            bull_struct_type = "BOS"
+                        break
 
-        # Normalized CVD slope (dimensionless across low & high priced coins)
-        hl_span = (pd.Series(highs) - pd.Series(lows)).replace(0.0, np.nan)
-        clv = ((pd.Series(closes) - pd.Series(lows)) - (pd.Series(highs) - pd.Series(closes))) / hl_span
-        norm_vols = pd.Series(vols) / max(avg_vol, 1e-9)
-        cvd_norm = (norm_vols * clv.fillna(0.0)).cumsum()
-        cvd_slope = (
-            float(cvd_norm.iloc[-1] - cvd_norm.iloc[-min(5, len(cvd_norm))])
-            if len(cvd_norm) >= 2
-            else 0.0
-        )
+        bear_confirmed = False
+        bear_struct_type = "NONE"
+        bear_within_3 = False
+        if bear_sweep_idx is not None and bear_level is not None:
+            candles_since = (n - 1) - bear_sweep_idx
+            bear_within_3 = 0 <= candles_since <= 3
+            if bear_within_3:
+                start_c = max(1, bear_sweep_idx)
+                for c_idx in range(start_c, n):
+                    prev_swing_low = float(np.min(lows[max(0, c_idx - 5) : c_idx]))
+                    prev_swing_high = float(np.max(highs[max(0, c_idx - 5) : c_idx]))
+                    if closes[c_idx] < prev_swing_low:
+                        bear_confirmed = True
+                        if closes[bear_sweep_idx] > prev_swing_high:
+                            bear_struct_type = "CHoCH"
+                        else:
+                            bear_struct_type = "BOS"
+                        break
+
+        recent_high = float(np.max(highs[max(0, n - 12) :]))
+        recent_low = float(np.min(lows[max(0, n - 12) :]))
 
         return {
             "rvol": round(rvol, 2),
-            "vol_spike": rvol >= 1.25,
-            "recent_15m_low": recent_15m_low,
-            "recent_15m_high": recent_15m_high,
-            "grab_low_15m": grab_low_15m,
-            "grab_high_15m": grab_high_15m,
-            "shift_bull_15m": shift_bull_15m,
-            "shift_bear_15m": shift_bear_15m,
-            "at_or_above_50": at_or_above_50,
-            "at_or_below_50": at_or_below_50,
-            "cvd_slope": round(cvd_slope, 3),
-            "atr_15m": atr_15m,
+            "vol_spike": rvol >= 1.2,
+            "ema20": ema20,
+            "recent_high": recent_high,
+            "recent_low": recent_low,
+            "bull_sweep_ok": bull_sweep_idx is not None and not bull_true_break,
+            "bull_true_break": bull_true_break,
+            "bull_level": bull_level if bull_level is not None else recent_low,
+            "bull_confirmed": bull_confirmed,
+            "bull_within_3": bull_within_3,
+            "bull_struct_type": bull_struct_type,
+            "bear_sweep_ok": bear_sweep_idx is not None and not bear_true_break,
+            "bear_true_break": bear_true_break,
+            "bear_level": bear_level if bear_level is not None else recent_high,
+            "bear_confirmed": bear_confirmed,
+            "bear_within_3": bear_within_3,
+            "bear_struct_type": bear_struct_type,
         }
 
     def _classify_regime(self, df_4h: pd.DataFrame, adx: float, atr: float) -> str:
@@ -263,9 +304,9 @@ class StrategyEngine:
         atr_pct = (atr / max(last_c, 1e-9)) * 100.0
         ema50 = float(self.calculate_ema(closes, min(50, len(closes))).iloc[-1])
 
-        if atr_pct >= 7.5:
+        if atr_pct >= 5.0:
             return "High Volatility"
-        if atr_pct <= 1.0:
+        if atr_pct <= 0.8:
             return "Low Volatility"
         if adx >= 22.0 and last_c > ema50:
             return "Strong Bullish Trend"
@@ -273,211 +314,118 @@ class StrategyEngine:
             return "Strong Bearish Trend"
         return "Sideways Market"
 
-    def _build_ordered_targets(
-        self,
-        is_long: bool,
-        entry_mid: float,
-        risk_dist: float,
-        raw_candidates: List[float],
-    ) -> Tuple[float, float, float, float]:
-        min_step = max(risk_dist * 0.5, entry_mid * 0.004)
-        if is_long:
-            valid = sorted(
-                {
-                    float(x)
-                    for x in raw_candidates
-                    if x is not None and float(x) > entry_mid + (risk_dist * 0.8)
-                }
-            )
-            tp1 = valid[0] if len(valid) >= 1 else (entry_mid + risk_dist * 1.35)
-            cand2 = next((v for v in valid if v >= tp1 + min_step), 0.0)
-            tp2 = max(tp1 + min_step, entry_mid + risk_dist * 2.05, cand2)
-            cand3 = next((v for v in valid if v >= tp2 + min_step), 0.0)
-            tp3 = max(tp2 + min_step, entry_mid + risk_dist * 3.05, cand3)
-            cand4 = next((v for v in valid if v >= tp3 + min_step), 0.0)
-            tp4 = max(tp3 + min_step, entry_mid + risk_dist * 4.10, cand4)
-            return tp1, tp2, tp3, tp4
-        else:
-            valid = sorted(
-                {
-                    float(x)
-                    for x in raw_candidates
-                    if x is not None and 0 < float(x) < entry_mid - (risk_dist * 0.8)
-                },
-                reverse=True,
-            )
-            tp1 = (
-                valid[0]
-                if len(valid) >= 1
-                else max(entry_mid - risk_dist * 1.35, 1e-9)
-            )
-            cands_tp2 = [v for v in valid if v <= tp1 - min_step]
-            tp2_base = min(max(tp1 - min_step, 1e-9), max(entry_mid - risk_dist * 2.05, 1e-9))
-            tp2 = min(tp2_base, cands_tp2[0]) if cands_tp2 else tp2_base
-
-            cands_tp3 = [v for v in valid if v <= tp2 - min_step]
-            tp3_base = min(max(tp2 - min_step, 1e-9), max(entry_mid - risk_dist * 3.05, 1e-9))
-            tp3 = min(tp3_base, cands_tp3[0]) if cands_tp3 else tp3_base
-
-            cands_tp4 = [v for v in valid if v <= tp3 - min_step]
-            tp4_base = min(max(tp3 - min_step, 1e-9), max(entry_mid - risk_dist * 4.10, 1e-9))
-            tp4 = min(tp4_base, cands_tp4[0]) if cands_tp4 else tp4_base
-
-            tp1 = max(tp1, 1e-9)
-            tp2 = min(max(tp2, 1e-9), tp1)
-            tp3 = min(max(tp3, 1e-9), tp2)
-            tp4 = min(max(tp4, 1e-9), tp3)
-            return tp1, tp2, tp3, tp4
-
     def _evaluate_direction(
         self,
         direction: str,
-        price: float,
-        atr: float,
+        live_price: float,
+        atr_tf: float,
         regime: str,
-        crt_1h: Dict[str, Any],
-        exec_15m: Dict[str, Any],
+        struct_info: Dict[str, Any],
+        bias_4h: Dict[str, Any],
         btc_bullish: Optional[bool],
+        funding_rate: Optional[float] = None,
+        volume_24h_usd: Optional[float] = None,
     ) -> Dict[str, Any]:
         is_long = direction == "LONG"
-        crt_high = float(crt_1h["crt_high"])
-        crt_low = float(crt_1h["crt_low"])
-        crt_50 = float(crt_1h["crt_50"])
-        crt_range = float(crt_1h["crt_range"])
-        rvol = float(exec_15m.get("rvol") or 1.0)
-        cvd_slope = float(exec_15m.get("cvd_slope") or 0.0)
-        atr_15m = float(exec_15m.get("atr_15m") or atr * 0.25)
+        atr_val = max(float(atr_tf or 0.0), live_price * 0.002)
+        rvol = float(struct_info.get("rvol") or 1.0)
+        h4_bias = str(bias_4h.get("bias") or "NEUTRAL")
 
         if is_long:
-            grab_ok = bool(exec_15m.get("grab_low_15m") or crt_1h.get("sweep_low_1h"))
-            shift_ok = bool(exec_15m.get("shift_bull_15m"))
-            lvl50_ok = bool(exec_15m.get("at_or_above_50"))
-
-            p_range = 22.0 if (crt_low * 0.985 <= price <= crt_high * 1.02) else 10.0
-            p_grab = 28.0 if grab_ok else 0.0
-            p_50 = 24.0 if (lvl50_ok and shift_ok) else (16.0 if shift_ok else 0.0)
-            p_flow = (
-                16.0
-                if (cvd_slope > 0 and rvol >= 0.85)
-                else (11.0 if (cvd_slope >= 0 or rvol >= 0.85) else 5.0)
-            )
-            p_btc = 10.0 if btc_bullish is not False else 4.0
-
-            anchor_low = min(crt_50, price)
-            anchor_high = max(crt_50, price)
-            entry_low = max(min(anchor_low, price * 0.996), min(crt_low, price * 0.985))
-            entry_high = min(max(anchor_high, price * 0.999), max(crt_50 * 1.005, price * 1.004))
-            if entry_high <= entry_low:
-                entry_low = price * 0.996
-                entry_high = price
-
-            entry_mid = (entry_low + entry_high) / 2.0
-            lowest_grab = min(crt_low, float(exec_15m.get("recent_15m_low") or crt_low))
-            stop_loss = min(
-                lowest_grab - max(atr_15m * 1.05, atr * 0.22),
-                entry_mid * 0.990,
-            )
-
-            if price <= stop_loss:
-                entry_status = "EXTENDED_STOP_RISK"
-            elif entry_low * 0.990 <= price <= entry_high * 1.010:
-                entry_status = "IN_ZONE"
-            else:
-                entry_status = "PULLBACK"
-
-            flow_conflict = bool(cvd_slope < -0.15 and rvol >= 0.85)
-            ext_127 = crt_high + max(crt_range * 0.272, entry_mid * 0.035)
-            ext_161 = crt_high + max(crt_range * 0.618, entry_mid * 0.07)
-            raw_cands = [crt_50, crt_high, ext_127, ext_161, entry_mid * 1.15]
-            zone_src = "1H_CRT_LOW_GRAB + 15M_SHIFT + 50%_LEVEL"
+            sweep_ok = bool(struct_info.get("bull_sweep_ok"))
+            true_break = bool(struct_info.get("bull_true_break"))
+            struct_ok = bool(struct_info.get("bull_confirmed"))
+            within_3 = bool(struct_info.get("bull_within_3"))
+            struct_type = str(struct_info.get("bull_struct_type") or "NONE")
+            swept_level = float(struct_info.get("bull_level") or struct_info["recent_low"])
+            trend_aligned = h4_bias == "BULLISH"
+            trend_counter = h4_bias == "BEARISH"
         else:
-            grab_ok = bool(exec_15m.get("grab_high_15m") or crt_1h.get("sweep_high_1h"))
-            shift_ok = bool(exec_15m.get("shift_bear_15m"))
-            lvl50_ok = bool(exec_15m.get("at_or_below_50"))
+            sweep_ok = bool(struct_info.get("bear_sweep_ok"))
+            true_break = bool(struct_info.get("bear_true_break"))
+            struct_ok = bool(struct_info.get("bear_confirmed"))
+            within_3 = bool(struct_info.get("bear_within_3"))
+            struct_type = str(struct_info.get("bear_struct_type") or "NONE")
+            swept_level = float(struct_info.get("bear_level") or struct_info["recent_high"])
+            trend_aligned = h4_bias == "BEARISH"
+            trend_counter = h4_bias == "BULLISH"
 
-            p_range = 22.0 if (crt_low * 0.98 <= price <= crt_high * 1.015) else 10.0
-            p_grab = 28.0 if grab_ok else 0.0
-            p_50 = 24.0 if (lvl50_ok and shift_ok) else (16.0 if shift_ok else 0.0)
-            p_flow = (
-                16.0
-                if (cvd_slope < 0 and rvol >= 0.85)
-                else (11.0 if (cvd_slope <= 0 or rvol >= 0.85) else 5.0)
-            )
-            p_btc = 10.0 if btc_bullish is False else 5.0
+        # Limit order at 0.5 * ATR from current price
+        limit_offset = 0.5 * atr_val
+        if is_long:
+            limit_entry = max(live_price - limit_offset, 1e-9)
+            entry_low = min(limit_entry, live_price)
+            entry_high = max(limit_entry, live_price)
+            stop_loss = max(limit_entry - (2.0 * atr_val), 1e-9)
+            risk_dist = max(limit_entry - stop_loss, limit_entry * 0.001)
+            tp1 = limit_entry + (1.0 * risk_dist)   # +1R: half position + Breakeven
+            tp2 = limit_entry + (2.0 * risk_dist)   # 2R
+            tp3 = limit_entry + (2.5 * risk_dist)   # 2.5R
+            tp4 = limit_entry + (3.0 * risk_dist)   # 3R
+            zone_src = f"LIMIT 0.5*ATR + SWEEP + {struct_type if struct_ok else 'PENDING_STRUCT'}"
+        else:
+            limit_entry = max(live_price + limit_offset, 1e-9)
+            entry_low = min(live_price, limit_entry)
+            entry_high = max(live_price, limit_entry)
+            stop_loss = limit_entry + (2.0 * atr_val)
+            risk_dist = max(stop_loss - limit_entry, limit_entry * 0.001)
+            tp1 = max(limit_entry - (1.0 * risk_dist), 1e-9)
+            tp2 = max(limit_entry - (2.0 * risk_dist), 1e-9)
+            tp3 = max(limit_entry - (2.5 * risk_dist), 1e-9)
+            tp4 = max(limit_entry - (3.0 * risk_dist), 1e-9)
+            zone_src = f"LIMIT 0.5*ATR + SWEEP + {struct_type if struct_ok else 'PENDING_STRUCT'}"
 
-            anchor_low = min(crt_50, price)
-            anchor_high = max(crt_50, price)
-            entry_low = max(min(anchor_low, price * 1.001), min(crt_50 * 0.995, price * 0.996))
-            entry_high = min(max(anchor_high, price * 1.004), max(crt_high, price * 1.015))
-            if entry_high <= entry_low:
-                entry_low = price
-                entry_high = price * 1.004
+        # Stop distance is 2*ATR from entry
+        stop_dist_2atr = 2.0 * atr_val
+        risk_pct = (stop_dist_2atr / max(limit_entry, 1e-9)) * 100.0
+        tp2_rr = abs(tp2 - limit_entry) / max(risk_dist, 1e-9)
 
-            entry_mid = (entry_low + entry_high) / 2.0
-            highest_grab = max(crt_high, float(exec_15m.get("recent_15m_high") or crt_high))
-            stop_loss = max(
-                highest_grab + max(atr_15m * 1.05, atr * 0.22),
-                entry_mid * 1.010,
-            )
-
-            if price >= stop_loss:
-                entry_status = "EXTENDED_STOP_RISK"
-            elif entry_low * 0.990 <= price <= entry_high * 1.010:
-                entry_status = "IN_ZONE"
-            else:
-                entry_status = "PULLBACK"
-
-            flow_conflict = bool(cvd_slope > 0.15 and rvol >= 0.85)
-            ext_127 = max(crt_low - max(crt_range * 0.272, entry_mid * 0.035), 1e-9)
-            ext_161 = max(crt_low - max(crt_range * 0.618, entry_mid * 0.07), 1e-9)
-            raw_cands = [crt_50, crt_low, ext_127, ext_161, max(entry_mid * 0.85, 1e-9)]
-            zone_src = "1H_CRT_HIGH_GRAB + 15M_SHIFT + 50%_LEVEL"
-
-        alignment_status = "MIXED_FLOW" if flow_conflict else "ALIGNED"
-        flow_adj = -5.0 if flow_conflict else 0.0
+        # Scoring (0..100)
+        p_sweep = 35.0 if sweep_ok else 0.0
+        p_struct = 35.0 if struct_ok else (10.0 if within_3 else 0.0)
+        p_trend = 15.0 if trend_aligned else (5.0 if h4_bias == "NEUTRAL" else 0.0)
+        p_vol = 10.0 if rvol >= 1.0 else 5.0
+        p_btc = 5.0 if (btc_bullish is not False if is_long else btc_bullish is False) else 2.0
 
         total_score = int(
-            round(
-                min(
-                    max(p_range + p_grab + p_50 + p_flow + p_btc + flow_adj, 0.0),
-                    100.0,
-                )
-            )
+            round(min(max(p_sweep + p_struct + p_trend + p_vol + p_btc, 0.0), 100.0))
         )
 
-        risk_dist = max(abs(entry_mid - stop_loss), entry_mid * 0.002)
-        risk_pct = (risk_dist / max(entry_mid, 1e-9)) * 100.0
-        tp1, tp2, tp3, tp4 = self._build_ordered_targets(
-            is_long=is_long,
-            entry_mid=entry_mid,
-            risk_dist=risk_dist,
-            raw_candidates=raw_cands,
-        )
-        tp2_rr = abs(tp2 - entry_mid) / max(risk_dist, 1e-9)
-
-        # Mandatory Gatekeepers: Grab + Shift + Valid Zone
-        block_reasons: List[str] = []
-        if not grab_ok:
-            block_reasons.append("No 15M/1H Liquidity Grab")
-        if not shift_ok:
-            block_reasons.append("No 15M Structural Shift")
-        if entry_status == "EXTENDED_STOP_RISK":
-            block_reasons.append("Price past stop/invalidation level")
-        elif entry_status == "PULLBACK":
-            block_reasons.append("Price outside entry zone (awaiting retest)")
+        # Strict rejection rules
+        reject_reasons: List[str] = []
+        if true_break and not sweep_ok:
+            reject_reasons.append("True breakout closed outside level (rejected)")
+        if not sweep_ok:
+            reject_reasons.append("No valid Liquidity Sweep reclaim")
+        if not within_3:
+            reject_reasons.append("BOS/CHoCH window (>3 candles since reclaim) expired")
+        elif not struct_ok:
+            reject_reasons.append("Waiting for BOS/CHoCH confirmation within 3 candles")
         if risk_pct > self.max_stop_pct:
-            block_reasons.append(f"Stop too wide ({risk_pct:.2f}% > {self.max_stop_pct:.2f}%)")
-        if tp2_rr < self.min_rr_ratio:
-            block_reasons.append(f"R:R below 2:1 ({tp2_rr:.2f})")
+            reject_reasons.append(f"2*ATR stop > {self.max_stop_pct:.2f}% ({risk_pct:.2f}%)")
+        if funding_rate is not None and float(funding_rate) > self.max_funding_rate:
+            reject_reasons.append(f"Funding rate > 0.1% ({float(funding_rate)*100:.3f}%)")
+        if volume_24h_usd is not None and float(volume_24h_usd) < self.min_volume_24h_usd:
+            reject_reasons.append("24h volume < $50M")
         if total_score < self.min_score:
-            block_reasons.append(f"Score below {self.min_score} ({total_score}/100)")
+            reject_reasons.append(f"Score below {self.min_score} ({total_score}/100)")
+
+        entry_status = "LIMIT_0.5ATR" if (sweep_ok and struct_ok) else "WAIT_CONFIRM"
+        alignment_status = (
+            "ALIGNED_4H"
+            if trend_aligned
+            else ("COUNTER_4H_HALF_RISK" if trend_counter else "NEUTRAL_4H")
+        )
+        filter_path = (
+            f"Sweep({'OK' if sweep_ok else 'NO'}) -> Reclaim -> {struct_type if struct_ok else 'NO_BOS_CHOCH'} -> 4H:{h4_bias}"
+        )
 
         return {
             "direction": direction,
             "score": total_score,
             "entry_low": round(entry_low, 8),
             "entry_high": round(entry_high, 8),
-            "entry_price": round(entry_mid, 8),
+            "entry_price": round(limit_entry, 8),
             "entry_status": entry_status,
             "alignment_status": alignment_status,
             "stop_loss": round(stop_loss, 8),
@@ -489,17 +437,21 @@ class StrategyEngine:
             "tp2_rr": round(tp2_rr, 2),
             "risk_pct": round(risk_pct, 2),
             "zone_source": zone_src,
-            "grab_ok": grab_ok,
-            "shift_ok": shift_ok,
-            "lvl50_ok": lvl50_ok,
-            "flow_ok": not flow_conflict,
-            "chase_reasons": block_reasons,
+            "sweep_ok": sweep_ok,
+            "struct_ok": struct_ok,
+            "within_3": within_3,
+            "struct_type": struct_type,
+            "swept_level": swept_level,
+            "trend_aligned": trend_aligned,
+            "trend_counter": trend_counter,
+            "filter_path": filter_path,
+            "chase_reasons": reject_reasons,
             "breakdown": {
-                "CRT_1H": p_range,
-                "Grab_15M": p_grab,
-                "Level_50": p_50,
-                "Flow_Vol": p_flow,
-                "BTC_Context": p_btc,
+                "Sweep": p_sweep,
+                "BOS_CHoCH": p_struct,
+                "Trend_4H": p_trend,
+                "Volume": p_vol,
+                "BTC": p_btc,
             },
         }
 
@@ -511,8 +463,8 @@ class StrategyEngine:
         if score >= 80:
             return "GOOD"
         if score >= 75:
-            return "SWING_READY"
-        if score >= 65:
+            return "QUALIFIED"
+        if score >= 60:
             return "WATCH"
         return "REJECTED"
 
@@ -522,24 +474,26 @@ class StrategyEngine:
         stop_loss: float,
         risk_pct: Optional[float] = None,
         regime: str = "Sideways Market",
+        halve_size: bool = False,
     ) -> Dict[str, Any]:
         entry = max(float(entry_price or 0.0), 1e-9)
         sl = float(stop_loss or entry * 0.98)
-        dist = max(abs(entry - sl), entry * 0.002)
+        dist = max(abs(entry - sl), entry * 0.001)
         risk_pct_val = (dist / entry) * 100.0
 
         req_risk = self.default_risk_pct if risk_pct is None else float(risk_pct)
         if req_risk > 1.0:
             req_risk = req_risk / 100.0
-        eff_risk = min(max(req_risk, 0.001), self.max_risk_cap_pct)
+        eff_risk = min(max(req_risk, 0.01), self.max_risk_cap_pct)
+        if halve_size:
+            eff_risk = eff_risk * 0.5
 
         if regime == "High Volatility":
-            eff_risk = min(eff_risk, 0.005)
-            lev_txt = "2x (متحفظة — تقلب مرتفع)"
+            lev_txt = "2x (حذر — تقلب مرتفع)"
         elif regime in ("Strong Bullish Trend", "Strong Bearish Trend"):
-            lev_txt = "3x (معتدلة — اتجاه قوي)"
+            lev_txt = "3x (معتدل — اتجاه قوي)"
         else:
-            lev_txt = "2x (معتدلة)"
+            lev_txt = "2x (معتدل)"
 
         risk_cash = self.capital * eff_risk
         total_cost_factor = (
@@ -567,6 +521,10 @@ class StrategyEngine:
         current_price: float,
         candles_15m: Optional[List[Any]] = None,
     ) -> Dict[str, Any]:
+        """
+        At +1R (TP1): close half position, move stop to Breakeven.
+        Final target: 2R-3R (TP2..TP4) or exit on close below/above EMA20.
+        """
         side = str(direction or "LONG").upper()
         entry = float(entry_price or 0.0)
         sl = float(stop_loss or 0.0)
@@ -578,79 +536,114 @@ class StrategyEngine:
         tp4 = float(tps[3]) if len(tps) > 3 and tps[3] is not None else tp3
 
         if entry <= 0 or cur <= 0:
-            return {"action": "HOLD", "new_stop_loss": sl, "message": ""}
+            return {"action": "HOLD", "new_stop_loss": sl, "r_result": 0.0, "message": ""}
+
+        risk_per_unit = max(abs(entry - sl), entry * 0.001) if sl > 0 else entry * 0.01
+
+        ema20_breach = False
+        if candles_15m:
+            df_c = self._closed_df(self.prepare_dataframe(candles_15m))
+            if len(df_c) >= 5:
+                ema20_val = float(self.calculate_ema(df_c["close"], min(20, len(df_c))).iloc[-1])
+                last_close = float(df_c["close"].iloc[-1])
+                if side == "LONG" and last_close < ema20_val:
+                    ema20_breach = True
+                elif side == "SHORT" and last_close > ema20_val:
+                    ema20_breach = True
 
         if side == "LONG":
+            r_now = (cur - entry) / risk_per_unit
             if sl > 0 and cur <= sl:
+                r_hit = -1.0 if sl < entry else round((sl - entry) / risk_per_unit, 2)
                 return {
                     "action": "STOP_HIT",
                     "new_stop_loss": sl,
-                    "message": "❌ تم ملامسة/كسر وقف الخسارة وإبطال الصفقة.",
+                    "r_result": r_hit,
+                    "message": f"❌ تم ملامسة/كسر وقف الخسارة ({r_hit:+.2f}R) وإغلاق الصفقة.",
                 }
             if tp4 > 0 and cur >= tp4:
                 return {
                     "action": "TP4_REACHED",
-                    "new_stop_loss": max(sl, tp3 if tp3 > 0 else entry),
-                    "message": "🏆 تحقق هدف السيولة الرابع (TP4) بالكامل.",
+                    "new_stop_loss": max(sl, tp2 if tp2 > 0 else entry),
+                    "r_result": 3.0,
+                    "message": "🏆 تحقق الهدف النهائي (3R / TP4) بالكامل.",
                 }
             if tp3 > 0 and cur >= tp3:
                 return {
                     "action": "TP3_REACHED",
-                    "new_stop_loss": max(sl, tp2 if tp2 > 0 else entry),
-                    "message": "🏁 تحقق الهدف الثالث (TP3) وتأمين الوقف عند TP2.",
+                    "new_stop_loss": max(sl, tp1 if tp1 > 0 else entry),
+                    "r_result": 2.5,
+                    "message": "🥉 تحقق هدف (2.5R / TP3) — استمر نحو 3R أو راقب EMA20.",
                 }
             if tp2 > 0 and cur >= tp2:
                 return {
                     "action": "TP2_REACHED",
                     "new_stop_loss": max(sl, tp1 if tp1 > 0 else entry),
-                    "message": "🥈 تحقق الهدف الثاني (TP2 / 2R) وتأمين الوقف عند TP1.",
+                    "r_result": 2.0,
+                    "message": "🥈 تحقق هدف (2R / TP2) — يمكن جني الربح أو المتابعة حتى 3R / كسر EMA20.",
+                }
+            if ema20_breach and cur > entry:
+                return {
+                    "action": "EMA20_EXIT",
+                    "new_stop_loss": cur,
+                    "r_result": round(max(r_now, 0.0), 2),
+                    "message": f"📉 إغلاق أسفل EMA20 — خروج تأميني بعائد ({r_now:+.2f}R).",
                 }
             if tp1 > 0 and cur >= tp1:
                 return {
                     "action": "TP1_REACHED",
                     "new_stop_loss": max(sl, entry),
-                    "message": "🥇 تحقق الهدف الأول (TP1) — يُنصح بتأمين جزء من الربح ونقل الوقف إلى الدخول.",
+                    "r_result": 1.0,
+                    "message": "🥇 تحقق (+1R): أغلق نصف المركز وانقل وقف الخسارة إلى نقطة التعادل (Breakeven).",
                 }
         else:
+            r_now = (entry - cur) / risk_per_unit
             if sl > 0 and cur >= sl:
+                r_hit = -1.0 if sl > entry else round((entry - sl) / risk_per_unit, 2)
                 return {
                     "action": "STOP_HIT",
                     "new_stop_loss": sl,
-                    "message": "❌ تم ملامسة/اختراق وقف الخسارة وإبطال الصفقة.",
+                    "r_result": r_hit,
+                    "message": f"❌ تم ملامسة/اختراق وقف الخسارة ({r_hit:+.2f}R) وإغلاق الصفقة.",
                 }
             if tp4 > 0 and cur <= tp4:
-                cand_sl = tp3 if tp3 > 0 else entry
-                new_sl = min(sl, cand_sl) if sl > 0 else cand_sl
                 return {
                     "action": "TP4_REACHED",
-                    "new_stop_loss": new_sl,
-                    "message": "🏆 تحقق هدف السيولة الرابع (TP4) بالكامل.",
+                    "new_stop_loss": min(sl, tp2) if (sl > 0 and tp2 > 0) else entry,
+                    "r_result": 3.0,
+                    "message": "🏆 تحقق الهدف النهائي (3R / TP4) بالكامل.",
                 }
             if tp3 > 0 and cur <= tp3:
-                cand_sl = tp2 if tp2 > 0 else entry
-                new_sl = min(sl, cand_sl) if sl > 0 else cand_sl
                 return {
                     "action": "TP3_REACHED",
-                    "new_stop_loss": new_sl,
-                    "message": "🏁 تحقق الهدف الثالث (TP3) وتأمين الوقف عند TP2.",
+                    "new_stop_loss": min(sl, tp1) if (sl > 0 and tp1 > 0) else entry,
+                    "r_result": 2.5,
+                    "message": "🥉 تحقق هدف (2.5R / TP3) — استمر نحو 3R أو راقب EMA20.",
                 }
             if tp2 > 0 and cur <= tp2:
-                cand_sl = tp1 if tp1 > 0 else entry
-                new_sl = min(sl, cand_sl) if sl > 0 else cand_sl
                 return {
                     "action": "TP2_REACHED",
-                    "new_stop_loss": new_sl,
-                    "message": "🥈 تحقق الهدف الثاني (TP2 / 2R) وتأمين الوقف عند TP1.",
+                    "new_stop_loss": min(sl, tp1) if (sl > 0 and tp1 > 0) else entry,
+                    "r_result": 2.0,
+                    "message": "🥈 تحقق هدف (2R / TP2) — يمكن جني الربح أو المتابعة حتى 3R / اختراق EMA20.",
+                }
+            if ema20_breach and cur < entry:
+                return {
+                    "action": "EMA20_EXIT",
+                    "new_stop_loss": cur,
+                    "r_result": round(max(r_now, 0.0), 2),
+                    "message": f"📈 إغلاق أعلى EMA20 — خروج تأميني بعائد ({r_now:+.2f}R).",
                 }
             if tp1 > 0 and cur <= tp1:
-                new_sl = min(sl, entry) if sl > 0 else entry
+                be_sl = entry if sl <= 0 or sl > entry else sl
                 return {
                     "action": "TP1_REACHED",
-                    "new_stop_loss": new_sl,
-                    "message": "🥇 تحقق الهدف الأول (TP1) — يُنصح بتأمين جزء من الربح ونقل الوقف إلى الدخول.",
+                    "new_stop_loss": be_sl,
+                    "r_result": 1.0,
+                    "message": "🥇 تحقق (+1R): أغلق نصف المركز وانقل وقف الخسارة إلى نقطة التعادل (Breakeven).",
                 }
 
-        return {"action": "HOLD", "new_stop_loss": sl, "message": ""}
+        return {"action": "HOLD", "new_stop_loss": sl, "r_result": 0.0, "message": ""}
 
     def analyze_multi_timeframe(
         self,
@@ -661,19 +654,32 @@ class StrategyEngine:
         asset_type: str = "crypto",
         btc_bullish: Optional[bool] = True,
         btc_closes: Optional[List[float]] = None,
+        funding_rate: Optional[float] = None,
+        volume_24h_usd: Optional[float] = None,
     ) -> Tuple[str, float, Dict[str, Any]]:
         df_1h_raw = self.prepare_dataframe(ohlcv_1h)
         df_15m_raw = self.prepare_dataframe(ohlcv_15m)
         df_4h_raw = self.prepare_dataframe(ohlcv_4h)
 
-        df_1h = self._closed_df(df_1h_raw) if len(df_1h_raw) >= 4 else None
+        df_1h = self._closed_df(df_1h_raw) if len(df_1h_raw) >= 6 else None
         df_4h = self._closed_df(df_4h_raw)
         if len(df_4h) < 5 and df_1h is not None and len(df_1h) >= 6:
             df_4h = df_1h
 
         df_15m = self._closed_df(df_15m_raw) if len(df_15m_raw) >= 6 else None
 
-        if len(df_4h) < 5 and (df_1h is None or len(df_1h) < 5):
+        # Primary signal timeframe: 1H if available, else 15M, else 4H
+        if df_1h is not None and len(df_1h) >= 6:
+            exec_df = df_1h
+            tf_label = "1H"
+        elif df_15m is not None and len(df_15m) >= 6:
+            exec_df = df_15m
+            tf_label = "15M"
+        else:
+            exec_df = df_4h
+            tf_label = "4H"
+
+        if len(df_4h) < 5 and len(exec_df) < 5:
             price = (
                 float(df_1h_raw["close"].iloc[-1])
                 if not df_1h_raw.empty
@@ -689,7 +695,7 @@ class StrategyEngine:
                     "details": {
                         "quality": "REJECTED",
                         "regime": "Sideways Market",
-                        "best_candidate": "1H-CRT-15M-GRAB-50",
+                        "best_candidate": "SWEEP-BOS-CHOCH-ATR",
                         "diagnostics": {
                             "LONG": {
                                 "1m": "NO_DATA",
@@ -708,39 +714,52 @@ class StrategyEngine:
                 },
             )
 
-        ref_price_df = df_15m if (df_15m is not None and not df_15m.empty) else (df_1h if df_1h is not None else df_4h)
-        price = float(ref_price_df["close"].iloc[-1])
+        live_price = (
+            float(df_15m_raw["close"].iloc[-1])
+            if not df_15m_raw.empty
+            else (
+                float(df_1h_raw["close"].iloc[-1])
+                if not df_1h_raw.empty
+                else float(exec_df["close"].iloc[-1])
+            )
+        )
+        closed_price = float(exec_df["close"].iloc[-1])
 
         atr_4h_s = self._calculate_atr(df_4h, 14)
-        atr = (
-            float(atr_4h_s.iloc[-1])
-            if not atr_4h_s.empty
-            else max(price * 0.015, 1e-8)
-        )
+        atr_4h = float(atr_4h_s.iloc[-1]) if not atr_4h_s.empty else max(closed_price * 0.01, 1e-8)
+
+        atr_tf_s = self._calculate_atr(exec_df, 14)
+        atr_tf = float(atr_tf_s.iloc[-1]) if not atr_tf_s.empty else atr_4h
+
         adx = self._calculate_adx(df_4h, 14)
-        regime = self._classify_regime(df_4h, adx, atr)
-        crt_1h = self._crt_1h_range(df_1h, df_4h)
-        exec_15m = self._analyze_15m_crt_grab(
-            df_15m, df_1h if df_1h is not None else df_4h, crt_1h
-        )
+        regime = self._classify_regime(df_4h, adx, atr_4h)
+        bias_4h = self._trend_4h_bias(df_4h)
+        struct_info = self._detect_sweep_and_structure(exec_df)
 
         cand_long = self._evaluate_direction(
-            "LONG", price, atr, regime, crt_1h, exec_15m, btc_bullish
+            "LONG",
+            live_price,
+            atr_tf,
+            regime,
+            struct_info,
+            bias_4h,
+            btc_bullish,
+            funding_rate=funding_rate,
+            volume_24h_usd=volume_24h_usd,
         )
         cand_short = self._evaluate_direction(
-            "SHORT", price, atr, regime, crt_1h, exec_15m, btc_bullish
+            "SHORT",
+            live_price,
+            atr_tf,
+            regime,
+            struct_info,
+            bias_4h,
+            btc_bullish,
+            funding_rate=funding_rate,
+            volume_24h_usd=volume_24h_usd,
         )
 
-        # Prefer valid candidate with zero block reasons first, then highest score
-        long_valid = len(cand_long["chase_reasons"]) == 0
-        short_valid = len(cand_short["chase_reasons"]) == 0
-        if long_valid and not short_valid:
-            best = cand_long
-        elif short_valid and not long_valid:
-            best = cand_short
-        else:
-            best = cand_long if cand_long["score"] >= cand_short["score"] else cand_short
-
+        best = cand_long if cand_long["score"] >= cand_short["score"] else cand_short
         chosen_dir = best["direction"]
         chosen_score = int(best["score"])
         tier = self._quality_tier(chosen_score)
@@ -748,44 +767,44 @@ class StrategyEngine:
         is_crypto_ok = str(asset_type or "crypto").lower() == "crypto"
         qualified = (
             is_crypto_ok
+            and best["sweep_ok"]
+            and best["struct_ok"]
+            and best["within_3"]
             and chosen_score >= self.min_score
             and len(best["chase_reasons"]) == 0
         )
 
-        rvol_val = float(exec_15m.get("rvol") or 1.0)
-        vol_label = (
-            f"RVOL {rvol_val:.2f}x (Spike)"
-            if rvol_val >= 2.0
-            else (f"RVOL {rvol_val:.2f}x (Confirmed)" if rvol_val >= 0.85 else f"RVOL {rvol_val:.2f}x (Low)")
-        )
-        tf_align = (
-            f"1H CRT Range | 15M Grab:{'YES' if best['grab_ok'] else 'NO'} | "
-            f"Shift:{'YES' if best['shift_ok'] else 'NO'} | 50%:{crt_1h['crt_50']:.6g}"
-        )
-        liq_desc = (
-            f"1H High @ {crt_1h['crt_high']:.6g} | 50% @ {crt_1h['crt_50']:.6g} | 1H Low @ {crt_1h['crt_low']:.6g}"
-        )
         risk_rm = self.calculate_risk_management(
             entry_price=best["entry_price"],
             stop_loss=best["stop_loss"],
             risk_pct=self.default_risk_pct,
             regime=regime,
+            halve_size=bool(best["trend_counter"]),
         )
 
-        evidence_str = f"{best['zone_source']} + {vol_label}"
+        rvol_val = float(struct_info.get("rvol") or 1.0)
+        vol_label = f"RVOL {rvol_val:.2f}x"
+        tf_align = (
+            f"TF:{tf_label} | ATR({tf_label}):{atr_tf:.6g} | "
+            f"Sweep:{'YES' if best['sweep_ok'] else 'NO'} | Struct:{best['struct_type']}"
+        )
+        liq_desc = (
+            f"Swept Level @ {best['swept_level']:.6g} | 4H {bias_4h['bias']} (EMA50/200)"
+        )
+        evidence_str = f"{best['filter_path']} | Limit 0.5*ATR & Stop 2*ATR ({tf_label})"
 
         diagnostics = {
             "LONG": {
-                "1m": f"Regime: {regime} | ADX: {adx:.1f}",
-                "1w": f"1H Low:{crt_1h['crt_low']:.6g} | 50%:{crt_1h['crt_50']:.6g} | 1H High:{crt_1h['crt_high']:.6g}",
-                "1d": f"{vol_label} | NormCVD:{exec_15m['cvd_slope']:.2f}",
-                "15m": f"GrabLow:{exec_15m['grab_low_15m']} | Shift:{exec_15m['shift_bull_15m']} | LongScore:{cand_long['score']}/100",
+                "1m": f"Regime: {regime} | ADX: {adx:.1f} | 4H Bias: {bias_4h['bias']}",
+                "1w": f"SweptLow:{struct_info['bull_level']:.6g} | SwingHigh:{struct_info['recent_high']:.6g}",
+                "1d": f"{vol_label} | ATR({tf_label}):{atr_tf:.6g} | Stop2ATR:{cand_long['risk_pct']:.2f}%",
+                "15m": f"Sweep:{cand_long['sweep_ok']} | Struct:{cand_long['struct_ok']}({cand_long['struct_type']}) | Score:{cand_long['score']}/100",
             },
             "SHORT": {
-                "1m": f"Regime: {regime} | ADX: {adx:.1f}",
-                "1w": f"1H Low:{crt_1h['crt_low']:.6g} | 50%:{crt_1h['crt_50']:.6g} | 1H High:{crt_1h['crt_high']:.6g}",
-                "1d": f"{vol_label} | NormCVD:{exec_15m['cvd_slope']:.2f}",
-                "15m": f"GrabHigh:{exec_15m['grab_high_15m']} | Shift:{exec_15m['shift_bear_15m']} | ShortScore:{cand_short['score']}/100",
+                "1m": f"Regime: {regime} | ADX: {adx:.1f} | 4H Bias: {bias_4h['bias']}",
+                "1w": f"SweptHigh:{struct_info['bear_level']:.6g} | SwingLow:{struct_info['recent_low']:.6g}",
+                "1d": f"{vol_label} | ATR({tf_label}):{atr_tf:.6g} | Stop2ATR:{cand_short['risk_pct']:.2f}%",
+                "15m": f"Sweep:{cand_short['sweep_ok']} | Struct:{cand_short['struct_ok']}({cand_short['struct_type']}) | Score:{cand_short['score']}/100",
             },
         }
 
@@ -802,20 +821,16 @@ class StrategyEngine:
             "position_size_units": risk_rm["position_size_units"],
             "risk_pct": best["risk_pct"],
             "rvol": rvol_val,
-            "obv_aligned": best["flow_ok"],
-            "ignition_ready": bool(
-                exec_15m.get("vol_spike")
-                and best["grab_ok"]
-                and best["shift_ok"]
-                and len(best["chase_reasons"]) == 0
-            ),
+            "obv_aligned": bool(best["sweep_ok"] and best["struct_ok"]),
+            "ignition_ready": bool(best["sweep_ok"] and best["struct_ok"] and best["trend_aligned"]),
             "confirmation_evidence": evidence_str,
-            "best_candidate": f"1H-CRT-15M-GRAB-50-{chosen_dir} ({chosen_score}/100)",
+            "best_candidate": f"SWEEP-RECLAIM-{best['struct_type']}-{chosen_dir} ({chosen_score}/100)",
+            "filter_path": best["filter_path"],
             "tp4": best["tp4"],
             "final_target": best["final_target"],
             "rr_ratio": f"1 : {best['tp2_rr']:.2f}",
             "invalidation_level": best["stop_loss"],
-            "time_window": "Swing / Intraday CRT (أو إلغاء فوري عند كسر مستوى الإبطال)",
+            "time_window": "Limit 0.5*ATR (إلغاء الأمر إذا لم يُنفذ خلال 4 ساعات) | +1R نصف المركز ووقف تعادل",
             "score_breakdown": best["breakdown"],
             "news_filter": self.news_filter_status,
             "oi_status": self.oi_status,
@@ -824,10 +839,9 @@ class StrategyEngine:
 
         if qualified:
             reason_txt = (
-                f"1H-CRT-15M-GRAB-50 {chosen_dir} [{tier}] [{best['entry_status']}/{best['alignment_status']}] in {regime} | "
-                f"CRT_1H:{best['breakdown']['CRT_1H']:.0f}/22, Grab_15M:{best['breakdown']['Grab_15M']:.0f}/28, "
-                f"50%_Lvl:{best['breakdown']['Level_50']:.0f}/24, Flow:{best['breakdown']['Flow_Vol']:.0f}/16, "
-                f"BTC:{best['breakdown']['BTC_Context']:.0f}/10"
+                f"SWEEP+RECLAIM+{best['struct_type']} {chosen_dir} [{tier}] [{best['alignment_status']}] | "
+                f"Sweep:{best['breakdown']['Sweep']:.0f}/35, Struct:{best['breakdown']['BOS_CHoCH']:.0f}/35, "
+                f"4H:{best['breakdown']['Trend_4H']:.0f}/15, Vol:{best['breakdown']['Volume']:.0f}/10, BTC:{best['breakdown']['BTC']:.0f}/5"
             )
             signal_payload: Dict[str, Any] = {
                 "signal_id": uuid.uuid4().hex[:16],
@@ -844,22 +858,20 @@ class StrategyEngine:
                 "final_target": best["final_target"],
                 "rr_ratio": f"1 : {best['tp2_rr']:.2f}",
                 "invalidation_level": best["stop_loss"],
-                "signal_expiry": "Swing / Intraday CRT (أو إلغاء فوري عند كسر مستوى الإبطال)",
+                "signal_expiry": "Limit 0.5*ATR (إلغاء الأمر إذا لم يُنفذ خلال 4 ساعات)",
                 "zone_source": best["zone_source"],
+                "filter_path": best["filter_path"],
                 "reason": reason_txt,
                 "details": details,
             }
             logger.info(
-                "1H-CRT-15M-GRAB-50 ACCEPTED %s score=%s/100 entry=%s align=%s regime=%s rvol=%.2fx rr=%.2f",
+                "SWEEP-STRUCT-ATR ACCEPTED %s score=%s/100 path=%s stop_pct=%.2f%%",
                 chosen_dir,
                 chosen_score,
-                best["entry_status"],
-                best["alignment_status"],
-                regime,
-                rvol_val,
-                best["tp2_rr"],
+                best["filter_path"],
+                best["risk_pct"],
             )
-            return chosen_dir, price, signal_payload
+            return chosen_dir, closed_price, signal_payload
 
         block_note = (
             "Non-crypto asset filtered out"
@@ -871,15 +883,9 @@ class StrategyEngine:
             )
         )
         wait_reason = f"WAIT — NO TRADE ({block_note} | {regime})"
-        logger.debug(
-            "1H-CRT-15M-GRAB-50 REJECTED candidate=%s score=%s/100 reason=%s",
-            best["direction"],
-            chosen_score,
-            block_note,
-        )
         return (
             "WAIT",
-            price,
+            closed_price,
             {
                 "direction": "WAIT",
                 "score": chosen_score,
