@@ -6,17 +6,20 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("SweepStructureAtrEngine")
+logger = logging.getLogger("ExactSweepStructureAtrEngine")
 
 
 class StrategyEngine:
     """
-    MY EXPERT - LIQUIDITY SWEEP + STRUCTURE CONFIRMATION (SMC + ATR)
-    1. Filter 1: Liquidity Sweep of swing high/low with close back inside level (reject true breakouts).
-    2. Filter 2: BOS / CHoCH confirmation within 3 candles after reclaim.
-    3. Filter 3: 4H EMA50 vs EMA200 bias (halves position size on counter-trend if allowed).
-    4. Execution & Risk: Stop = 2*ATR (<= 3.0% of entry), Limit Entry = 0.5*ATR from current price (4h expiry),
-       +1R half-close & Breakeven, Final Target 2R-3R or EMA20 close, risk 1%-2%.
+    Exact implementation of:
+    Liquidity Sweep + Structure Confirmation (SMC + ATR)
+    - Filter 1: Sweep structural swing high/low and close back inside level (reject true breakout outside).
+    - Filter 2: BOS or CHoCH within 3 candles after reclaim.
+    - Filter 3: 4H EMA50 vs EMA200 bias.
+    - Stop Loss: 2 * ATR on the signal timeframe (reject if > 3% of entry).
+    - Entry: Limit order at 0.5 * ATR from current price (cancel if unfilled within 4 hours).
+    - Take Profit: At +1R close half position & move SL to Breakeven; final target 2R-3R or close beyond EMA20.
+    - Risk: 1% to 2% per trade, max 3 concurrent positions on the same symbol.
     """
 
     def __init__(
@@ -33,9 +36,9 @@ class StrategyEngine:
         if raw_risk > 1.0:
             raw_risk = raw_risk / 100.0
         self.default_risk_pct = min(max(raw_risk, 0.01), 0.02)
-        self.max_risk_cap_pct = min(
-            max(float(max_auto_risk_pct or 2.0), 1.0), 2.0
-        ) / 100.0
+        self.max_risk_cap_pct = (
+            min(max(float(max_auto_risk_pct or 2.0), 1.0), 2.0) / 100.0
+        )
         self.risk_per_trade = self.default_risk_pct
         self.min_score = max(int(min_score if min_score is not None else 75), 0)
         self.auto_min_score = max(
@@ -174,10 +177,9 @@ class StrategyEngine:
 
     def _detect_sweep_and_structure(self, df: pd.DataFrame) -> Dict[str, Any]:
         """
-        Detects:
-        - Filter 1: Liquidity Sweep of prior structural swing low/high with close back inside level.
-          Rejects true breakouts that close outside the swept level on the sweep candle.
-        - Filter 2: BOS / CHoCH confirmation within 3 candles after reclaim.
+        Filter 1: Liquidity Sweep of prior structural level with candle close back inside level.
+                  Reject true breakouts that close outside the swept level.
+        Filter 2: BOS / CHoCH confirmation within 3 candles from reclaim.
         """
         n = len(df)
         highs = df["high"].astype(float).values
@@ -196,7 +198,6 @@ class StrategyEngine:
         )
         rvol = float(vols[-1]) / max(avg_vol, 1e-9)
 
-        # Bullish sweep: look back up to 6 candles for a sweep of prior swing low with close >= level
         bull_sweep_idx: Optional[int] = None
         bull_level: Optional[float] = None
         bull_true_break = False
@@ -207,18 +208,14 @@ class StrategyEngine:
             if len(ref_slice_low) < 2:
                 continue
             struct_low = float(np.min(ref_slice_low))
-            # Check if candle idx pierced below struct_low
             if lows[idx] < struct_low:
                 if closes[idx] >= struct_low:
-                    # Closed back inside level -> valid sweep reclaim
                     bull_sweep_idx = idx
                     bull_level = struct_low
                     bull_true_break = False
                 else:
-                    # Closed outside level -> true breakdown
                     bull_true_break = True
 
-        # Bearish sweep: look back up to 6 candles for a sweep of prior swing high with close <= level
         bear_sweep_idx: Optional[int] = None
         bear_level: Optional[float] = None
         bear_true_break = False
@@ -236,7 +233,6 @@ class StrategyEngine:
                 else:
                     bear_true_break = True
 
-        # Filter 2: BOS / CHoCH within 3 candles from sweep reclaim
         bull_confirmed = False
         bull_struct_type = "NONE"
         bull_within_3 = False
@@ -298,21 +294,15 @@ class StrategyEngine:
             "bear_struct_type": bear_struct_type,
         }
 
-    def _classify_regime(self, df_4h: pd.DataFrame, adx: float, atr: float) -> str:
-        closes = df_4h["close"].astype(float)
-        last_c = float(closes.iloc[-1])
-        atr_pct = (atr / max(last_c, 1e-9)) * 100.0
-        ema50 = float(self.calculate_ema(closes, min(50, len(closes))).iloc[-1])
-
-        if atr_pct >= 5.0:
-            return "High Volatility"
-        if atr_pct <= 0.8:
-            return "Low Volatility"
-        if adx >= 22.0 and last_c > ema50:
-            return "Strong Bullish Trend"
-        if adx >= 22.0 and last_c < ema50:
-            return "Strong Bearish Trend"
-        return "Sideways Market"
+    def _classify_regime(self, bias_4h: Dict[str, Any], adx: float, atr_pct: float) -> str:
+        bias = str(bias_4h.get("bias") or "NEUTRAL")
+        if atr_pct > 3.0:
+            return "High Volatility (>3% 2*ATR)"
+        if bias == "BULLISH":
+            return "4H Bullish (EMA50 > EMA200)"
+        if bias == "BEARISH":
+            return "4H Bearish (EMA50 < EMA200)"
+        return "4H Neutral (EMA50 ≈ EMA200)"
 
     def _evaluate_direction(
         self,
@@ -350,7 +340,6 @@ class StrategyEngine:
             trend_aligned = h4_bias == "BEARISH"
             trend_counter = h4_bias == "BULLISH"
 
-        # Limit order at 0.5 * ATR from current price
         limit_offset = 0.5 * atr_val
         if is_long:
             limit_entry = max(live_price - limit_offset, 1e-9)
@@ -358,11 +347,11 @@ class StrategyEngine:
             entry_high = max(limit_entry, live_price)
             stop_loss = max(limit_entry - (2.0 * atr_val), 1e-9)
             risk_dist = max(limit_entry - stop_loss, limit_entry * 0.001)
-            tp1 = limit_entry + (1.0 * risk_dist)   # +1R: half position + Breakeven
+            tp1 = limit_entry + (1.0 * risk_dist)   # +1R: close half + Breakeven
             tp2 = limit_entry + (2.0 * risk_dist)   # 2R
             tp3 = limit_entry + (2.5 * risk_dist)   # 2.5R
             tp4 = limit_entry + (3.0 * risk_dist)   # 3R
-            zone_src = f"LIMIT 0.5*ATR + SWEEP + {struct_type if struct_ok else 'PENDING_STRUCT'}"
+            zone_src = f"LIMIT 0.5*ATR + SWEEP + {struct_type if struct_ok else 'NO_STRUCT'}"
         else:
             limit_entry = max(live_price + limit_offset, 1e-9)
             entry_low = min(live_price, limit_entry)
@@ -373,25 +362,26 @@ class StrategyEngine:
             tp2 = max(limit_entry - (2.0 * risk_dist), 1e-9)
             tp3 = max(limit_entry - (2.5 * risk_dist), 1e-9)
             tp4 = max(limit_entry - (3.0 * risk_dist), 1e-9)
-            zone_src = f"LIMIT 0.5*ATR + SWEEP + {struct_type if struct_ok else 'PENDING_STRUCT'}"
+            zone_src = f"LIMIT 0.5*ATR + SWEEP + {struct_type if struct_ok else 'NO_STRUCT'}"
 
-        # Stop distance is 2*ATR from entry
         stop_dist_2atr = 2.0 * atr_val
         risk_pct = (stop_dist_2atr / max(limit_entry, 1e-9)) * 100.0
         tp2_rr = abs(tp2 - limit_entry) / max(risk_dist, 1e-9)
 
-        # Scoring (0..100)
         p_sweep = 35.0 if sweep_ok else 0.0
         p_struct = 35.0 if struct_ok else (10.0 if within_3 else 0.0)
         p_trend = 15.0 if trend_aligned else (5.0 if h4_bias == "NEUTRAL" else 0.0)
         p_vol = 10.0 if rvol >= 1.0 else 5.0
-        p_btc = 5.0 if (btc_bullish is not False if is_long else btc_bullish is False) else 2.0
+        p_btc = (
+            5.0
+            if (btc_bullish is not False if is_long else btc_bullish is False)
+            else 2.0
+        )
 
         total_score = int(
             round(min(max(p_sweep + p_struct + p_trend + p_vol + p_btc, 0.0), 100.0))
         )
 
-        # Strict rejection rules
         reject_reasons: List[str] = []
         if true_break and not sweep_ok:
             reject_reasons.append("True breakout closed outside level (rejected)")
@@ -400,11 +390,15 @@ class StrategyEngine:
         if not within_3:
             reject_reasons.append("BOS/CHoCH window (>3 candles since reclaim) expired")
         elif not struct_ok:
-            reject_reasons.append("Waiting for BOS/CHoCH confirmation within 3 candles")
+            reject_reasons.append("Missing BOS/CHoCH confirmation within 3 candles")
         if risk_pct > self.max_stop_pct:
-            reject_reasons.append(f"2*ATR stop > {self.max_stop_pct:.2f}% ({risk_pct:.2f}%)")
+            reject_reasons.append(
+                f"2*ATR stop > {self.max_stop_pct:.2f}% ({risk_pct:.2f}%)"
+            )
         if funding_rate is not None and float(funding_rate) > self.max_funding_rate:
-            reject_reasons.append(f"Funding rate > 0.1% ({float(funding_rate)*100:.3f}%)")
+            reject_reasons.append(
+                f"Funding rate > 0.1% ({float(funding_rate)*100:.3f}%)"
+            )
         if volume_24h_usd is not None and float(volume_24h_usd) < self.min_volume_24h_usd:
             reject_reasons.append("24h volume < $50M")
         if total_score < self.min_score:
@@ -414,10 +408,11 @@ class StrategyEngine:
         alignment_status = (
             "ALIGNED_4H"
             if trend_aligned
-            else ("COUNTER_4H_HALF_RISK" if trend_counter else "NEUTRAL_4H")
+            else ("COUNTER_4H_HALF_SIZE" if trend_counter else "NEUTRAL_4H")
         )
         filter_path = (
-            f"Sweep({'OK' if sweep_ok else 'NO'}) -> Reclaim -> {struct_type if struct_ok else 'NO_BOS_CHOCH'} -> 4H:{h4_bias}"
+            f"Sweep({'OK' if sweep_ok else 'NO'}) -> Reclaim -> "
+            f"{struct_type if struct_ok else 'NO_BOS_CHOCH'} -> 4H:{h4_bias}"
         )
 
         return {
@@ -473,7 +468,7 @@ class StrategyEngine:
         entry_price: float,
         stop_loss: float,
         risk_pct: Optional[float] = None,
-        regime: str = "Sideways Market",
+        regime: str = "4H Neutral",
         halve_size: bool = False,
     ) -> Dict[str, Any]:
         entry = max(float(entry_price or 0.0), 1e-9)
@@ -488,12 +483,7 @@ class StrategyEngine:
         if halve_size:
             eff_risk = eff_risk * 0.5
 
-        if regime == "High Volatility":
-            lev_txt = "2x (حذر — تقلب مرتفع)"
-        elif regime in ("Strong Bullish Trend", "Strong Bearish Trend"):
-            lev_txt = "3x (معتدل — اتجاه قوي)"
-        else:
-            lev_txt = "2x (معتدل)"
+        lev_txt = "2x (منضبط)" if "High Volatility" in regime else "2x-3x (منضبط)"
 
         risk_cash = self.capital * eff_risk
         total_cost_factor = (
@@ -521,10 +511,6 @@ class StrategyEngine:
         current_price: float,
         candles_15m: Optional[List[Any]] = None,
     ) -> Dict[str, Any]:
-        """
-        At +1R (TP1): close half position, move stop to Breakeven.
-        Final target: 2R-3R (TP2..TP4) or exit on close below/above EMA20.
-        """
         side = str(direction or "LONG").upper()
         entry = float(entry_price or 0.0)
         sl = float(stop_loss or 0.0)
@@ -536,7 +522,12 @@ class StrategyEngine:
         tp4 = float(tps[3]) if len(tps) > 3 and tps[3] is not None else tp3
 
         if entry <= 0 or cur <= 0:
-            return {"action": "HOLD", "new_stop_loss": sl, "r_result": 0.0, "message": ""}
+            return {
+                "action": "HOLD",
+                "new_stop_loss": sl,
+                "r_result": 0.0,
+                "message": "",
+            }
 
         risk_per_unit = max(abs(entry - sl), entry * 0.001) if sl > 0 else entry * 0.01
 
@@ -544,7 +535,9 @@ class StrategyEngine:
         if candles_15m:
             df_c = self._closed_df(self.prepare_dataframe(candles_15m))
             if len(df_c) >= 5:
-                ema20_val = float(self.calculate_ema(df_c["close"], min(20, len(df_c))).iloc[-1])
+                ema20_val = float(
+                    self.calculate_ema(df_c["close"], min(20, len(df_c))).iloc[-1]
+                )
                 last_close = float(df_c["close"].iloc[-1])
                 if side == "LONG" and last_close < ema20_val:
                     ema20_breach = True
@@ -573,21 +566,21 @@ class StrategyEngine:
                     "action": "TP3_REACHED",
                     "new_stop_loss": max(sl, tp1 if tp1 > 0 else entry),
                     "r_result": 2.5,
-                    "message": "🥉 تحقق هدف (2.5R / TP3) — استمر نحو 3R أو راقب EMA20.",
+                    "message": "🥉 تحقق هدف (2.5R / TP3) — استمر نحو 3R أو راقب إغلاق EMA20.",
                 }
             if tp2 > 0 and cur >= tp2:
                 return {
                     "action": "TP2_REACHED",
                     "new_stop_loss": max(sl, tp1 if tp1 > 0 else entry),
                     "r_result": 2.0,
-                    "message": "🥈 تحقق هدف (2R / TP2) — يمكن جني الربح أو المتابعة حتى 3R / كسر EMA20.",
+                    "message": "🥈 تحقق هدف (2R / TP2) — يمكن جني الربح أو المتابعة حتى 3R / إغلاق تحت EMA20.",
                 }
             if ema20_breach and cur > entry:
                 return {
                     "action": "EMA20_EXIT",
                     "new_stop_loss": cur,
                     "r_result": round(max(r_now, 0.0), 2),
-                    "message": f"📉 إغلاق أسفل EMA20 — خروج تأميني بعائد ({r_now:+.2f}R).",
+                    "message": f"📉 إغلاق أسفل EMA20 — خروج بعائد ({r_now:+.2f}R).",
                 }
             if tp1 > 0 and cur >= tp1:
                 return {
@@ -618,21 +611,21 @@ class StrategyEngine:
                     "action": "TP3_REACHED",
                     "new_stop_loss": min(sl, tp1) if (sl > 0 and tp1 > 0) else entry,
                     "r_result": 2.5,
-                    "message": "🥉 تحقق هدف (2.5R / TP3) — استمر نحو 3R أو راقب EMA20.",
+                    "message": "🥉 تحقق هدف (2.5R / TP3) — استمر نحو 3R أو راقب إغلاق EMA20.",
                 }
             if tp2 > 0 and cur <= tp2:
                 return {
                     "action": "TP2_REACHED",
                     "new_stop_loss": min(sl, tp1) if (sl > 0 and tp1 > 0) else entry,
                     "r_result": 2.0,
-                    "message": "🥈 تحقق هدف (2R / TP2) — يمكن جني الربح أو المتابعة حتى 3R / اختراق EMA20.",
+                    "message": "🥈 تحقق هدف (2R / TP2) — يمكن جني الربح أو المتابعة حتى 3R / إغلاق فوق EMA20.",
                 }
             if ema20_breach and cur < entry:
                 return {
                     "action": "EMA20_EXIT",
                     "new_stop_loss": cur,
                     "r_result": round(max(r_now, 0.0), 2),
-                    "message": f"📈 إغلاق أعلى EMA20 — خروج تأميني بعائد ({r_now:+.2f}R).",
+                    "message": f"📈 إغلاق أعلى EMA20 — خروج بعائد ({r_now:+.2f}R).",
                 }
             if tp1 > 0 and cur <= tp1:
                 be_sl = entry if sl <= 0 or sl > entry else sl
@@ -643,7 +636,12 @@ class StrategyEngine:
                     "message": "🥇 تحقق (+1R): أغلق نصف المركز وانقل وقف الخسارة إلى نقطة التعادل (Breakeven).",
                 }
 
-        return {"action": "HOLD", "new_stop_loss": sl, "r_result": 0.0, "message": ""}
+        return {
+            "action": "HOLD",
+            "new_stop_loss": sl,
+            "r_result": 0.0,
+            "message": "",
+        }
 
     def analyze_multi_timeframe(
         self,
@@ -668,7 +666,6 @@ class StrategyEngine:
 
         df_15m = self._closed_df(df_15m_raw) if len(df_15m_raw) >= 6 else None
 
-        # Primary signal timeframe: 1H if available, else 15M, else 4H
         if df_1h is not None and len(df_1h) >= 6:
             exec_df = df_1h
             tf_label = "1H"
@@ -683,7 +680,11 @@ class StrategyEngine:
             price = (
                 float(df_1h_raw["close"].iloc[-1])
                 if not df_1h_raw.empty
-                else (float(df_4h_raw["close"].iloc[-1]) if not df_4h_raw.empty else 0.0)
+                else (
+                    float(df_4h_raw["close"].iloc[-1])
+                    if not df_4h_raw.empty
+                    else 0.0
+                )
             )
             return (
                 "WAIT",
@@ -694,8 +695,8 @@ class StrategyEngine:
                     "reason": "WAIT — NO TRADE (Insufficient closed OHLCV bars)",
                     "details": {
                         "quality": "REJECTED",
-                        "regime": "Sideways Market",
-                        "best_candidate": "SWEEP-BOS-CHOCH-ATR",
+                        "regime": "4H Neutral",
+                        "best_candidate": "SWEEP-RECLAIM-BOS-CHOCH-ATR",
                         "diagnostics": {
                             "LONG": {
                                 "1m": "NO_DATA",
@@ -725,15 +726,17 @@ class StrategyEngine:
         )
         closed_price = float(exec_df["close"].iloc[-1])
 
-        atr_4h_s = self._calculate_atr(df_4h, 14)
-        atr_4h = float(atr_4h_s.iloc[-1]) if not atr_4h_s.empty else max(closed_price * 0.01, 1e-8)
-
         atr_tf_s = self._calculate_atr(exec_df, 14)
-        atr_tf = float(atr_tf_s.iloc[-1]) if not atr_tf_s.empty else atr_4h
+        atr_tf = (
+            float(atr_tf_s.iloc[-1])
+            if not atr_tf_s.empty
+            else max(closed_price * 0.008, 1e-8)
+        )
+        atr_pct_2x = ((2.0 * atr_tf) / max(live_price, 1e-9)) * 100.0
 
         adx = self._calculate_adx(df_4h, 14)
-        regime = self._classify_regime(df_4h, adx, atr_4h)
         bias_4h = self._trend_4h_bias(df_4h)
+        regime = self._classify_regime(bias_4h, adx, atr_pct_2x)
         struct_info = self._detect_sweep_and_structure(exec_df)
 
         cand_long = self._evaluate_direction(
@@ -795,13 +798,13 @@ class StrategyEngine:
 
         diagnostics = {
             "LONG": {
-                "1m": f"Regime: {regime} | ADX: {adx:.1f} | 4H Bias: {bias_4h['bias']}",
+                "1m": f"Regime: {regime} | 4H Bias: {bias_4h['bias']}",
                 "1w": f"SweptLow:{struct_info['bull_level']:.6g} | SwingHigh:{struct_info['recent_high']:.6g}",
                 "1d": f"{vol_label} | ATR({tf_label}):{atr_tf:.6g} | Stop2ATR:{cand_long['risk_pct']:.2f}%",
                 "15m": f"Sweep:{cand_long['sweep_ok']} | Struct:{cand_long['struct_ok']}({cand_long['struct_type']}) | Score:{cand_long['score']}/100",
             },
             "SHORT": {
-                "1m": f"Regime: {regime} | ADX: {adx:.1f} | 4H Bias: {bias_4h['bias']}",
+                "1m": f"Regime: {regime} | 4H Bias: {bias_4h['bias']}",
                 "1w": f"SweptHigh:{struct_info['bear_level']:.6g} | SwingLow:{struct_info['recent_low']:.6g}",
                 "1d": f"{vol_label} | ATR({tf_label}):{atr_tf:.6g} | Stop2ATR:{cand_short['risk_pct']:.2f}%",
                 "15m": f"Sweep:{cand_short['sweep_ok']} | Struct:{cand_short['struct_ok']}({cand_short['struct_type']}) | Score:{cand_short['score']}/100",
@@ -822,7 +825,9 @@ class StrategyEngine:
             "risk_pct": best["risk_pct"],
             "rvol": rvol_val,
             "obv_aligned": bool(best["sweep_ok"] and best["struct_ok"]),
-            "ignition_ready": bool(best["sweep_ok"] and best["struct_ok"] and best["trend_aligned"]),
+            "ignition_ready": bool(
+                best["sweep_ok"] and best["struct_ok"] and best["trend_aligned"]
+            ),
             "confirmation_evidence": evidence_str,
             "best_candidate": f"SWEEP-RECLAIM-{best['struct_type']}-{chosen_dir} ({chosen_score}/100)",
             "filter_path": best["filter_path"],
