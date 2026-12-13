@@ -20,7 +20,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("CompositeStrategyBot")
+logger = logging.getLogger("SmcProsBot")
 app = Flask(__name__)
 
 # ------------------------------------------------------------------
@@ -59,11 +59,11 @@ _http_session.headers.update(
 )
 
 # ------------------------------------------------------------------
-# Composite Predictive Strategy Configuration
+# SMC Pros Strategy Configuration (EQH/EQL + Rejection + MSS + OB/FVG)
 # ------------------------------------------------------------------
 BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "60")), 40)
 AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "60")), 40)
-MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "4.5")), 0.3), 12.0)
+MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "5.0")), 0.3), 12.0)
 BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
 BOT_RISK_PER_TRADE = min(
     max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.015")), 0.01), 0.02
@@ -105,7 +105,6 @@ _volume_24h_cache = {}
 OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "30"))
 
 SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "7200"))
-LIMIT_ORDER_EXPIRY_SECONDS = 16 * 3600
 MAX_TOTAL_SIGNALS_PER_SCAN = 4
 MAX_PER_DIRECTION_PER_SCAN = 3
 MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "120"))
@@ -326,7 +325,7 @@ def record_trade_outcome(signal_id, symbol, direction, filter_path, r_result, ou
                 str(signal_id or ""),
                 str(symbol or ""),
                 str(direction or ""),
-                str(filter_path or "COMPOSITE_1H"),
+                str(filter_path or "SMC_5"),
                 round(float(r_result or 0.0), 2),
                 str(outcome or ""),
                 time.time(),
@@ -395,7 +394,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
         tp4_v = float(signal.get("tp4") or tps[3] or tp3_v)
         entry_price = float(signal.get("entry_price") or 0.0)
         direction = str(signal.get("direction") or "LONG").upper()
-        filter_path = str(signal.get("filter_path") or "COMPOSITE_1H")
+        filter_path = str(signal.get("filter_path") or "SMC_5")
         now_ts = time.time()
         sig_id = str(signal.get("signal_id") or uuid.uuid4().hex[:16])
 
@@ -883,7 +882,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "⚡ COMPOSITE PREDICTIVE ENGINE — 4H / 1H BIAS"
+    title = "⚡ SMC PROS ENGINE (EQH/EQL + REJECTION + MSS + OB/FVG)"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -917,7 +916,7 @@ def _build_leaders_diagnostics(btc_bullish=True):
             )
             det = (sig or {}).get("details") or {}
             rvol = det.get("rvol", "N/A")
-            cand = det.get("best_candidate", "COMPOSITE-1H")
+            cand = det.get("best_candidate", "SMC-5")
             lines.append(f"• {_extract_base_symbol(resolved)}: {cand} | {rvol}x")
         except Exception:
             continue
@@ -997,7 +996,7 @@ def monitor_tracked_positions(chat_id=None):
             r_val = float(res.get("r_result") or 0.0)
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — COMPOSITE 1H</b>\n"
+                "🛡️ <b>متابعة صفقة — SMC PROS</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1015,7 +1014,7 @@ def monitor_tracked_positions(chat_id=None):
                     pos["signal_id"],
                     pos["resolved"],
                     side,
-                    pos.get("filter_path") or "COMPOSITE_1H",
+                    pos.get("filter_path") or "SMC_5",
                     r_val,
                     action,
                 )
@@ -1038,7 +1037,7 @@ def monitor_tracked_positions(chat_id=None):
 
 def _format_reasons_block(reasons):
     if not reasons:
-        return "• لا توجد مؤشرات داعمة كافية"
+        return "• لا توجد إشارات SMC مكتملة بعد"
     return "\n".join(f"• {r}" for r in reasons[:5])
 
 
@@ -1140,7 +1139,7 @@ def analyze_symbol(
                 tps.append(0)
 
             dir_badge = "شراء صاعد 🟢 (LONG)" if direction == "LONG" else "بيع هابط 🔴 (SHORT)"
-            sig_label = signal.get("signal_label") or details.get("signal_label") or "إشارة مركبة"
+            sig_label = signal.get("signal_label") or details.get("signal_label") or "إشارة SMC"
             tf_txt = signal.get("timeframe") or details.get("timeframe") or "1h"
             entry_low = signal.get("entry_low")
             entry_high = signal.get("entry_high")
@@ -1163,7 +1162,7 @@ def analyze_symbol(
                 f"⏱ <b>الفريم:</b> <code>{tf_txt}</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
                 f"⭐ <b>قوة القرار:</b> <code>{sig_score}%</code>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🎯 <b>نطاق الدخول:</b> <code>{format_num(entry_low, d)}</code> - <code>{format_num(entry_high, d)}</code>\n"
+                f"🎯 <b>نطاق الدخول (OB/FVG):</b> <code>{format_num(entry_low, d)}</code> - <code>{format_num(entry_high, d)}</code>\n"
                 f"🏆 <b>الهدف الأول (TP1):</b> <code>{format_num(tps[0], d)}</code>\n"
                 f"🥇 <b>الهدف الثاني (TP2):</b> <code>{format_num(tps[1], d)}</code>\n"
                 f"🚀 <b>الهدف الثالث (TP3):</b> <code>{format_num(tps[2], d)}</code>\n"
@@ -1172,7 +1171,7 @@ def analyze_symbol(
                 f"⏳ <b>النافذة الزمنية:</b> <code>{window_txt}</code>\n"
                 f"⚙️ <b>الرافعة المقترحة:</b> <code>{lev_txt}</code>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📊 <b>أسباب التحليل الفعلي:</b>\n<code>{reasons_block}</code>"
+                f"📊 <b>عناصر SMC المكتشفة:</b>\n<code>{reasons_block}</code>"
             )
             sent = tg_send(msg, chat_id)
             if sent:
@@ -1206,9 +1205,9 @@ def analyze_symbol(
                 f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 COMPOSITE 1H ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
+                f"📌 SMC PROS ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
                 f"📋 <b>مستويات وخطة الصفقة المحتملة:</b>\n<code>{diag_text}</code>\n\n"
-                f"📊 <b>المؤشرات والأسباب:</b>\n<code>{reasons_block}</code>",
+                f"📊 <b>عناصر SMC المكتشفة:</b>\n<code>{reasons_block}</code>",
                 chat_id,
             )
         return False, signal
@@ -1240,7 +1239,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"⚡ جارٍ فحص أزواج BingX Futures وفق COMPOSITE 1H ENGINE (Min {BASE_MIN_SCORE}%)...\n"
+                f"⚡ جارٍ فحص أزواج BingX Futures وفق SMC PROS ENGINE (Min {BASE_MIN_SCORE}%)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1271,7 +1270,7 @@ def run_full_scan(chat_id=None):
             time.sleep(0.03)
 
         leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
-        logger.info("COMPOSITE Leaders check:\n%s", leaders_diag)
+        logger.info("SMC-5 Leaders check:\n%s", leaders_diag)
 
         journal = get_journal_summary(limit=30)
         if journal["review_needed"]:
@@ -1286,14 +1285,14 @@ def run_full_scan(chat_id=None):
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "COMPOSITE Market scan complete: total=%s, found=%s, stats=%s",
+            "SMC-5 Market scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (COMPOSITE 1H ENGINE).\n\n"
+                f"✅ انتهى فحص BingX Futures (SMC PROS ENGINE).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
                 f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}%+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
@@ -1327,7 +1326,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "⚡ COMPOSITE PREDICTIVE ENGINE (1H + 4H)\n━━━━━━━━━━━━━━━━━━\n\n"
+    "⚡ SMC PROS ENGINE (EQH/EQL + REJECTION + MSS + OB/FVG)\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لعرض اتجاه EMA50/EMA200 على 4H.\n"
@@ -1355,7 +1354,7 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                f"🟢 <b>BOT ONLINE</b> — COMPOSITE 1H ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
+                f"🟢 <b>BOT ONLINE</b> — SMC PROS ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
                 chat_id,
             )
         elif cmd == "/regime":
@@ -1415,7 +1414,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "COMPOSITE_PREDICTIVE_1H",
+            "strategy": "SMC_PROS_5_CONCEPTS",
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "max_stop_pct": MAX_STOP_PCT,
@@ -1445,7 +1444,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with COMPOSITE_PREDICTIVE_1H.")
+    logger.info("Bot bootstrapped with SMC_PROS_5_CONCEPTS.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
