@@ -20,7 +20,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("SweepStructureAtrBot")
+logger = logging.getLogger("CompositeStrategyBot")
 app = Flask(__name__)
 
 # ------------------------------------------------------------------
@@ -59,20 +59,17 @@ _http_session.headers.update(
 )
 
 # ------------------------------------------------------------------
-# Liquidity Sweep + Structure Confirmation (SMC + ATR) Configuration
+# Composite Predictive Strategy Configuration
 # ------------------------------------------------------------------
-BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "75")), 50)
-AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "75")), 50)
-AUTO_MIN_RVOL = float(os.environ.get("AUTO_MIN_RVOL", "0.70"))
-MAX_ALLOWED_RISK_PCT = min(float(os.environ.get("MAX_RISK_PCT", "3.0")), 3.0)
-MAX_AUTO_RISK_PCT = min(max(float(os.environ.get("MAX_AUTO_RISK_PCT", "2.0")), 1.0), 2.0)
-MAX_STOP_PCT = min(float(os.environ.get("MAX_STOP_PCT", "3.0")), 3.0)
+BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "60")), 40)
+AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "60")), 40)
+MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "4.5")), 0.3), 12.0)
 BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
 BOT_RISK_PER_TRADE = min(
     max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.015")), 0.01), 0.02
 )
-MIN_24H_VOLUME_USD = float(os.environ.get("MIN_24H_VOLUME_USD", "50000000"))
-MAX_FUNDING_RATE_8H = float(os.environ.get("MAX_FUNDING_RATE_8H", "0.001"))
+MIN_24H_VOLUME_USD = float(os.environ.get("MIN_24H_VOLUME_USD", "20000000"))
+MAX_FUNDING_RATE_8H = float(os.environ.get("MAX_FUNDING_RATE_8H", "0.0015"))
 
 engine = StrategyEngine(
     capital=BOT_CAPITAL,
@@ -80,7 +77,7 @@ engine = StrategyEngine(
     min_score=BASE_MIN_SCORE,
     max_stop_pct=MAX_STOP_PCT,
     auto_min_score=AUTO_MIN_SCORE,
-    max_auto_risk_pct=MAX_AUTO_RISK_PCT,
+    max_auto_risk_pct=2.0,
 )
 
 db_lock = threading.RLock()
@@ -108,13 +105,12 @@ _volume_24h_cache = {}
 OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "30"))
 
 SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "7200"))
-LIMIT_ORDER_EXPIRY_SECONDS = 4 * 3600  # 4 hours limit order expiry
-MAX_TOTAL_SIGNALS_PER_SCAN = 3
-MAX_PER_DIRECTION_PER_SCAN = 2
+LIMIT_ORDER_EXPIRY_SECONDS = 16 * 3600
+MAX_TOTAL_SIGNALS_PER_SCAN = 4
+MAX_PER_DIRECTION_PER_SCAN = 3
 MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "120"))
 MAX_MANUAL_SCAN_SYMBOLS = int(os.environ.get("MAX_MANUAL_SCAN_SYMBOLS", "160"))
 MAX_POSITIONS_PER_SYMBOL = 3
-MAX_TRACKED_POSITIONS = 12
 POSITION_TTL_SECONDS = 86400 * 7
 SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "900"))
 
@@ -330,7 +326,7 @@ def record_trade_outcome(signal_id, symbol, direction, filter_path, r_result, ou
                 str(signal_id or ""),
                 str(symbol or ""),
                 str(direction or ""),
-                str(filter_path or "SWEEP->RECLAIM->STRUCT"),
+                str(filter_path or "COMPOSITE_1H"),
                 round(float(r_result or 0.0), 2),
                 str(outcome or ""),
                 time.time(),
@@ -399,11 +395,10 @@ def save_tracked_position(signal, symbol_raw, resolved):
         tp4_v = float(signal.get("tp4") or tps[3] or tp3_v)
         entry_price = float(signal.get("entry_price") or 0.0)
         direction = str(signal.get("direction") or "LONG").upper()
-        filter_path = str(signal.get("filter_path") or "SWEEP->RECLAIM->STRUCT")
+        filter_path = str(signal.get("filter_path") or "COMPOSITE_1H")
         now_ts = time.time()
         sig_id = str(signal.get("signal_id") or uuid.uuid4().hex[:16])
 
-        # Enforce max 3 open positions per symbol
         base_sym = _extract_base_symbol(resolved)
         same_sym_rows = db_query(
             "SELECT signal_id FROM tracked_positions WHERE resolved LIKE ? ORDER BY created_ts ASC",
@@ -421,7 +416,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
             """
             INSERT OR REPLACE INTO tracked_positions
             (signal_id, symbol_raw, resolved, direction, entry_price, stop_loss, tp1, tp2, tp3, tp4, filter_path, r_result, last_action, created_ts, updated_ts)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'LIMIT_PENDING', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'ACTIVE', ?, ?)
             """,
             (
                 sig_id,
@@ -461,25 +456,6 @@ def get_active_positions(force_refresh=False):
         with cache_lock:
             if not force_refresh and (now_ts - _active_pos_cache["ts"]) < 5.0:
                 return list(_active_pos_cache["items"])
-
-        # Expire unexecuted limit orders after 4 hours
-        expired_limits = db_query(
-            "SELECT * FROM tracked_positions WHERE last_action = 'LIMIT_PENDING' AND (? - created_ts) > ?",
-            (now_ts, LIMIT_ORDER_EXPIRY_SECONDS),
-        )
-        for row in expired_limits:
-            record_trade_outcome(
-                row["signal_id"],
-                row["resolved"],
-                row["direction"],
-                row["filter_path"] or "SWEEP->RECLAIM->STRUCT",
-                0.0,
-                "LIMIT_EXPIRED_4H",
-            )
-            db_query(
-                "DELETE FROM tracked_positions WHERE signal_id = ?",
-                (row["signal_id"],),
-            )
 
         db_query(
             "DELETE FROM tracked_positions WHERE (? - created_ts) > ?",
@@ -535,7 +511,6 @@ def fetch_live_price(symbol_raw, fallback_price=0.0):
 
 
 def fetch_market_metrics(symbol_raw):
-    """Returns (volume_24h_usd, funding_rate_8h) when available."""
     vol_24h = None
     funding = None
     try:
@@ -611,10 +586,10 @@ def _get_hot_crypto_symbols(valid_crypto):
                 last = float(t.get("last") or t.get("close") or 0.0)
                 if bid > 0 and ask > 0 and last > 0:
                     spread_pct = ((ask - bid) / last) * 100.0
-                    if spread_pct > 0.35:
+                    if spread_pct > 0.45:
                         continue
                 chg = abs(float(t.get("percentage") or 0.0))
-                if chg > 45.0:
+                if chg > 55.0:
                     continue
                 scored.append((min(q_vol / 1e7, 80.0) + chg * 5.0, sym))
             scored.sort(key=lambda x: x[0], reverse=True)
@@ -908,7 +883,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "⚡ MY EXPERT - LIQUIDITY SWEEP + BOS/CHoCH + ATR — 4H BIAS"
+    title = "⚡ COMPOSITE PREDICTIVE ENGINE — 4H / 1H BIAS"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -942,16 +917,8 @@ def _build_leaders_diagnostics(btc_bullish=True):
             )
             det = (sig or {}).get("details") or {}
             rvol = det.get("rvol", "N/A")
-            cand = det.get("best_candidate", "SWEEP-BOS-CHOCH-ATR")
-            reason = str((sig or {}).get("reason") or "")
-            short_reason = (
-                reason.split("(")[-1].split(")")[0]
-                if "(" in reason and ")" in reason
-                else reason[:50]
-            )
-            lines.append(
-                f"• {_extract_base_symbol(resolved)}: {cand} | {rvol}x | {short_reason}"
-            )
+            cand = det.get("best_candidate", "COMPOSITE-1H")
+            lines.append(f"• {_extract_base_symbol(resolved)}: {cand} | {rvol}x")
         except Exception:
             continue
     return (
@@ -989,20 +956,6 @@ def format_num(value, decimals):
         return "N/A"
 
 
-def _calc_rr(entry_low, entry_high, stop_loss, target):
-    try:
-        entry_mid = (float(entry_low) + float(entry_high)) / 2.0
-        sl = float(stop_loss)
-        tgt = float(target)
-        risk = abs(entry_mid - sl)
-        reward = abs(tgt - entry_mid)
-        if risk <= 0:
-            return "N/A"
-        return f"1 : {reward / risk:.2f}"
-    except Exception:
-        return "N/A"
-
-
 def monitor_tracked_positions(chat_id=None):
     positions = get_active_positions(force_refresh=True)
     if not positions:
@@ -1020,23 +973,9 @@ def monitor_tracked_positions(chat_id=None):
 
             side = str(pos.get("direction") or "LONG").upper()
             entry_px = float(pos.get("entry_price") or 0.0)
-            last_act = str(pos.get("last_action") or "LIMIT_PENDING")
+            last_act = str(pos.get("last_action") or "ACTIVE")
 
-            # Check if limit order got filled
-            if last_act == "LIMIT_PENDING" and entry_px > 0:
-                filled = (side == "LONG" and current_price <= entry_px) or (
-                    side == "SHORT" and current_price >= entry_px
-                )
-                if filled:
-                    db_query(
-                        "UPDATE tracked_positions SET last_action = 'ACTIVE', updated_ts = ? WHERE signal_id = ?",
-                        (time.time(), pos["signal_id"]),
-                    )
-                    _invalidate_positions_cache()
-                    last_act = "ACTIVE"
-
-            tp4_val = float(pos.get("tp4") or pos.get("tp3") or 0.0)
-            tps = [pos["tp1"], pos["tp2"], pos["tp3"], tp4_val]
+            tps = [pos["tp1"], pos["tp2"], pos["tp3"]]
             res = engine.evaluate_open_position(
                 direction=side,
                 entry_price=entry_px,
@@ -1058,25 +997,25 @@ def monitor_tracked_positions(chat_id=None):
             r_val = float(res.get("r_result") or 0.0)
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — SWEEP + BOS/CHoCH + ATR</b>\n"
+                "🛡️ <b>متابعة صفقة — COMPOSITE 1H</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
-                f"📍 <b>سعر الحد (Limit):</b> <code>{format_num(entry_px, d)}</code>\n"
-                f"🛑 <b>الوقف المحدّث:</b> <code>{format_num(new_sl, d)}</code>\n"
-                f"🎯 <b>الأهداف:</b> +1R <code>{format_num(pos['tp1'], d)}</code> | 2R <code>{format_num(pos['tp2'], d)}</code> | 2.5R <code>{format_num(pos['tp3'], d)}</code> | 3R <code>{format_num(tp4_val, d)}</code>\n\n"
+                f"🎯 <b>نقطة الدخول المرجعية:</b> <code>{format_num(entry_px, d)}</code>\n"
+                f"🛑 <b>وقف الخسارة المحدّث:</b> <code>{format_num(new_sl, d)}</code>\n"
+                f"🏆 <b>TP1:</b> <code>{format_num(pos['tp1'], d)}</code> | 🥇 <b>TP2:</b> <code>{format_num(pos['tp2'], d)}</code> | 🚀 <b>TP3:</b> <code>{format_num(pos['tp3'], d)}</code>\n\n"
                 f"{res.get('message', '')}"
             )
             target_chat = chat_id or TELEGRAM_CHAT_ID
             if tg_send(msg, target_chat):
                 _inc_stat("guard_alerts_sent", 1)
 
-            if action in ("STOP_HIT", "TP4_REACHED", "EMA20_EXIT"):
+            if action in ("STOP_HIT", "TP3_REACHED"):
                 record_trade_outcome(
                     pos["signal_id"],
                     pos["resolved"],
                     side,
-                    pos.get("filter_path") or "SWEEP->RECLAIM->STRUCT",
+                    pos.get("filter_path") or "COMPOSITE_1H",
                     r_val,
                     action,
                 )
@@ -1095,6 +1034,12 @@ def monitor_tracked_positions(chat_id=None):
             logger.debug(
                 "Monitor position error for %s: %s", pos.get("resolved"), exc
             )
+
+
+def _format_reasons_block(reasons):
+    if not reasons:
+        return "• لا توجد مؤشرات داعمة كافية"
+    return "\n".join(f"• {r}" for r in reasons[:5])
 
 
 def analyze_symbol(
@@ -1191,93 +1136,43 @@ def analyze_symbol(
 
             d = decimals_for(display_price)
             tps = list(signal.get("take_profits") or [])
-            while len(tps) < 4:
+            while len(tps) < 3:
                 tps.append(0)
-            tp4_val = signal.get("tp4") or details.get("tp4") or tps[3] or tps[2]
-            final_target = (
-                signal.get("final_target")
-                or details.get("final_target")
-                or tp4_val
-                or tps[2]
-            )
-            rr_text = (
-                signal.get("rr_ratio")
-                or details.get("rr_ratio")
-                or _calc_rr(
-                    signal.get("entry_low"),
-                    signal.get("entry_high"),
-                    signal.get("stop_loss"),
-                    tps[1],
-                )
-            )
-            invalidation_val = (
-                signal.get("invalidation_level")
-                or details.get("invalidation_level")
-                or signal.get("stop_loss")
-            )
-            expiry_text = (
+
+            dir_badge = "شراء صاعد 🟢 (LONG)" if direction == "LONG" else "بيع هابط 🔴 (SHORT)"
+            sig_label = signal.get("signal_label") or details.get("signal_label") or "إشارة مركبة"
+            tf_txt = signal.get("timeframe") or details.get("timeframe") or "1h"
+            entry_low = signal.get("entry_low")
+            entry_high = signal.get("entry_high")
+            rr_text = signal.get("rr_ratio") or details.get("rr_ratio") or "N/A"
+            window_txt = (
                 signal.get("signal_expiry")
                 or details.get("time_window")
-                or "Limit 0.5*ATR (إلغاء الأمر إذا لم يُنفذ خلال 4 ساعات)"
+                or "خلال عدة شموع 1h"
             )
-            entry_status_txt = (
-                signal.get("entry_status")
-                or details.get("entry_status")
-                or "LIMIT_0.5ATR"
+            lev_txt = (
+                signal.get("leverage_range")
+                or details.get("suggested_leverage")
+                or "3x - 7x"
             )
-            align_status_txt = (
-                signal.get("alignment_status")
-                or details.get("alignment_status")
-                or "ALIGNED_4H"
-            )
-            news_status = details.get(
-                "news_filter", "UNAVAILABLE (No verified live news feed configured)"
-            )
-            oi_status = details.get(
-                "oi_status", "UNAVAILABLE (No verified live Open Interest feed configured)"
-            )
-            funding_txt = (
-                f"{funding * 100:.4f}% (<= 0.1%)" if funding is not None else "N/A"
-            )
-            vol24_txt = (
-                f"${vol_24h / 1e6:.1f}M (>= $50M)" if vol_24h is not None else "N/A"
-            )
-
-            dir_badge = "🟢 LONG (شراء)" if direction == "LONG" else "🔴 SHORT (بيع)"
-            invalidation_txt = (
-                f"إغلاق أسفل وقف 2×ATR <code>{format_num(invalidation_val, d)}</code> أو إغلاق أسفل EMA20."
-                if direction == "LONG"
-                else f"إغلاق أعلى وقف 2×ATR <code>{format_num(invalidation_val, d)}</code> أو إغلاق أعلى EMA20."
-            )
+            reasons_block = _format_reasons_block(signal.get("reasons") or details.get("reasons"))
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"⚡ <b>SWEEP + BOS/CHoCH + ATR — {dir_badge}</b>\n"
+                f"💎 <code>{resolved}</code> — <b>{sig_label}</b>\n"
+                f"⏱ <b>الفريم:</b> <code>{tf_txt}</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
+                f"⭐ <b>قوة القرار:</b> <code>{sig_score}%</code>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📊 <b>اسم الأصل:</b> <code>{resolved}</code>\n"
-                f"🏷️ <b>السوق:</b> 🪙 Crypto Only (SMC + ATR) | 🏦 <b>المنصة:</b> BingX Futures\n"
-                f"💵 <b>السعر اللحظي (Live):</b> <code>{format_num(live_price, d)}</code> | <b>إغلاق التحليل:</b> <code>{format_num(closed_price, d)}</code>\n"
-                f"⭐ <b>التقييم من 100:</b> <code>{sig_score}/100</code> ({details.get('quality', 'QUALIFIED')})\n"
-                f"🎯 <b>أمر الحد (0.5×ATR):</b> <code>{format_num(signal.get('entry_price'), d)}</code> | <b>الحالة:</b> <code>{entry_status_txt}</code>\n"
-                f"🧭 <b>تأكيد الفلاتر:</b> <code>{details.get('tf_alignment', 'N/A')}</code>\n"
-                f"🌊 <b>حالة السوق:</b> <code>{details.get('regime', 'Trend')}</code> | <code>{align_status_txt}</code>\n"
-                f"💧 <b>مستوى السيولة:</b> <code>{details.get('liquidity_zone_desc', 'N/A')}</code>\n"
-                f"🛑 <b>وقف الخسارة (2×ATR):</b> <code>{format_num(signal.get('stop_loss'), d)}</code> (<code>{details.get('risk_pct', 'N/A')}%</code>)\n"
-                f"🥇 <b>+1R (نصف المركز + Breakeven):</b> <code>{format_num(tps[0], d)}</code>\n"
-                f"🥈 <b>2R (TP2):</b> <code>{format_num(tps[1], d)}</code>\n"
-                f"🥉 <b>2.5R (TP3):</b> <code>{format_num(tps[2], d)}</code>\n"
-                f"🏆 <b>3R (TP4 النهائي):</b> <code>{format_num(tp4_val, d)}</code>\n"
-                f"🏁 <b>الهدف النهائي:</b> <code>{format_num(final_target, d)}</code>\n"
-                f"⚖️ <b>نسبة العائد إلى المخاطرة:</b> <code>{rr_text}</code>\n"
-                f"⚙️ <b>الرافعة المقترحة:</b> <code>{details.get('suggested_leverage', '2x (معتدلة)')}</code>\n"
-                f"⏳ <b>صلاحية الأمر / الإدارة:</b> <code>{expiry_text}</code>\n"
-                f"📐 <b>Size ({details.get('effective_risk_budget_pct', 1.5)}% Risk):</b> <code>{details.get('position_size_units', 'N/A')}</code> units\n"
-                f"💰 <b>سيولة 24h / Funding:</b> <code>{vol24_txt}</code> | <code>{funding_txt}</code>\n"
-                f"📈 <b>بيانات Open Interest:</b> <code>{oi_status}</code>\n"
-                f"📰 <b>فلتر الأخبار:</b> <code>{news_status}</code>\n\n"
-                f"✅ <b>مسار الفلاتر:</b> <code>{details.get('confirmation_evidence', '')}</code>\n"
-                f"🧠 <b>تفصيل التقييم:</b>\n<code>{signal.get('reason', '')}</code>\n"
-                f"⚠️ <b>مستوى الإبطال:</b> <code>{format_num(invalidation_val, d)}</code> — {invalidation_txt}"
+                f"🎯 <b>نطاق الدخول:</b> <code>{format_num(entry_low, d)}</code> - <code>{format_num(entry_high, d)}</code>\n"
+                f"🏆 <b>الهدف الأول (TP1):</b> <code>{format_num(tps[0], d)}</code>\n"
+                f"🥇 <b>الهدف الثاني (TP2):</b> <code>{format_num(tps[1], d)}</code>\n"
+                f"🚀 <b>الهدف الثالث (TP3):</b> <code>{format_num(tps[2], d)}</code>\n"
+                f"🛑 <b>وقف الخسارة (SL):</b> <code>{format_num(signal.get('stop_loss'), d)}</code>\n"
+                f"⚖️ <b>العائد للمخاطرة (R:R):</b> <code>{rr_text}</code>\n"
+                f"⏳ <b>النافذة الزمنية:</b> <code>{window_txt}</code>\n"
+                f"⚙️ <b>الرافعة المقترحة:</b> <code>{lev_txt}</code>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"📊 <b>أسباب التحليل الفعلي:</b>\n<code>{reasons_block}</code>"
             )
             sent = tg_send(msg, chat_id)
             if sent:
@@ -1292,28 +1187,28 @@ def analyze_symbol(
 
         if manual and send_wait_report:
             reason = (signal or {}).get("reason") or "WAIT — NO TRADE"
-            best_cand_str = str(
-                details.get("best_candidate") or "SWEEP-BOS-CHOCH-LONG"
-            )
-            pref_side = "SHORT" if "SHORT" in best_cand_str.upper() else "LONG"
-            diag_map = details.get("diagnostics") or {}
-            dir_d = diag_map.get(pref_side) or diag_map.get("LONG") or {}
             d_live = decimals_for(display_price)
+            tps = list((signal or {}).get("take_profits") or [])
+            while len(tps) < 3:
+                tps.append(0)
+            reasons_block = _format_reasons_block(
+                (signal or {}).get("reasons") or details.get("reasons")
+            )
             diag_text = (
                 f"• السعر اللحظي (Live): {format_num(live_price, d_live)} | إغلاق التحليل: {format_num(closed_price, d_live)}\n"
-                f"• المرشح: {details.get('best_candidate', 'SWEEP-BOS-CHOCH')}\n"
-                f"• الدخول/التوافق: {details.get('entry_status', 'N/A')} | {details.get('alignment_status', 'N/A')}\n"
-                f"• الحالة: {dir_d.get('1m', 'N/A')}\n"
-                f"• السيولة/الهيكل: {dir_d.get('1w', 'N/A')}\n"
-                f"• ATR/المخاطرة: {dir_d.get('1d', 'N/A')}\n"
-                f"• تأكيد الفلتر: {dir_d.get('15m', 'N/A')}"
+                f"• قوة القرار: {sig_score}% | الحالة: {details.get('regime', 'N/A')}\n"
+                f"• نطاق الدخول: {format_num((signal or {}).get('entry_low'), d_live)} - {format_num((signal or {}).get('entry_high'), d_live)}\n"
+                f"• TP1: {format_num(tps[0], d_live)} | TP2: {format_num(tps[1], d_live)} | TP3: {format_num(tps[2], d_live)}\n"
+                f"• وقف الخسارة (SL): {format_num((signal or {}).get('stop_loss'), d_live)} | R:R: {(signal or {}).get('rr_ratio', 'N/A')}\n"
+                f"• النافذة الزمنية: {details.get('time_window', 'N/A')}"
             )
             tg_send(
-                f"⚪ <code>{resolved}</code>\n"
+                f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 MY EXPERT - SWEEP + BOS/CHoCH + ATR (Min {BASE_MIN_SCORE}/100 | Max Stop {MAX_STOP_PCT}%)\n\n"
-                f"📋 <b>تفاصيل الفحص:</b>\n<code>{diag_text}</code>",
+                f"📌 COMPOSITE 1H ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
+                f"📋 <b>مستويات وخطة الصفقة المحتملة:</b>\n<code>{diag_text}</code>\n\n"
+                f"📊 <b>المؤشرات والأسباب:</b>\n<code>{reasons_block}</code>",
                 chat_id,
             )
         return False, signal
@@ -1345,7 +1240,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"⚡ جارٍ فحص أزواج BingX Futures وفق SWEEP + BOS/CHoCH + ATR (Min {BASE_MIN_SCORE}/100)...\n"
+                f"⚡ جارٍ فحص أزواج BingX Futures وفق COMPOSITE 1H ENGINE (Min {BASE_MIN_SCORE}%)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1376,7 +1271,7 @@ def run_full_scan(chat_id=None):
             time.sleep(0.03)
 
         leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
-        logger.info("SWEEP-STRUCT-ATR Leaders check:\n%s", leaders_diag)
+        logger.info("COMPOSITE Leaders check:\n%s", leaders_diag)
 
         journal = get_journal_summary(limit=30)
         if journal["review_needed"]:
@@ -1391,16 +1286,16 @@ def run_full_scan(chat_id=None):
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "SWEEP-STRUCT-ATR Market scan complete: total=%s, found=%s, stats=%s",
+            "COMPOSITE Market scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (SWEEP + BOS/CHoCH + ATR).\n\n"
+                f"✅ انتهى فحص BingX Futures (COMPOSITE 1H ENGINE).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
-                f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
+                f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}%+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
                 chat_id,
             )
@@ -1432,7 +1327,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "⚡ MY EXPERT - SWEEP + BOS/CHoCH + ATR\n━━━━━━━━━━━━━━━━━━\n\n"
+    "⚡ COMPOSITE PREDICTIVE ENGINE (1H + 4H)\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لعرض اتجاه EMA50/EMA200 على 4H.\n"
@@ -1460,7 +1355,7 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                f"🟢 <b>BOT ONLINE</b> — SWEEP + BOS/CHoCH + ATR (Min {BASE_MIN_SCORE}/100 | Max Stop {MAX_STOP_PCT}%)",
+                f"🟢 <b>BOT ONLINE</b> — COMPOSITE 1H ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
                 chat_id,
             )
         elif cmd == "/regime":
@@ -1495,12 +1390,11 @@ def handle_update(data):
                 lines = ["🛡️ الصفقات المتابعة حاليًا:\n"]
                 for p in pos_list:
                     d = decimals_for(p["entry_price"])
-                    tp4_v = float(p.get("tp4") or p.get("tp3") or 0.0)
                     lines.append(
-                        f"• {p['resolved']} ({p['direction']}) | حد: {format_num(p['entry_price'], d)} | "
+                        f"• {p['resolved']} ({p['direction']}) | دخول: {format_num(p['entry_price'], d)} | "
                         f"وقف: {format_num(p['stop_loss'], d)} | "
-                        f"+1R: {format_num(p['tp1'], d)} | 2R: {format_num(p['tp2'], d)} | "
-                        f"3R: {format_num(tp4_v, d)} | حالة: {p['last_action']}"
+                        f"TP1: {format_num(p['tp1'], d)} | TP2: {format_num(p['tp2'], d)} | "
+                        f"TP3: {format_num(p['tp3'], d)} | حالة: {p['last_action']}"
                     )
                 tg_send("\n".join(lines), chat_id)
         elif cmd == "/clearpos":
@@ -1521,7 +1415,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "MY_EXPERT_SWEEP_BOS_CHOCH_ATR",
+            "strategy": "COMPOSITE_PREDICTIVE_1H",
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "max_stop_pct": MAX_STOP_PCT,
@@ -1551,7 +1445,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with MY_EXPERT_SWEEP_BOS_CHOCH_ATR.")
+    logger.info("Bot bootstrapped with COMPOSITE_PREDICTIVE_1H.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
