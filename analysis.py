@@ -6,26 +6,25 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("SmcProsStrategyEngine")
+logger = logging.getLogger("StrongSmcEngine")
 
 
 class StrategyEngine:
     """
-    تطبيق فعلي لمفاهيم المحترفين الخمسة (SMC):
-    1) قمم/قيعان متساوية (EQH / EQL) وسحب السيولة منها
-    2) شمعة الرفض (ذيل طويل يوضح رفض السعر للمستوى)
-    3) تغير هيكل السوق (MSS)
-    4) منطقة الدخول من Order Block أو FVG
-    5) حساب وقف الخسارة (SL) و3 أهداف (TP1, TP2, TP3) وقوة القرار (0-100)
+    استراتيجية قوية ومباشرة:
+    - اشتراط MSS (تغير هيكل السوق)
+    - تأكيد سحب سيولة (Sweep) أو شمعة رفض (Rejection)
+    - منطقة دخول من Order Block أو FVG
+    - فلتر حجم تداول نسبي (RVOL) وتوافق اتجاه 4H
     """
 
     def __init__(
         self,
         capital: float = 10000.0,
         risk_per_trade: float = 0.015,
-        min_score: int = 60,
-        max_stop_pct: float = 5.0,
-        auto_min_score: int = 60,
+        min_score: int = 75,
+        max_stop_pct: float = 4.5,
+        auto_min_score: int = 75,
         max_auto_risk_pct: float = 2.0,
     ) -> None:
         self.capital = max(float(capital or 10000.0), 100.0)
@@ -37,13 +36,13 @@ class StrategyEngine:
             min(max(float(max_auto_risk_pct or 2.0), 1.0), 2.0) / 100.0
         )
         self.risk_per_trade = self.default_risk_pct
-        self.min_score = max(int(min_score if min_score is not None else 60), 0)
+        self.min_score = max(int(min_score if min_score is not None else 75), 0)
         self.auto_min_score = max(
-            int(auto_min_score if auto_min_score is not None else 60), 0
+            int(auto_min_score if auto_min_score is not None else 75), 0
         )
-        self.max_stop_pct = min(max(float(max_stop_pct or 5.0), 0.3), 12.0)
-        self.max_funding_rate = 0.0015
-        self.min_volume_24h_usd = 20_000_000.0
+        self.max_stop_pct = min(max(float(max_stop_pct or 4.5), 0.3), 12.0)
+        self.max_funding_rate = 0.0012
+        self.min_volume_24h_usd = 25_000_000.0
 
         self.fee_rate = 0.0006
         self.slippage_rate = 0.0005
@@ -168,14 +167,6 @@ class StrategyEngine:
         return {"bias": bias, "ema50": ema50, "ema200": ema200}
 
     def _detect_smc_concepts(self, df: pd.DataFrame) -> Dict[str, Any]:
-        """
-        يستخرج المفاهيم الخمسة من بيانات الشموع:
-        - EQH / EQL: قمم وقيعان متساوية تقريباً (ضمن هامش 0.25%)
-        - Liquidity Sweep: اختراق ذيلي لـ EQH أو EQL مع إغلاق عائد داخل النطاق
-        - Rejection Candle: ذيل طويل يوضح رفض السعر للمستوى
-        - MSS: تغير هيكل السوق (كسر قمة محلية بعد قاع/سحب للشراء، أو كسر قاع محلي بعد قمة/سحب للبيع)
-        - Order Block & FVG: منطقة دخول (Entry Zone) من آخر شمعة عكسية قبل الحركة أو فجوة القيمة العادلة (3 شموع)
-        """
         n = len(df)
         opens = df["open"].astype(float).values
         highs = df["high"].astype(float).values
@@ -192,7 +183,6 @@ class StrategyEngine:
         )
         rvol = float(vols[-1]) / max(avg_vol, 1e-9)
 
-        # 1) قمم وقيعان متساوية (EQH / EQL)
         look_slice_h = highs[max(0, n - 25) : max(1, n - 2)]
         look_slice_l = lows[max(0, n - 25) : max(1, n - 2)]
         eqh_level: Optional[float] = None
@@ -203,14 +193,14 @@ class StrategyEngine:
         for i in range(len(look_slice_h)):
             for j in range(i + 2, len(look_slice_h)):
                 h1_v, h2_v = float(look_slice_h[i]), float(look_slice_h[j])
-                if h1_v > 0 and abs(h1_v - h2_v) / h1_v <= 0.0025:
+                if h1_v > 0 and abs(h1_v - h2_v) / h1_v <= 0.002:
                     eqh_found = True
                     eqh_level = (h1_v + h2_v) / 2.0
 
         for i in range(len(look_slice_l)):
             for j in range(i + 2, len(look_slice_l)):
                 l1_v, l2_v = float(look_slice_l[i]), float(look_slice_l[j])
-                if l1_v > 0 and abs(l1_v - l2_v) / l1_v <= 0.0025:
+                if l1_v > 0 and abs(l1_v - l2_v) / l1_v <= 0.002:
                     eql_found = True
                     eql_level = (l1_v + l2_v) / 2.0
 
@@ -225,21 +215,20 @@ class StrategyEngine:
             else (float(np.min(look_slice_l)) if len(look_slice_l) > 0 else float(lows[-1]))
         )
 
-        # 2) شمعة الرفض (Rejection Candle) + سحب السيولة (Liquidity Sweep) في آخر 4 شموع
         bull_rejection = False
         bear_rejection = False
         bull_sweep = False
         bear_sweep = False
 
-        for idx in range(max(1, n - 4), n):
+        for idx in range(max(1, n - 3), n):
             rng = max(float(highs[idx]) - float(lows[idx]), 1e-9)
             body = abs(float(closes[idx]) - float(opens[idx]))
             lower_wick = min(float(opens[idx]), float(closes[idx])) - float(lows[idx])
             upper_wick = float(highs[idx]) - max(float(opens[idx]), float(closes[idx]))
 
-            if lower_wick >= 0.45 * rng and lower_wick >= max(body * 1.2, 1e-9):
+            if lower_wick >= 0.50 * rng and lower_wick >= max(body * 1.35, 1e-9):
                 bull_rejection = True
-            if upper_wick >= 0.45 * rng and upper_wick >= max(body * 1.2, 1e-9):
+            if upper_wick >= 0.50 * rng and upper_wick >= max(body * 1.35, 1e-9):
                 bear_rejection = True
 
             if float(lows[idx]) < ref_low and float(closes[idx]) > ref_low:
@@ -247,27 +236,23 @@ class StrategyEngine:
             if float(highs[idx]) > ref_high and float(closes[idx]) < ref_high:
                 bear_sweep = True
 
-        # 3) تغير هيكل السوق (MSS)
         last_close = float(closes[-1])
         prev_high_swing = float(np.max(highs[max(0, n - 8) : max(1, n - 1)]))
         prev_low_swing = float(np.min(lows[max(0, n - 8) : max(1, n - 1)]))
         bull_mss = bool(last_close > prev_high_swing)
         bear_mss = bool(last_close < prev_low_swing)
 
-        # 4) فجوة القيمة العادلة (FVG) والأوردر بلوك (Order Block)
         bull_fvg: Optional[Tuple[float, float]] = None
         bear_fvg: Optional[Tuple[float, float]] = None
-        for idx in range(max(2, n - 8), n):
-            # Bullish FVG: low[idx] > high[idx-2]
+        for idx in range(max(2, n - 7), n):
             if float(lows[idx]) > float(highs[idx - 2]):
                 bull_fvg = (float(highs[idx - 2]), float(lows[idx]))
-            # Bearish FVG: high[idx] < low[idx-2]
             if float(highs[idx]) < float(lows[idx - 2]):
                 bear_fvg = (float(highs[idx]), float(lows[idx - 2]))
 
         bull_ob: Optional[Tuple[float, float]] = None
         bear_ob: Optional[Tuple[float, float]] = None
-        for idx in range(max(1, n - 10), n - 1):
+        for idx in range(max(1, n - 9), n - 1):
             if float(closes[idx]) < float(opens[idx]) and float(closes[idx + 1]) > float(highs[idx]):
                 bull_ob = (float(lows[idx]), float(highs[idx]))
             if float(closes[idx]) > float(opens[idx]) and float(closes[idx + 1]) < float(lows[idx]):
@@ -307,18 +292,10 @@ class StrategyEngine:
 
     def _signal_label(self, direction: str, score: int) -> str:
         if direction == "LONG":
-            if score >= 75:
-                return "إشارة شراء قوية جداً 🚀"
-            if score >= 62:
-                return "إشارة شراء معتدلة 🟢"
-            return "إشارة شراء حذرة"
+            return "إشارة شراء قوية 🚀" if score >= 85 else "إشارة شراء مؤكدة 🟢"
         if direction == "SHORT":
-            if score >= 75:
-                return "إشارة بيع قوية جداً 🔻"
-            if score >= 62:
-                return "إشارة بيع تصحيحية/معتدلة 🔴"
-            return "إشارة بيع حذرة"
-        return "انتظار - عدم اكتمال شروط SMC"
+            return "إشارة بيع قوية 🔻" if score >= 85 else "إشارة بيع مؤكدة 🔴"
+        return "انتظار - عدم اكتمال الشروط القوية"
 
     def _evaluate_direction(
         self,
@@ -340,12 +317,6 @@ class StrategyEngine:
         reasons: List[str] = []
         reject_reasons: List[str] = []
 
-        # توزيع النقاط (100 نقطة) على المفاهيم الخمسة + السيولة:
-        # 1) سحب السيولة من EQH/EQL (25 نقطة)
-        # 2) شمعة الرفض (20 نقطة)
-        # 3) تغير هيكل السوق MSS (25 نقطة)
-        # 4) توفر Order Block أو FVG (20 نقطة)
-        # 5) الحجم النسبي وتوافق 4H (10 نقاط)
         sweep_pts = 0.0
         rej_pts = 0.0
         mss_pts = 0.0
@@ -353,77 +324,95 @@ class StrategyEngine:
         ctx_pts = 0.0
 
         if is_long:
+            has_mss = bool(smc["bull_mss"])
+            has_liq_or_rej = bool(smc["bull_sweep"] or smc["bull_rejection"])
+
             if smc["bull_sweep"] and smc["eql_found"]:
                 sweep_pts = 25.0
                 reasons.append("سحب سيولة من قيعان متساوية (EQL Sweep)")
             elif smc["bull_sweep"]:
                 sweep_pts = 20.0
-                reasons.append("سحب سيولة أسفل قاع واستعادة السعر (Liquidity Sweep)")
+                reasons.append("سحب سيولة أسفل قاع واستعادة السعر")
             elif smc["eql_found"]:
                 sweep_pts = 10.0
-                reasons.append("وجود قيعان متساوية (EQL) كمستوى سيولة")
+                reasons.append("وجود قيعان متساوية (EQL)")
 
             if smc["bull_rejection"]:
                 rej_pts = 20.0
-                reasons.append("شمعة رفض صاعدة بذيل سفلي واضح (Rejection Candle)")
+                reasons.append("شمعة رفض صاعدة بذيل سفلي قوي")
 
-            if smc["bull_mss"]:
+            if has_mss:
                 mss_pts = 25.0
                 reasons.append("تغير هيكل السوق صعوداً (Bullish MSS)")
+            else:
+                reject_reasons.append("مطلوب تغير هيكل صاعد (Bullish MSS)")
+
+            if not has_liq_or_rej:
+                reject_reasons.append("مطلوب سحب سيولة أو شمعة رفض صاعدة")
 
             zone_pair = smc["bull_ob"] or smc["bull_fvg"]
             if smc["bull_ob"] and smc["bull_fvg"]:
                 zone_pts = 20.0
-                reasons.append("تلاقي Order Block صاعد مع فجوة قيمة عادلة (FVG)")
+                reasons.append("تلاقي Order Block صاعد مع FVG")
             elif smc["bull_ob"]:
                 zone_pts = 16.0
-                reasons.append("منطقة دخول على Order Block صاعد")
+                reasons.append("منطقة دخول Order Block صاعد")
             elif smc["bull_fvg"]:
                 zone_pts = 15.0
-                reasons.append("منطقة دخول على فجوة قيمة عادلة (Bullish FVG)")
+                reasons.append("منطقة دخول FVG صاعد")
 
             if h4_bias == "BULLISH":
                 ctx_pts += 5.0
-                reasons.append("دعم اتجاه 4H الصاعد")
+                reasons.append("توافق مع اتجاه 4H الصاعد")
             trend_counter = h4_bias == "BEARISH"
         else:
+            has_mss = bool(smc["bear_mss"])
+            has_liq_or_rej = bool(smc["bear_sweep"] or smc["bear_rejection"])
+
             if smc["bear_sweep"] and smc["eqh_found"]:
                 sweep_pts = 25.0
                 reasons.append("سحب سيولة من قمم متساوية (EQH Sweep)")
             elif smc["bear_sweep"]:
                 sweep_pts = 20.0
-                reasons.append("سحب سيولة أعلى قمة واستعادة السعر (Liquidity Sweep)")
+                reasons.append("سحب سيولة أعلى قمة واستعادة السعر")
             elif smc["eqh_found"]:
                 sweep_pts = 10.0
-                reasons.append("وجود قمم متساوية (EQH) كمستوى سيولة")
+                reasons.append("وجود قمم متساوية (EQH)")
 
             if smc["bear_rejection"]:
                 rej_pts = 20.0
-                reasons.append("شمعة رفض هابطة بذيل علوي واضح (Rejection Candle)")
+                reasons.append("شمعة رفض هابطة بذيل علوي قوي")
 
-            if smc["bear_mss"]:
+            if has_mss:
                 mss_pts = 25.0
                 reasons.append("تغير هيكل السوق هبوطاً (Bearish MSS)")
+            else:
+                reject_reasons.append("مطلوب تغير هيكل هابط (Bearish MSS)")
+
+            if not has_liq_or_rej:
+                reject_reasons.append("مطلوب سحب سيولة أو شمعة رفض هابطة")
 
             zone_pair = smc["bear_ob"] or smc["bear_fvg"]
             if smc["bear_ob"] and smc["bear_fvg"]:
                 zone_pts = 20.0
-                reasons.append("تلاقي Order Block هابط مع فجوة قيمة عادلة (FVG)")
+                reasons.append("تلاقي Order Block هابط مع FVG")
             elif smc["bear_ob"]:
                 zone_pts = 16.0
-                reasons.append("منطقة دخول على Order Block هابط")
+                reasons.append("منطقة دخول Order Block هابط")
             elif smc["bear_fvg"]:
                 zone_pts = 15.0
-                reasons.append("منطقة دخول على فجوة قيمة عادلة (Bearish FVG)")
+                reasons.append("منطقة دخول FVG هابط")
 
             if h4_bias == "BEARISH":
                 ctx_pts += 5.0
-                reasons.append("دعم اتجاه 4H الهابط")
+                reasons.append("توافق مع اتجاه 4H الهابط")
             trend_counter = h4_bias == "BULLISH"
 
-        if rvol >= 1.2:
+        if rvol >= 1.3:
             ctx_pts += 5.0
-            reasons.append(f"حجم تداول داعم ({rvol:.2f}x)")
+            reasons.append(f"حجم تداول قوي ({rvol:.2f}x)")
+        else:
+            reject_reasons.append(f"حجم التداول أقل من المطلوب ({rvol:.2f}x < 1.30x)")
 
         total_score = int(
             round(
@@ -434,7 +423,6 @@ class StrategyEngine:
             )
         )
 
-        # تحديد نطاق الدخول (Entry Zone) من OB/FVG إن وجد، وإلا حول السعر بـ ATR
         if zone_pair is not None:
             z_low = min(float(zone_pair[0]), float(zone_pair[1]))
             z_high = max(float(zone_pair[0]), float(zone_pair[1]))
@@ -455,7 +443,7 @@ class StrategyEngine:
 
         if is_long:
             raw_sl = min(
-                entry_low - (0.60 * atr_val),
+                entry_low - (0.65 * atr_val),
                 float(smc["recent_low"]) - (0.15 * atr_val),
             )
             max_sl_dist = entry_mid * (self.max_stop_pct / 100.0)
@@ -464,13 +452,13 @@ class StrategyEngine:
             stop_loss = max(min(raw_sl, entry_mid * 0.995), entry_mid * 0.80)
 
             risk_dist = max(entry_mid - stop_loss, entry_mid * 0.002)
-            tp1 = entry_mid + (1.10 * risk_dist)
-            tp2 = entry_mid + (1.85 * risk_dist)
-            tp3 = entry_mid + (2.65 * risk_dist)
+            tp1 = entry_mid + (1.20 * risk_dist)
+            tp2 = entry_mid + (2.00 * risk_dist)
+            tp3 = entry_mid + (2.80 * risk_dist)
             tp4 = tp3
         else:
             raw_sl = max(
-                entry_high + (0.60 * atr_val),
+                entry_high + (0.65 * atr_val),
                 float(smc["recent_high"]) + (0.15 * atr_val),
             )
             max_sl_dist = entry_mid * (self.max_stop_pct / 100.0)
@@ -479,9 +467,9 @@ class StrategyEngine:
             stop_loss = max(raw_sl, entry_mid * 1.005)
 
             risk_dist = max(stop_loss - entry_mid, entry_mid * 0.002)
-            tp1 = max(entry_mid - (1.10 * risk_dist), 1e-9)
-            tp2 = max(entry_mid - (1.85 * risk_dist), 1e-9)
-            tp3 = max(entry_mid - (2.65 * risk_dist), 1e-9)
+            tp1 = max(entry_mid - (1.20 * risk_dist), 1e-9)
+            tp2 = max(entry_mid - (2.00 * risk_dist), 1e-9)
+            tp3 = max(entry_mid - (2.80 * risk_dist), 1e-9)
             tp4 = tp3
 
         risk_pct = (abs(entry_mid - stop_loss) / max(entry_mid, 1e-9)) * 100.0
@@ -494,7 +482,7 @@ class StrategyEngine:
         else:
             window_candles = 16
         window_hours = float(window_candles)
-        leverage_range = "3x - 7x" if atr_pct <= 3.2 else "2x - 5x"
+        leverage_range = "3x - 6x" if atr_pct <= 3.2 else "2x - 4x"
 
         if risk_pct > self.max_stop_pct:
             reject_reasons.append(f"Risk {risk_pct:.2f}% > {self.max_stop_pct:.2f}%")
@@ -511,7 +499,7 @@ class StrategyEngine:
             else ("COUNTER_4H_HALF_SIZE" if trend_counter else "NEUTRAL_4H")
         )
         filter_path = (
-            f"SMC[Sweep:{int(sweep_pts)}|Rej:{int(rej_pts)}|MSS:{int(mss_pts)}|Zone:{int(zone_pts)}]"
+            f"STRONG[Sweep:{int(sweep_pts)}|Rej:{int(rej_pts)}|MSS:{int(mss_pts)}|Zone:{int(zone_pts)}]"
         )
 
         return {
@@ -550,11 +538,11 @@ class StrategyEngine:
         }
 
     def _quality_tier(self, score: int) -> str:
-        if score >= 80:
+        if score >= 85:
             return "STRONG"
-        if score >= 70:
+        if score >= 75:
             return "GOOD"
-        if score >= 60:
+        if score >= 65:
             return "MODERATE"
         return "WEAK"
 
@@ -578,7 +566,7 @@ class StrategyEngine:
         if halve_size:
             eff_risk = eff_risk * 0.5
 
-        lev_txt = "3x - 7x (معتدل)" if "High Volatility" not in regime else "2x - 5x (حذر)"
+        lev_txt = "3x - 6x (معتدل)" if "High Volatility" not in regime else "2x - 4x (حذر)"
         risk_cash = self.capital * eff_risk
         total_cost_factor = (
             (self.fee_rate * 2.0) + self.slippage_rate + self.funding_buffer_rate
@@ -748,7 +736,7 @@ class StrategyEngine:
                     "details": {
                         "quality": "WEAK",
                         "regime": "4H Neutral",
-                        "best_candidate": "SMC-5-WAIT",
+                        "best_candidate": "STRONG-SMC-WAIT",
                         "diagnostics": {},
                     },
                 },
@@ -819,9 +807,7 @@ class StrategyEngine:
 
         rvol_val = float(smc_info.get("rvol") or 1.0)
         vol_label = f"RVOL {rvol_val:.2f}x"
-        eq_txt = (
-            f"EQH/EQL:{smc_info['ref_low']:.6g}-{smc_info['ref_high']:.6g}"
-        )
+        eq_txt = f"EQH/EQL:{smc_info['ref_low']:.6g}-{smc_info['ref_high']:.6g}"
         evidence_str = " | ".join(best["reasons"][:4]) if best["reasons"] else best["filter_path"]
 
         details: Dict[str, Any] = {
@@ -843,7 +829,7 @@ class StrategyEngine:
             "rvol": rvol_val,
             "reasons": best["reasons"],
             "confirmation_evidence": evidence_str,
-            "best_candidate": f"SMC-{tf_label}-{chosen_dir} ({chosen_score}%)",
+            "best_candidate": f"STRONG-{tf_label}-{chosen_dir} ({chosen_score}%)",
             "filter_path": best["filter_path"],
             "tp4": best["tp4"],
             "final_target": best["final_target"],
@@ -892,7 +878,7 @@ class StrategyEngine:
                 "details": details,
             }
             logger.info(
-                "SMC-5 ACCEPTED %s score=%s/100 path=%s stop_pct=%.2f%%",
+                "STRONG-SMC ACCEPTED %s score=%s/100 path=%s stop_pct=%.2f%%",
                 chosen_dir,
                 chosen_score,
                 best["filter_path"],
