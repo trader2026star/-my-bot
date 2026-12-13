@@ -20,12 +20,9 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("SmcProsBot")
+logger = logging.getLogger("StrongSmcBot")
 app = Flask(__name__)
 
-# ------------------------------------------------------------------
-# Telegram & Connection Tools
-# ------------------------------------------------------------------
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 ALLOWED_CHAT_IDS = {
@@ -58,18 +55,15 @@ _http_session.headers.update(
     }
 )
 
-# ------------------------------------------------------------------
-# SMC Pros Strategy Configuration (EQH/EQL + Rejection + MSS + OB/FVG)
-# ------------------------------------------------------------------
-BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "60")), 40)
-AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "60")), 40)
-MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "5.0")), 0.3), 12.0)
+BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "75")), 50)
+AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "75")), 50)
+MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "4.5")), 0.3), 12.0)
 BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
 BOT_RISK_PER_TRADE = min(
     max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.015")), 0.01), 0.02
 )
-MIN_24H_VOLUME_USD = float(os.environ.get("MIN_24H_VOLUME_USD", "20000000"))
-MAX_FUNDING_RATE_8H = float(os.environ.get("MAX_FUNDING_RATE_8H", "0.0015"))
+MIN_24H_VOLUME_USD = float(os.environ.get("MIN_24H_VOLUME_USD", "25000000"))
+MAX_FUNDING_RATE_8H = float(os.environ.get("MAX_FUNDING_RATE_8H", "0.0012"))
 
 engine = StrategyEngine(
     capital=BOT_CAPITAL,
@@ -98,18 +92,20 @@ _seen_lock = threading.Lock()
 _all_markets_cache = []
 _markets_cache_time = 0.0
 _sent_signals_cache = {}
+_symbol_cooldown_cache = {}
 _active_pos_cache = {"items": [], "ts": 0.0}
 _btc_regime_cache = {"bullish": True, "ts": 0.0}
 _ohlcv_cache = {}
 _volume_24h_cache = {}
 OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "30"))
 
-SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "7200"))
-MAX_TOTAL_SIGNALS_PER_SCAN = 4
-MAX_PER_DIRECTION_PER_SCAN = 3
+SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "14400"))
+SYMBOL_COOLDOWN_SECONDS = int(os.environ.get("SYMBOL_COOLDOWN_SECONDS", "21600"))
+MAX_TOTAL_SIGNALS_PER_SCAN = 3
+MAX_PER_DIRECTION_PER_SCAN = 2
 MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "120"))
 MAX_MANUAL_SCAN_SYMBOLS = int(os.environ.get("MAX_MANUAL_SCAN_SYMBOLS", "160"))
-MAX_POSITIONS_PER_SYMBOL = 3
+MAX_POSITIONS_PER_SYMBOL = 2
 POSITION_TTL_SECONDS = 86400 * 7
 SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "900"))
 
@@ -325,7 +321,7 @@ def record_trade_outcome(signal_id, symbol, direction, filter_path, r_result, ou
                 str(signal_id or ""),
                 str(symbol or ""),
                 str(direction or ""),
-                str(filter_path or "SMC_5"),
+                str(filter_path or "STRONG_SMC"),
                 round(float(r_result or 0.0), 2),
                 str(outcome or ""),
                 time.time(),
@@ -394,7 +390,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
         tp4_v = float(signal.get("tp4") or tps[3] or tp3_v)
         entry_price = float(signal.get("entry_price") or 0.0)
         direction = str(signal.get("direction") or "LONG").upper()
-        filter_path = str(signal.get("filter_path") or "SMC_5")
+        filter_path = str(signal.get("filter_path") or "STRONG_SMC")
         now_ts = time.time()
         sig_id = str(signal.get("signal_id") or uuid.uuid4().hex[:16])
 
@@ -882,7 +878,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "⚡ SMC PROS ENGINE (EQH/EQL + REJECTION + MSS + OB/FVG)"
+    title = "⚡ STRONG SMC ENGINE (MSS + LIQUIDITY/REJECTION + OB/FVG + RVOL)"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -916,7 +912,7 @@ def _build_leaders_diagnostics(btc_bullish=True):
             )
             det = (sig or {}).get("details") or {}
             rvol = det.get("rvol", "N/A")
-            cand = det.get("best_candidate", "SMC-5")
+            cand = det.get("best_candidate", "STRONG-SMC")
             lines.append(f"• {_extract_base_symbol(resolved)}: {cand} | {rvol}x")
         except Exception:
             continue
@@ -996,7 +992,7 @@ def monitor_tracked_positions(chat_id=None):
             r_val = float(res.get("r_result") or 0.0)
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — SMC PROS</b>\n"
+                "🛡️ <b>متابعة صفقة — STRONG SMC</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1014,7 +1010,7 @@ def monitor_tracked_positions(chat_id=None):
                     pos["signal_id"],
                     pos["resolved"],
                     side,
-                    pos.get("filter_path") or "SMC_5",
+                    pos.get("filter_path") or "STRONG_SMC",
                     r_val,
                     action,
                 )
@@ -1037,7 +1033,7 @@ def monitor_tracked_positions(chat_id=None):
 
 def _format_reasons_block(reasons):
     if not reasons:
-        return "• لا توجد إشارات SMC مكتملة بعد"
+        return "• لا توجد إشارات قوية مكتملة بعد"
     return "\n".join(f"• {r}" for r in reasons[:5])
 
 
@@ -1115,6 +1111,17 @@ def analyze_symbol(
         if direction in ("LONG", "SHORT") and _passes_strategy_filters(
             direction, signal, details, manual=manual
         ):
+            base_sym_key = _extract_base_symbol(resolved)
+            key = f"{base_sym_key}:{direction}"
+            now_ts = time.time()
+            with cache_lock:
+                last_sym_ts = _symbol_cooldown_cache.get(base_sym_key, 0)
+                if not manual and (now_ts - last_sym_ts) < SYMBOL_COOLDOWN_SECONDS:
+                    return False, signal
+                last_sent = _sent_signals_cache.get(key, 0)
+                if not manual and (now_ts - last_sent) < SIGNAL_COOLDOWN_SECONDS:
+                    return False, signal
+
             if not manual:
                 if _is_signal_stale_by_live_price(direction, live_price, signal):
                     return False, signal
@@ -1126,20 +1133,13 @@ def analyze_symbol(
                     if direction_counts.get(direction, 0) >= MAX_PER_DIRECTION_PER_SCAN:
                         return False, signal
 
-            key = f"{_extract_base_symbol(resolved)}:{direction}"
-            now_ts = time.time()
-            with cache_lock:
-                last_sent = _sent_signals_cache.get(key, 0)
-                if not manual and (now_ts - last_sent) < SIGNAL_COOLDOWN_SECONDS:
-                    return False, signal
-
             d = decimals_for(display_price)
             tps = list(signal.get("take_profits") or [])
             while len(tps) < 3:
                 tps.append(0)
 
             dir_badge = "شراء صاعد 🟢 (LONG)" if direction == "LONG" else "بيع هابط 🔴 (SHORT)"
-            sig_label = signal.get("signal_label") or details.get("signal_label") or "إشارة SMC"
+            sig_label = signal.get("signal_label") or details.get("signal_label") or "إشارة قوية"
             tf_txt = signal.get("timeframe") or details.get("timeframe") or "1h"
             entry_low = signal.get("entry_low")
             entry_high = signal.get("entry_high")
@@ -1152,7 +1152,7 @@ def analyze_symbol(
             lev_txt = (
                 signal.get("leverage_range")
                 or details.get("suggested_leverage")
-                or "3x - 7x"
+                or "3x - 6x"
             )
             reasons_block = _format_reasons_block(signal.get("reasons") or details.get("reasons"))
 
@@ -1171,13 +1171,14 @@ def analyze_symbol(
                 f"⏳ <b>النافذة الزمنية:</b> <code>{window_txt}</code>\n"
                 f"⚙️ <b>الرافعة المقترحة:</b> <code>{lev_txt}</code>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📊 <b>عناصر SMC المكتشفة:</b>\n<code>{reasons_block}</code>"
+                f"📊 <b>عناصر التأكيد المكتشفة:</b>\n<code>{reasons_block}</code>"
             )
             sent = tg_send(msg, chat_id)
             if sent:
                 _inc_stat("signals_sent", 1)
                 with cache_lock:
                     _sent_signals_cache[key] = now_ts
+                    _symbol_cooldown_cache[base_sym_key] = now_ts
                 save_tracked_position(signal, symbol_raw, resolved)
                 if not manual and direction_counts is not None:
                     direction_counts["TOTAL"] = direction_counts.get("TOTAL", 0) + 1
@@ -1205,9 +1206,9 @@ def analyze_symbol(
                 f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 SMC PROS ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
+                f"📌 STRONG SMC ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
                 f"📋 <b>مستويات وخطة الصفقة المحتملة:</b>\n<code>{diag_text}</code>\n\n"
-                f"📊 <b>عناصر SMC المكتشفة:</b>\n<code>{reasons_block}</code>",
+                f"📊 <b>عناصر التأكيد المكتشفة:</b>\n<code>{reasons_block}</code>",
                 chat_id,
             )
         return False, signal
@@ -1239,7 +1240,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"⚡ جارٍ فحص أزواج BingX Futures وفق SMC PROS ENGINE (Min {BASE_MIN_SCORE}%)...\n"
+                f"⚡ جارٍ فحص أزواج BingX Futures وفق STRONG SMC ENGINE (Min {BASE_MIN_SCORE}%)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1270,7 +1271,7 @@ def run_full_scan(chat_id=None):
             time.sleep(0.03)
 
         leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
-        logger.info("SMC-5 Leaders check:\n%s", leaders_diag)
+        logger.info("STRONG-SMC Leaders check:\n%s", leaders_diag)
 
         journal = get_journal_summary(limit=30)
         if journal["review_needed"]:
@@ -1285,14 +1286,14 @@ def run_full_scan(chat_id=None):
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "SMC-5 Market scan complete: total=%s, found=%s, stats=%s",
+            "STRONG-SMC Market scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (SMC PROS ENGINE).\n\n"
+                f"✅ انتهى فحص BingX Futures (STRONG SMC ENGINE).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
                 f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}%+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
@@ -1326,7 +1327,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "⚡ SMC PROS ENGINE (EQH/EQL + REJECTION + MSS + OB/FVG)\n━━━━━━━━━━━━━━━━━━\n\n"
+    "⚡ STRONG SMC ENGINE (MSS + LIQUIDITY/REJECTION + OB/FVG + RVOL)\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لعرض اتجاه EMA50/EMA200 على 4H.\n"
@@ -1354,7 +1355,7 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                f"🟢 <b>BOT ONLINE</b> — SMC PROS ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
+                f"🟢 <b>BOT ONLINE</b> — STRONG SMC ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
                 chat_id,
             )
         elif cmd == "/regime":
@@ -1414,7 +1415,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "SMC_PROS_5_CONCEPTS",
+            "strategy": "STRONG_SMC_ENGINE",
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "max_stop_pct": MAX_STOP_PCT,
@@ -1444,7 +1445,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with SMC_PROS_5_CONCEPTS.")
+    logger.info("Bot bootstrapped with STRONG_SMC_ENGINE.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
