@@ -20,7 +20,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("StrongSmcBot")
+logger = logging.getLogger("MtfProFuturesBot")
 app = Flask(__name__)
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -64,6 +64,13 @@ BOT_RISK_PER_TRADE = min(
 )
 MIN_24H_VOLUME_USD = float(os.environ.get("MIN_24H_VOLUME_USD", "25000000"))
 MAX_FUNDING_RATE_8H = float(os.environ.get("MAX_FUNDING_RATE_8H", "0.0012"))
+ALLOW_COUNTER_TREND = os.environ.get("ALLOW_COUNTER_TREND", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+MIN_ADX = float(os.environ.get("MIN_ADX", "18.0"))
+MIN_RVOL = float(os.environ.get("MIN_RVOL", "1.25"))
 
 engine = StrategyEngine(
     capital=BOT_CAPITAL,
@@ -72,6 +79,9 @@ engine = StrategyEngine(
     max_stop_pct=MAX_STOP_PCT,
     auto_min_score=AUTO_MIN_SCORE,
     max_auto_risk_pct=2.0,
+    allow_counter_trend=ALLOW_COUNTER_TREND,
+    min_adx=MIN_ADX,
+    min_rvol=MIN_RVOL,
 )
 
 db_lock = threading.RLock()
@@ -101,10 +111,10 @@ OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "30"))
 
 SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "14400"))
 SYMBOL_COOLDOWN_SECONDS = int(os.environ.get("SYMBOL_COOLDOWN_SECONDS", "21600"))
-MAX_TOTAL_SIGNALS_PER_SCAN = 3
-MAX_PER_DIRECTION_PER_SCAN = 2
-MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "120"))
-MAX_MANUAL_SCAN_SYMBOLS = int(os.environ.get("MAX_MANUAL_SCAN_SYMBOLS", "160"))
+MAX_TOTAL_SIGNALS_PER_SCAN = int(os.environ.get("MAX_TOTAL_SIGNALS_PER_SCAN", "3"))
+MAX_PER_DIRECTION_PER_SCAN = int(os.environ.get("MAX_PER_DIRECTION_PER_SCAN", "2"))
+MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "220"))
+MAX_MANUAL_SCAN_SYMBOLS = int(os.environ.get("MAX_MANUAL_SCAN_SYMBOLS", "300"))
 MAX_POSITIONS_PER_SYMBOL = 2
 POSITION_TTL_SECONDS = 86400 * 7
 SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "900"))
@@ -321,7 +331,7 @@ def record_trade_outcome(signal_id, symbol, direction, filter_path, r_result, ou
                 str(signal_id or ""),
                 str(symbol or ""),
                 str(direction or ""),
-                str(filter_path or "STRONG_SMC"),
+                str(filter_path or "MTF_PRO"),
                 round(float(r_result or 0.0), 2),
                 str(outcome or ""),
                 time.time(),
@@ -390,7 +400,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
         tp4_v = float(signal.get("tp4") or tps[3] or tp3_v)
         entry_price = float(signal.get("entry_price") or 0.0)
         direction = str(signal.get("direction") or "LONG").upper()
-        filter_path = str(signal.get("filter_path") or "STRONG_SMC")
+        filter_path = str(signal.get("filter_path") or "MTF_PRO")
         now_ts = time.time()
         sig_id = str(signal.get("signal_id") or uuid.uuid4().hex[:16])
 
@@ -588,7 +598,7 @@ def _get_hot_crypto_symbols(valid_crypto):
                     continue
                 scored.append((min(q_vol / 1e7, 80.0) + chg * 5.0, sym))
             scored.sort(key=lambda x: x[0], reverse=True)
-            hot = [sym for _, sym in scored[:80]]
+            hot = [sym for _, sym in scored[:120]]
     except Exception as exc:
         logger.debug("Hot tickers rank fallback: %s", exc)
     return hot
@@ -625,9 +635,9 @@ def get_full_market_universe(auto_scan=False, manual_scan=False):
                 _all_markets_cache = cached
                 _markets_cache_time = time.time()
 
-        if auto_scan and len(cached) > MAX_AUTO_SCAN_SYMBOLS:
+        if auto_scan and MAX_AUTO_SCAN_SYMBOLS > 0 and len(cached) > MAX_AUTO_SCAN_SYMBOLS:
             return cached[:MAX_AUTO_SCAN_SYMBOLS]
-        if manual_scan and len(cached) > MAX_MANUAL_SCAN_SYMBOLS:
+        if manual_scan and MAX_MANUAL_SCAN_SYMBOLS > 0 and len(cached) > MAX_MANUAL_SCAN_SYMBOLS:
             return cached[:MAX_MANUAL_SCAN_SYMBOLS]
         return cached
     except Exception as exc:
@@ -652,10 +662,10 @@ def _get_cached_ohlcv(cache_key, ttl_seconds=OHLCV_CACHE_TTL_SECONDS):
 def _set_cached_ohlcv(cache_key, data):
     now_ts = time.time()
     with cache_lock:
-        if len(_ohlcv_cache) > 600:
+        if len(_ohlcv_cache) > 800:
             oldest_keys = sorted(
                 _ohlcv_cache.keys(), key=lambda k: _ohlcv_cache[k]["ts"]
-            )[:150]
+            )[:200]
             for k in oldest_keys:
                 _ohlcv_cache.pop(k, None)
         _ohlcv_cache[cache_key] = {"data": data, "ts": now_ts}
@@ -685,7 +695,7 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=220, use_cache=True):
                     return res
             except Exception as exc:
                 logger.debug("BingX OHLCV %s %s: %s", c_sym, timeframe, exc)
-            time.sleep(0.015)
+            time.sleep(0.01)
     except Exception as exc:
         logger.debug("Safe fetch_ohlcv warning for %s: %s", symbol_raw, exc)
     return None, None, "unknown"
@@ -878,7 +888,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "⚡ STRONG SMC ENGINE (MSS + LIQUIDITY/REJECTION + OB/FVG + RVOL)"
+    title = "🧭 MTF PRO ENGINE (1D -> 4H -> 1H -> 15M | Pullback / Breakout / Reversal)"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -912,7 +922,7 @@ def _build_leaders_diagnostics(btc_bullish=True):
             )
             det = (sig or {}).get("details") or {}
             rvol = det.get("rvol", "N/A")
-            cand = det.get("best_candidate", "STRONG-SMC")
+            cand = det.get("best_candidate", "MTF-PRO")
             lines.append(f"• {_extract_base_symbol(resolved)}: {cand} | {rvol}x")
         except Exception:
             continue
@@ -992,7 +1002,7 @@ def monitor_tracked_positions(chat_id=None):
             r_val = float(res.get("r_result") or 0.0)
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — STRONG SMC</b>\n"
+                "🛡️ <b>متابعة صفقة — MTF PRO</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1010,7 +1020,7 @@ def monitor_tracked_positions(chat_id=None):
                     pos["signal_id"],
                     pos["resolved"],
                     side,
-                    pos.get("filter_path") or "STRONG_SMC",
+                    pos.get("filter_path") or "MTF_PRO",
                     r_val,
                     action,
                 )
@@ -1141,6 +1151,7 @@ def analyze_symbol(
             dir_badge = "شراء صاعد 🟢 (LONG)" if direction == "LONG" else "بيع هابط 🔴 (SHORT)"
             sig_label = signal.get("signal_label") or details.get("signal_label") or "إشارة قوية"
             tf_txt = signal.get("timeframe") or details.get("timeframe") or "1h"
+            mtf_sum = signal.get("mtf_summary") or details.get("mtf_summary") or "1D/4H/1H/15M"
             entry_low = signal.get("entry_low")
             entry_high = signal.get("entry_high")
             rr_text = signal.get("rr_ratio") or details.get("rr_ratio") or "N/A"
@@ -1160,6 +1171,7 @@ def analyze_symbol(
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <code>{resolved}</code> — <b>{sig_label}</b>\n"
                 f"⏱ <b>الفريم:</b> <code>{tf_txt}</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
+                f"🧭 <b>الفريمات:</b> <code>{mtf_sum}</code>\n"
                 f"⭐ <b>قوة القرار:</b> <code>{sig_score}%</code>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"🎯 <b>نطاق الدخول (OB/FVG):</b> <code>{format_num(entry_low, d)}</code> - <code>{format_num(entry_high, d)}</code>\n"
@@ -1197,6 +1209,7 @@ def analyze_symbol(
             diag_text = (
                 f"• السعر اللحظي (Live): {format_num(live_price, d_live)} | إغلاق التحليل: {format_num(closed_price, d_live)}\n"
                 f"• قوة القرار: {sig_score}% | الحالة: {details.get('regime', 'N/A')}\n"
+                f"• الفريمات: {details.get('mtf_summary', 'N/A')}\n"
                 f"• نطاق الدخول: {format_num((signal or {}).get('entry_low'), d_live)} - {format_num((signal or {}).get('entry_high'), d_live)}\n"
                 f"• TP1: {format_num(tps[0], d_live)} | TP2: {format_num(tps[1], d_live)} | TP3: {format_num(tps[2], d_live)}\n"
                 f"• وقف الخسارة (SL): {format_num((signal or {}).get('stop_loss'), d_live)} | R:R: {(signal or {}).get('rr_ratio', 'N/A')}\n"
@@ -1206,7 +1219,7 @@ def analyze_symbol(
                 f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 STRONG SMC ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
+                f"📌 MTF PRO ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
                 f"📋 <b>مستويات وخطة الصفقة المحتملة:</b>\n<code>{diag_text}</code>\n\n"
                 f"📊 <b>عناصر التأكيد المكتشفة:</b>\n<code>{reasons_block}</code>",
                 chat_id,
@@ -1240,7 +1253,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"⚡ جارٍ فحص أزواج BingX Futures وفق STRONG SMC ENGINE (Min {BASE_MIN_SCORE}%)...\n"
+                f"🧭 جارٍ فحص أزواج BingX Futures وفق MTF PRO ENGINE (Min {BASE_MIN_SCORE}%)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1268,10 +1281,10 @@ def run_full_scan(chat_id=None):
             except Exception as exc:
                 _inc_stat("errors", 1)
                 logger.debug("Scan skip %s: %s", sym, exc)
-            time.sleep(0.03)
+            time.sleep(0.015)
 
         leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
-        logger.info("STRONG-SMC Leaders check:\n%s", leaders_diag)
+        logger.info("MTF-PRO Leaders check:\n%s", leaders_diag)
 
         journal = get_journal_summary(limit=30)
         if journal["review_needed"]:
@@ -1286,14 +1299,14 @@ def run_full_scan(chat_id=None):
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "STRONG-SMC Market scan complete: total=%s, found=%s, stats=%s",
+            "MTF-PRO Market scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (STRONG SMC ENGINE).\n\n"
+                f"✅ انتهى فحص BingX Futures (MTF PRO ENGINE).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
                 f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}%+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
@@ -1327,7 +1340,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "⚡ STRONG SMC ENGINE (MSS + LIQUIDITY/REJECTION + OB/FVG + RVOL)\n━━━━━━━━━━━━━━━━━━\n\n"
+    "🧭 MTF PRO ENGINE (1D -> 4H -> 1H -> 15M | Pullback / Breakout / Reversal)\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لعرض اتجاه EMA50/EMA200 على 4H.\n"
@@ -1355,7 +1368,7 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                f"🟢 <b>BOT ONLINE</b> — STRONG SMC ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
+                f"🟢 <b>BOT ONLINE</b> — MTF PRO ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
                 chat_id,
             )
         elif cmd == "/regime":
@@ -1415,7 +1428,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "STRONG_SMC_ENGINE",
+            "strategy": "MTF_PRO_ENGINE",
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "max_stop_pct": MAX_STOP_PCT,
@@ -1445,7 +1458,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with STRONG_SMC_ENGINE.")
+    logger.info("Bot bootstrapped with MTF_PRO_ENGINE.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
