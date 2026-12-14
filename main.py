@@ -20,7 +20,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("StrongSmcBot")
+logger = logging.getLogger("TrendMomentumBot")
 app = Flask(__name__)
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -57,13 +57,20 @@ _http_session.headers.update(
 
 BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "75")), 50)
 AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "75")), 50)
-MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "4.5")), 0.3), 12.0)
+MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "3.5")), 0.3), 12.0)
 BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
 BOT_RISK_PER_TRADE = min(
     max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.015")), 0.01), 0.02
 )
 MIN_24H_VOLUME_USD = float(os.environ.get("MIN_24H_VOLUME_USD", "25000000"))
 MAX_FUNDING_RATE_8H = float(os.environ.get("MAX_FUNDING_RATE_8H", "0.0012"))
+ALLOW_COUNTER_TREND = os.environ.get("ALLOW_COUNTER_TREND", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+MIN_ADX = float(os.environ.get("MIN_ADX", "18.0"))
+MIN_RVOL = float(os.environ.get("MIN_RVOL", "1.25"))
 
 engine = StrategyEngine(
     capital=BOT_CAPITAL,
@@ -72,6 +79,9 @@ engine = StrategyEngine(
     max_stop_pct=MAX_STOP_PCT,
     auto_min_score=AUTO_MIN_SCORE,
     max_auto_risk_pct=2.0,
+    allow_counter_trend=ALLOW_COUNTER_TREND,
+    min_adx=MIN_ADX,
+    min_rvol=MIN_RVOL,
 )
 
 db_lock = threading.RLock()
@@ -321,7 +331,7 @@ def record_trade_outcome(signal_id, symbol, direction, filter_path, r_result, ou
                 str(signal_id or ""),
                 str(symbol or ""),
                 str(direction or ""),
-                str(filter_path or "STRONG_SMC"),
+                str(filter_path or "TREND_MOM_SMC"),
                 round(float(r_result or 0.0), 2),
                 str(outcome or ""),
                 time.time(),
@@ -390,7 +400,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
         tp4_v = float(signal.get("tp4") or tps[3] or tp3_v)
         entry_price = float(signal.get("entry_price") or 0.0)
         direction = str(signal.get("direction") or "LONG").upper()
-        filter_path = str(signal.get("filter_path") or "STRONG_SMC")
+        filter_path = str(signal.get("filter_path") or "TREND_MOM_SMC")
         now_ts = time.time()
         sig_id = str(signal.get("signal_id") or uuid.uuid4().hex[:16])
 
@@ -583,10 +593,12 @@ def _get_hot_crypto_symbols(valid_crypto):
                     spread_pct = ((ask - bid) / last) * 100.0
                     if spread_pct > 0.45:
                         continue
-                chg = abs(float(t.get("percentage") or 0.0))
-                if chg > 55.0:
+                chg_raw = float(t.get("percentage") or 0.0)
+                if abs(chg_raw) > 55.0:
                     continue
-                scored.append((min(q_vol / 1e7, 80.0) + chg * 5.0, sym))
+                # إعطاء أفضلية للزخم الصاعد والسيولة القوية
+                up_boost = max(chg_raw, 0.0) * 6.0 + (abs(chg_raw) * 2.0)
+                scored.append((min(q_vol / 1e7, 80.0) + up_boost, sym))
             scored.sort(key=lambda x: x[0], reverse=True)
             hot = [sym for _, sym in scored[:80]]
     except Exception as exc:
@@ -878,7 +890,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "⚡ STRONG SMC ENGINE (MSS + LIQUIDITY/REJECTION + OB/FVG + RVOL)"
+    title = "⚡ TREND & MOMENTUM SMC ENGINE"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -912,7 +924,7 @@ def _build_leaders_diagnostics(btc_bullish=True):
             )
             det = (sig or {}).get("details") or {}
             rvol = det.get("rvol", "N/A")
-            cand = det.get("best_candidate", "STRONG-SMC")
+            cand = det.get("best_candidate", "TREND-MOM")
             lines.append(f"• {_extract_base_symbol(resolved)}: {cand} | {rvol}x")
         except Exception:
             continue
@@ -992,7 +1004,7 @@ def monitor_tracked_positions(chat_id=None):
             r_val = float(res.get("r_result") or 0.0)
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — STRONG SMC</b>\n"
+                "🛡️ <b>متابعة صفقة — TREND & MOMENTUM SMC</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1010,7 +1022,7 @@ def monitor_tracked_positions(chat_id=None):
                     pos["signal_id"],
                     pos["resolved"],
                     side,
-                    pos.get("filter_path") or "STRONG_SMC",
+                    pos.get("filter_path") or "TREND_MOM_SMC",
                     r_val,
                     action,
                 )
@@ -1206,7 +1218,7 @@ def analyze_symbol(
                 f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 STRONG SMC ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
+                f"📌 TREND & MOMENTUM SMC (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
                 f"📋 <b>مستويات وخطة الصفقة المحتملة:</b>\n<code>{diag_text}</code>\n\n"
                 f"📊 <b>عناصر التأكيد المكتشفة:</b>\n<code>{reasons_block}</code>",
                 chat_id,
@@ -1240,7 +1252,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"⚡ جارٍ فحص أزواج BingX Futures وفق STRONG SMC ENGINE (Min {BASE_MIN_SCORE}%)...\n"
+                f"⚡ جارٍ فحص أزواج BingX Futures وفق TREND & MOMENTUM SMC (Min {BASE_MIN_SCORE}%)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1271,7 +1283,7 @@ def run_full_scan(chat_id=None):
             time.sleep(0.03)
 
         leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
-        logger.info("STRONG-SMC Leaders check:\n%s", leaders_diag)
+        logger.info("TREND-MOM Leaders check:\n%s", leaders_diag)
 
         journal = get_journal_summary(limit=30)
         if journal["review_needed"]:
@@ -1286,14 +1298,14 @@ def run_full_scan(chat_id=None):
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "STRONG-SMC Market scan complete: total=%s, found=%s, stats=%s",
+            "TREND-MOM Market scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (STRONG SMC ENGINE).\n\n"
+                f"✅ انتهى فحص BingX Futures (TREND & MOMENTUM SMC).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
                 f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}%+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
@@ -1327,7 +1339,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "⚡ STRONG SMC ENGINE (MSS + LIQUIDITY/REJECTION + OB/FVG + RVOL)\n━━━━━━━━━━━━━━━━━━\n\n"
+    "⚡ TREND & MOMENTUM SMC ENGINE\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لعرض اتجاه EMA50/EMA200 على 4H.\n"
@@ -1355,7 +1367,7 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                f"🟢 <b>BOT ONLINE</b> — STRONG SMC ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
+                f"🟢 <b>BOT ONLINE</b> — TREND & MOMENTUM SMC (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
                 chat_id,
             )
         elif cmd == "/regime":
@@ -1415,7 +1427,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "STRONG_SMC_ENGINE",
+            "strategy": "TREND_MOMENTUM_SMC",
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "max_stop_pct": MAX_STOP_PCT,
@@ -1445,7 +1457,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with STRONG_SMC_ENGINE.")
+    logger.info("Bot bootstrapped with TREND_MOMENTUM_SMC.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
