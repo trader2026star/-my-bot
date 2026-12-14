@@ -6,16 +6,15 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("TrendMomentumSmcEngine")
+logger = logging.getLogger("HybridVpTrendSmcEngine")
 
 
 class StrategyEngine:
     """
-    استراتيجية TREND_MOMENTUM_SMC (نسخة متسقة الفريمات والـ ADX):
-    - تثبيت فريم التحليل الأساسي (1h المغلق) لتجنب التذبذب العشوائي بين 1h و15m
-    - حساب ADX وMSS وSweep/Rejection وRVOL على نفس الفريم المعتمد
-    - ضبط النافذة الزمنية بدقة حسب الفريم الفعلي
-    - إعطاء أولوية للاتجاه والزخم مع منع الدخول العشوائي ضد الاتجاه 4H الصاعد افتراضياً
+    استراتيجية HYBRID_VP_TREND_SMC:
+    - دمج الاتجاه والزخم (4H + EMA21 + ADX + RVOL) مع SMC (MSS / Sweep / Rejection / OB / FVG)
+    - إضافة Volume Profile تقريبي واستخراج نقطة التحكم (PoC) ومستوى ارتداد/ترند
+    - تثبيت فريم التحليل الأساسي (1h المغلق) وضبط النافذة الزمنية بدقة
     """
 
     def __init__(
@@ -220,6 +219,68 @@ class StrategyEngine:
             "bear_momentum": ret_pct < -0.4 and last_close <= ema21 and bear_candles >= 2,
         }
 
+    def _volume_profile_poc(self, df: pd.DataFrame, bins: int = 20) -> Dict[str, Any]:
+        """
+        حساب بروفيل حجم تقريبي واستخراج نقطة التحكم (PoC) ومستوى ارتداد/ترند قريب
+        """
+        n = len(df)
+        look_n = min(40, n)
+        sub = df.iloc[-look_n:]
+        highs = sub["high"].astype(float).values
+        lows = sub["low"].astype(float).values
+        closes = sub["close"].astype(float).values
+        vols = sub["volume"].astype(float).values
+
+        p_min = float(np.min(lows))
+        p_max = float(np.max(highs))
+        last_close = float(closes[-1])
+
+        if p_max <= p_min or float(np.sum(vols)) <= 0:
+            return {
+                "poc_price": last_close,
+                "near_poc_bull": False,
+                "near_poc_bear": False,
+                "trend_support": p_min,
+                "trend_resistance": p_max,
+                "near_trend_bull": False,
+                "near_trend_bear": False,
+            }
+
+        edges = np.linspace(p_min, p_max, bins + 1)
+        bin_vols = np.zeros(bins, dtype=float)
+
+        for i in range(len(closes)):
+            c_v = float(closes[i])
+            v_v = max(float(vols[i]), 0.0)
+            idx = int(np.searchsorted(edges, c_v, side="right")) - 1
+            idx = max(0, min(bins - 1, idx))
+            bin_vols[idx] += v_v
+
+        poc_idx = int(np.argmax(bin_vols))
+        poc_price = float((edges[poc_idx] + edges[poc_idx + 1]) / 2.0)
+        tol = max((p_max - p_min) * 0.06, last_close * 0.004)
+
+        # خط/مستوى ارتداد صاعد أو هابط من آخر قيعان/قمم حديثة
+        recent_lows = lows[max(0, len(lows) - 10) :]
+        recent_highs = highs[max(0, len(highs) - 10) :]
+        trend_support = float(np.min(recent_lows))
+        trend_resistance = float(np.max(recent_highs))
+
+        near_poc_bull = abs(last_close - poc_price) <= tol and last_close >= poc_price * 0.992
+        near_poc_bear = abs(last_close - poc_price) <= tol and last_close <= poc_price * 1.008
+        near_trend_bull = abs(last_close - trend_support) <= tol * 1.25 and last_close >= trend_support * 0.99
+        near_trend_bear = abs(last_close - trend_resistance) <= tol * 1.25 and last_close <= trend_resistance * 1.01
+
+        return {
+            "poc_price": poc_price,
+            "near_poc_bull": near_poc_bull,
+            "near_poc_bear": near_poc_bear,
+            "trend_support": trend_support,
+            "trend_resistance": trend_resistance,
+            "near_trend_bull": near_trend_bull,
+            "near_trend_bear": near_trend_bear,
+        }
+
     def _detect_smc_concepts(self, df: pd.DataFrame) -> Dict[str, Any]:
         n = len(df)
         opens = df["open"].astype(float).values
@@ -373,9 +434,9 @@ class StrategyEngine:
 
     def _signal_label(self, direction: str, score: int) -> str:
         if direction == "LONG":
-            return "زخم صاعد قوي 🚀" if score >= 85 else "فرصة شراء مع الاتجاه 🟢"
+            return "زخم وحجم صاعد قوي 🚀" if score >= 85 else "شراء مع الاتجاه والحجم 🟢"
         if direction == "SHORT":
-            return "زخم هابط قوي 🔻" if score >= 85 else "فرصة بيع مع الاتجاه 🔴"
+            return "زخم وحجم هابط قوي 🔻" if score >= 85 else "بيع مع الاتجاه والحجم 🔴"
         return "انتظار - عدم اكتمال الشروط"
 
     def _evaluate_direction(
@@ -387,6 +448,7 @@ class StrategyEngine:
         tf_label: str,
         smc: Dict[str, Any],
         mom: Dict[str, Any],
+        vp: Dict[str, Any],
         bias_4h: Dict[str, Any],
         funding_rate: Optional[float] = None,
         volume_24h_usd: Optional[float] = None,
@@ -404,47 +466,55 @@ class StrategyEngine:
         trend_pts = 0.0
         mom_pts = 0.0
         struct_pts = 0.0
-        zone_pts = 0.0
+        zone_vp_pts = 0.0
         vol_pts = 0.0
+
+        poc_val = float(vp.get("poc_price") or price)
 
         if is_long:
             if h4_bias == "BULLISH":
-                trend_pts = 25.0 if bias_4h.get("strong_bull") else 20.0
+                trend_pts = 22.0 if bias_4h.get("strong_bull") else 18.0
                 reasons.append("توافق مع الاتجاه الصاعد على 4H")
             elif h4_bias == "NEUTRAL":
-                trend_pts = 10.0
+                trend_pts = 9.0
                 reasons.append("اتجاه 4H محايد مع متابعة الزخم")
             else:
                 reject_reasons.append("اتجاه 4H هابط (معاكس للشراء)")
 
             if mom.get("bull_momentum"):
-                mom_pts = 20.0
+                mom_pts = 18.0
                 reasons.append(f"زخم صاعد نشط ({mom.get('ret_pct', 0):+.2f}%) فوق EMA21")
             elif mom.get("above_ema21"):
-                mom_pts = 12.0
+                mom_pts = 11.0
                 reasons.append("السعر أعلى متوسط الزخم EMA21")
             else:
                 reject_reasons.append("الزخم الصاعد غير مكتمل")
 
             if smc["bull_mss"] and (smc["bull_sweep"] or smc["bull_rejection"]):
-                struct_pts = 25.0
+                struct_pts = 22.0
                 reasons.append("تغير هيكل صاعد (MSS) مدعوم بسيولة/رفض")
             elif smc["bull_mss"]:
-                struct_pts = 18.0
-                reasons.append("كسر هيكل صاعد (Bullish MSS)")
-            elif smc["bull_sweep"] or smc["bull_rejection"]:
                 struct_pts = 16.0
-                reasons.append("سحب سيولة/رفض صاعد من منطقة دعم")
+                reasons.append("كسر هيكل صاعد (Bullish MSS)")
+            elif smc["bull_sweep"] or smc["bull_rejection"] or vp.get("near_trend_bull"):
+                struct_pts = 15.0
+                reasons.append("ارتداد/سيولة صاعدة عند مستوى دعم/ترند")
             else:
-                reject_reasons.append("مطلوب MSS أو سحب سيولة/رفض صاعد")
+                reject_reasons.append("مطلوب MSS أو سحب سيولة/ارتداد صاعد")
 
             zone_pair = smc["bull_ob"] or smc["bull_fvg"]
-            if smc["bull_ob"] and smc["bull_fvg"]:
-                zone_pts = 15.0
-                reasons.append("تلاقي Order Block صاعد مع FVG")
-            elif smc["bull_ob"] or smc["bull_fvg"]:
-                zone_pts = 12.0
+            has_zone = zone_pair is not None
+            has_vp = bool(vp.get("near_poc_bull"))
+
+            if has_zone and has_vp:
+                zone_vp_pts = 23.0
+                reasons.append("تلاقي OB/FVG صاعد مع نقطة التحكم PoC")
+            elif has_zone:
+                zone_vp_pts = 16.0
                 reasons.append("منطقة طلب/فجوة (OB/FVG) صاعدة")
+            elif has_vp:
+                zone_vp_pts = 15.0
+                reasons.append("تمركز حجم قوي عند مستوى PoC")
 
             if adx >= self.min_adx:
                 vol_pts += 7.5
@@ -463,42 +533,48 @@ class StrategyEngine:
                 reject_reasons.append("ممنوع الدخول عكس الاتجاه الهابط على 4H")
         else:
             if h4_bias == "BEARISH":
-                trend_pts = 25.0 if bias_4h.get("strong_bear") else 20.0
+                trend_pts = 22.0 if bias_4h.get("strong_bear") else 18.0
                 reasons.append("توافق مع الاتجاه الهابط على 4H")
             elif h4_bias == "NEUTRAL":
-                trend_pts = 10.0
+                trend_pts = 9.0
                 reasons.append("اتجاه 4H محايد مع متابعة الزخم")
             else:
                 reject_reasons.append("اتجاه 4H صاعد (معاكس للبيع)")
 
             if mom.get("bear_momentum"):
-                mom_pts = 20.0
+                mom_pts = 18.0
                 reasons.append(f"زخم هابط نشط ({mom.get('ret_pct', 0):+.2f}%) أسفل EMA21")
             elif mom.get("below_ema21"):
-                mom_pts = 12.0
+                mom_pts = 11.0
                 reasons.append("السعر أسفل متوسط الزخم EMA21")
             else:
                 reject_reasons.append("الزخم الهابط غير مكتمل")
 
             if smc["bear_mss"] and (smc["bear_sweep"] or smc["bear_rejection"]):
-                struct_pts = 25.0
+                struct_pts = 22.0
                 reasons.append("تغير هيكل هابط (MSS) مدعوم بسيولة/رفض")
             elif smc["bear_mss"]:
-                struct_pts = 18.0
-                reasons.append("كسر هيكل هابط (Bearish MSS)")
-            elif smc["bear_sweep"] or smc["bear_rejection"]:
                 struct_pts = 16.0
-                reasons.append("سحب سيولة/رفض هابط من منطقة عرض")
+                reasons.append("كسر هيكل هابط (Bearish MSS)")
+            elif smc["bear_sweep"] or smc["bear_rejection"] or vp.get("near_trend_bear"):
+                struct_pts = 15.0
+                reasons.append("ارتداد/سيولة هابطة عند مستوى مقاومة/ترند")
             else:
-                reject_reasons.append("مطلوب MSS أو سحب سيولة/رفض هابط")
+                reject_reasons.append("مطلوب MSS أو سحب سيولة/ارتداد هابط")
 
             zone_pair = smc["bear_ob"] or smc["bear_fvg"]
-            if smc["bear_ob"] and smc["bear_fvg"]:
-                zone_pts = 15.0
-                reasons.append("تلاقي Order Block هابط مع FVG")
-            elif smc["bear_ob"] or smc["bear_fvg"]:
-                zone_pts = 12.0
+            has_zone = zone_pair is not None
+            has_vp = bool(vp.get("near_poc_bear"))
+
+            if has_zone and has_vp:
+                zone_vp_pts = 23.0
+                reasons.append("تلاقي OB/FVG هابط مع نقطة التحكم PoC")
+            elif has_zone:
+                zone_vp_pts = 16.0
                 reasons.append("منطقة عرض/فجوة (OB/FVG) هابطة")
+            elif has_vp:
+                zone_vp_pts = 15.0
+                reasons.append("تمركز حجم قوي عند مستوى PoC")
 
             if adx >= self.min_adx:
                 vol_pts += 7.5
@@ -519,7 +595,7 @@ class StrategyEngine:
         total_score = int(
             round(
                 min(
-                    max(trend_pts + mom_pts + struct_pts + zone_pts + vol_pts, 0.0),
+                    max(trend_pts + mom_pts + struct_pts + zone_vp_pts + vol_pts, 0.0),
                     100.0,
                 )
             )
@@ -531,15 +607,18 @@ class StrategyEngine:
             if abs(z_high - z_low) < (0.12 * atr_val):
                 z_low = min(z_low, price - 0.12 * atr_val)
                 z_high = max(z_high, price + 0.12 * atr_val)
+            if abs(poc_val - ((z_low + z_high) / 2.0)) <= (1.2 * atr_val):
+                z_low = min(z_low, poc_val - 0.08 * atr_val)
+                z_high = max(z_high, poc_val + 0.08 * atr_val)
             entry_low = max(z_low, 1e-9)
             entry_high = max(z_high, entry_low * 1.0005)
         else:
             if is_long:
-                entry_low = max(price - 0.25 * atr_val, 1e-9)
+                entry_low = max(min(price - 0.20 * atr_val, poc_val), 1e-9)
                 entry_high = max(price + 0.10 * atr_val, entry_low * 1.0005)
             else:
                 entry_low = max(price - 0.10 * atr_val, 1e-9)
-                entry_high = max(price + 0.25 * atr_val, entry_low * 1.0005)
+                entry_high = max(max(price + 0.20 * atr_val, poc_val), entry_low * 1.0005)
 
         entry_mid = (entry_low + entry_high) / 2.0
         max_sl_dist = entry_mid * (self.max_stop_pct / 100.0)
@@ -603,7 +682,7 @@ class StrategyEngine:
             else ("COUNTER_4H" if trend_counter else "NEUTRAL_4H")
         )
         filter_path = (
-            f"TREND_MOM[Tr:{int(trend_pts)}|Mom:{int(mom_pts)}|St:{int(struct_pts)}|Zn:{int(zone_pts)}|Vol:{int(vol_pts)}]"
+            f"HYBRID_VP[Tr:{int(trend_pts)}|Mom:{int(mom_pts)}|St:{int(struct_pts)}|VPZn:{int(zone_vp_pts)}|Vol:{int(vol_pts)}]"
         )
 
         return {
@@ -613,7 +692,8 @@ class StrategyEngine:
             "entry_low": round(entry_low, 8),
             "entry_high": round(entry_high, 8),
             "entry_price": round(entry_mid, 8),
-            "entry_status": "OB_FVG_ZONE" if zone_pair is not None else "ATR_ZONE",
+            "poc_price": round(poc_val, 8),
+            "entry_status": "OB_FVG_VP_ZONE" if (zone_pair is not None or has_vp) else "ATR_ZONE",
             "alignment_status": alignment_status,
             "stop_loss": round(stop_loss, 8),
             "tp1": round(tp1, 8),
@@ -627,7 +707,7 @@ class StrategyEngine:
             "window_candles": window_candles,
             "window_hours": window_hours,
             "leverage_range": leverage_range,
-            "zone_source": "OB_OR_FVG" if zone_pair is not None else "ATR_BAND",
+            "zone_source": "OB_FVG_VP" if zone_pair is not None else ("VP_POC" if has_vp else "ATR_BAND"),
             "trend_counter": trend_counter,
             "filter_path": filter_path,
             "chase_reasons": reject_reasons,
@@ -636,7 +716,7 @@ class StrategyEngine:
                 "Trend_4H": round(trend_pts, 1),
                 "Momentum": round(mom_pts, 1),
                 "Structure": round(struct_pts, 1),
-                "OB_FVG": round(zone_pts, 1),
+                "VP_Zone": round(zone_vp_pts, 1),
                 "ADX_RVOL": round(vol_pts, 1),
             },
         }
@@ -807,7 +887,6 @@ class StrategyEngine:
         df_4h = self._closed_df(df_4h_raw)
         df_15m = self._closed_df(df_15m_raw) if len(df_15m_raw) >= 6 else None
 
-        # تثبيت فريم 1h كمرجع أساسي ثابت، والرجوع لـ 4h ثم 15m فقط عند غياب 1h
         if df_1h is not None and len(df_1h) >= 6:
             exec_df = df_1h
             tf_label = "1h"
@@ -841,7 +920,7 @@ class StrategyEngine:
                     "details": {
                         "quality": "WEAK",
                         "regime": "4H Neutral",
-                        "best_candidate": "TREND-MOM-WAIT",
+                        "best_candidate": "HYBRID-VP-WAIT",
                         "diagnostics": {},
                     },
                 },
@@ -874,6 +953,7 @@ class StrategyEngine:
         regime = self._classify_regime(bias_4h, adx, atr_pct_raw, tf_label=tf_label)
         smc_info = self._detect_smc_concepts(exec_df)
         mom_info = self._momentum_metrics(exec_df)
+        vp_info = self._volume_profile_poc(exec_df, bins=20)
 
         cand_long = self._evaluate_direction(
             "LONG",
@@ -883,6 +963,7 @@ class StrategyEngine:
             tf_label,
             smc_info,
             mom_info,
+            vp_info,
             bias_4h,
             funding_rate=funding_rate,
             volume_24h_usd=volume_24h_usd,
@@ -895,6 +976,7 @@ class StrategyEngine:
             tf_label,
             smc_info,
             mom_info,
+            vp_info,
             bias_4h,
             funding_rate=funding_rate,
             volume_24h_usd=volume_24h_usd,
@@ -928,7 +1010,8 @@ class StrategyEngine:
         )
 
         rvol_val = float(smc_info.get("rvol") or 1.0)
-        vol_label = f"RVOL {rvol_val:.2f}x | {tf_label.upper()} ADX {adx:.1f}"
+        poc_val = float(vp_info.get("poc_price") or closed_price)
+        vol_label = f"RVOL {rvol_val:.2f}x | PoC {poc_val:.6g} | {tf_label.upper()} ADX {adx:.1f}"
         eq_txt = f"EQH/EQL:{smc_info['ref_low']:.6g}-{smc_info['ref_high']:.6g}"
         evidence_str = (
             " | ".join(best["reasons"][:4]) if best["reasons"] else best["filter_path"]
@@ -946,6 +1029,7 @@ class StrategyEngine:
             "regime": regime,
             "volume_label": vol_label,
             "liquidity_zone_desc": eq_txt,
+            "poc_price": poc_val,
             "suggested_leverage": best["leverage_range"],
             "effective_risk_budget_pct": risk_rm["effective_risk_budget_pct"],
             "position_size_units": risk_rm["position_size_units"],
@@ -954,7 +1038,7 @@ class StrategyEngine:
             "adx": adx,
             "reasons": best["reasons"],
             "confirmation_evidence": evidence_str,
-            "best_candidate": f"TREND-MOM-{tf_label}-{chosen_dir} ({chosen_score}%)",
+            "best_candidate": f"HYBRID-VP-{tf_label}-{chosen_dir} ({chosen_score}%)",
             "filter_path": best["filter_path"],
             "tp4": best["tp4"],
             "final_target": best["final_target"],
@@ -973,7 +1057,7 @@ class StrategyEngine:
             reason_txt = (
                 f"{best['signal_label']} ({chosen_score}%) | "
                 f"Tr:{best['breakdown']['Trend_4H']}, Mom:{best['breakdown']['Momentum']}, "
-                f"St:{best['breakdown']['Structure']}, Zn:{best['breakdown']['OB_FVG']}"
+                f"St:{best['breakdown']['Structure']}, VPZn:{best['breakdown']['VP_Zone']}"
             )
             signal_payload: Dict[str, Any] = {
                 "signal_id": uuid.uuid4().hex[:16],
@@ -984,6 +1068,7 @@ class StrategyEngine:
                 "entry_low": best["entry_low"],
                 "entry_high": best["entry_high"],
                 "entry_price": best["entry_price"],
+                "poc_price": poc_val,
                 "entry_status": best["entry_status"],
                 "alignment_status": best["alignment_status"],
                 "stop_loss": best["stop_loss"],
@@ -1003,7 +1088,7 @@ class StrategyEngine:
                 "details": details,
             }
             logger.info(
-                "TREND-MOM ACCEPTED %s score=%s/100 path=%s stop_pct=%.2f%%",
+                "HYBRID-VP ACCEPTED %s score=%s/100 path=%s stop_pct=%.2f%%",
                 chosen_dir,
                 chosen_score,
                 best["filter_path"],
