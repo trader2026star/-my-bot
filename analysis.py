@@ -11,11 +11,11 @@ logger = logging.getLogger("TrendMomentumSmcEngine")
 
 class StrategyEngine:
     """
-    استراتيجية TREND_MOMENTUM_SMC:
-    - إعطاء أولوية للاتجاه والزخم (خصوصًا الصعود القوي والتراجعات المنضبطة)
-    - تأكيد كسر الهيكل (MSS) أو سحب السيولة (Sweep) / شمعة الرفض (Rejection)
-    - تحديد منطقة دخول من Order Block أو FVG مع فلتر زخم (ADX) وحجم (RVOL)
-    - منع الدخول العكسي ضد الاتجاه 4H الصاعد القوي افتراضيًا
+    استراتيجية TREND_MOMENTUM_SMC (نسخة متسقة الفريمات والـ ADX):
+    - تثبيت فريم التحليل الأساسي (1h المغلق) لتجنب التذبذب العشوائي بين 1h و15m
+    - حساب ADX وMSS وSweep/Rejection وRVOL على نفس الفريم المعتمد
+    - ضبط النافذة الزمنية بدقة حسب الفريم الفعلي
+    - إعطاء أولوية للاتجاه والزخم مع منع الدخول العشوائي ضد الاتجاه 4H الصاعد افتراضياً
     """
 
     def __init__(
@@ -194,14 +194,21 @@ class StrategyEngine:
         last_close = float(closes.iloc[-1])
 
         look = min(6, max(1, n - 1))
-        ret_pct = ((last_close - float(closes.iloc[-1 - look])) / max(float(closes.iloc[-1 - look]), 1e-9)) * 100.0
+        ret_pct = (
+            (last_close - float(closes.iloc[-1 - look]))
+            / max(float(closes.iloc[-1 - look]), 1e-9)
+        ) * 100.0
 
         recent_n = min(4, n)
         bull_candles = sum(
-            1 for i in range(n - recent_n, n) if float(closes.iloc[i]) > float(opens.iloc[i])
+            1
+            for i in range(n - recent_n, n)
+            if float(closes.iloc[i]) > float(opens.iloc[i])
         )
         bear_candles = sum(
-            1 for i in range(n - recent_n, n) if float(closes.iloc[i]) < float(opens.iloc[i])
+            1
+            for i in range(n - recent_n, n)
+            if float(closes.iloc[i]) < float(opens.iloc[i])
         )
 
         return {
@@ -254,12 +261,20 @@ class StrategyEngine:
         ref_high = (
             eqh_level
             if eqh_level is not None
-            else (float(np.max(look_slice_h)) if len(look_slice_h) > 0 else float(highs[-1]))
+            else (
+                float(np.max(look_slice_h))
+                if len(look_slice_h) > 0
+                else float(highs[-1])
+            )
         )
         ref_low = (
             eql_level
             if eql_level is not None
-            else (float(np.min(look_slice_l)) if len(look_slice_l) > 0 else float(lows[-1]))
+            else (
+                float(np.min(look_slice_l))
+                if len(look_slice_l) > 0
+                else float(lows[-1])
+            )
         )
 
         bull_rejection = False
@@ -300,9 +315,13 @@ class StrategyEngine:
         bull_ob: Optional[Tuple[float, float]] = None
         bear_ob: Optional[Tuple[float, float]] = None
         for idx in range(max(1, n - 10), n - 1):
-            if float(closes[idx]) < float(opens[idx]) and float(closes[idx + 1]) > float(highs[idx]):
+            if float(closes[idx]) < float(opens[idx]) and float(closes[idx + 1]) > float(
+                highs[idx]
+            ):
                 bull_ob = (float(lows[idx]), float(highs[idx]))
-            if float(closes[idx]) > float(opens[idx]) and float(closes[idx + 1]) < float(lows[idx]):
+            if float(closes[idx]) > float(opens[idx]) and float(closes[idx + 1]) < float(
+                lows[idx]
+            ):
                 bear_ob = (float(lows[idx]), float(highs[idx]))
 
         return {
@@ -326,20 +345,31 @@ class StrategyEngine:
         }
 
     def _classify_regime(
-        self, bias_4h: Dict[str, Any], adx: float, atr_pct: float
+        self, bias_4h: Dict[str, Any], adx: float, atr_pct: float, tf_label: str = "1h"
     ) -> str:
         bias = str(bias_4h.get("bias") or "NEUTRAL")
+        tf_up = tf_label.upper()
         if atr_pct >= 3.8:
-            return f"High Volatility ({atr_pct:.2f}% ATR)"
+            return f"High Volatility ({atr_pct:.2f}% ATR | {tf_up} ADX {adx:.1f})"
         if bias == "BULLISH" and bias_4h.get("strong_bull"):
-            return f"Strong 4H Bullish Trend (ADX {adx:.1f})"
+            return f"Strong 4H Bullish ({tf_up} ADX {adx:.1f})"
         if bias == "BULLISH":
-            return f"4H Bullish (ADX {adx:.1f})"
+            return f"4H Bullish ({tf_up} ADX {adx:.1f})"
         if bias == "BEARISH" and bias_4h.get("strong_bear"):
-            return f"Strong 4H Bearish Trend (ADX {adx:.1f})"
+            return f"Strong 4H Bearish ({tf_up} ADX {adx:.1f})"
         if bias == "BEARISH":
-            return f"4H Bearish (ADX {adx:.1f})"
-        return f"4H Range / Liquidity (ADX {adx:.1f})"
+            return f"4H Bearish ({tf_up} ADX {adx:.1f})"
+        return f"4H Range / Liquidity ({tf_up} ADX {adx:.1f})"
+
+    def _tf_hours_per_candle(self, tf_label: str) -> float:
+        tf = str(tf_label or "1h").lower().strip()
+        if tf == "15m":
+            return 0.25
+        if tf == "4h":
+            return 4.0
+        if tf == "1d":
+            return 24.0
+        return 1.0
 
     def _signal_label(self, direction: str, score: int) -> str:
         if direction == "LONG":
@@ -354,6 +384,7 @@ class StrategyEngine:
         live_price: float,
         atr_tf: float,
         adx: float,
+        tf_label: str,
         smc: Dict[str, Any],
         mom: Dict[str, Any],
         bias_4h: Dict[str, Any],
@@ -395,7 +426,6 @@ class StrategyEngine:
             else:
                 reject_reasons.append("الزخم الصاعد غير مكتمل")
 
-            has_struct = bool(smc["bull_mss"] or smc["bull_sweep"] or smc["bull_rejection"])
             if smc["bull_mss"] and (smc["bull_sweep"] or smc["bull_rejection"]):
                 struct_pts = 25.0
                 reasons.append("تغير هيكل صاعد (MSS) مدعوم بسيولة/رفض")
@@ -450,7 +480,6 @@ class StrategyEngine:
             else:
                 reject_reasons.append("الزخم الهابط غير مكتمل")
 
-            has_struct = bool(smc["bear_mss"] or smc["bear_sweep"] or smc["bear_rejection"])
             if smc["bear_mss"] and (smc["bear_sweep"] or smc["bear_rejection"]):
                 struct_pts = 25.0
                 reasons.append("تغير هيكل هابط (MSS) مدعوم بسيولة/رفض")
@@ -545,7 +574,9 @@ class StrategyEngine:
             tp4 = tp3
 
         risk_pct = (abs(entry_mid - stop_loss) / max(entry_mid, 1e-9)) * 100.0
-        rr_val = round(abs(tp3 - entry_mid) / max(abs(entry_mid - stop_loss), 1e-9), 2)
+        rr_val = round(
+            abs(tp3 - entry_mid) / max(abs(entry_mid - stop_loss), 1e-9), 2
+        )
 
         if atr_pct >= 3.5:
             window_candles = 4
@@ -553,7 +584,7 @@ class StrategyEngine:
             window_candles = 8
         else:
             window_candles = 14
-        window_hours = float(window_candles)
+        window_hours = round(window_candles * self._tf_hours_per_candle(tf_label), 2)
         leverage_range = "3x - 6x" if atr_pct <= 3.0 else "2x - 4x"
 
         if risk_pct > self.max_stop_pct:
@@ -567,7 +598,8 @@ class StrategyEngine:
 
         alignment_status = (
             "ALIGNED_4H"
-            if (is_long and h4_bias == "BULLISH") or ((not is_long) and h4_bias == "BEARISH")
+            if (is_long and h4_bias == "BULLISH")
+            or ((not is_long) and h4_bias == "BEARISH")
             else ("COUNTER_4H" if trend_counter else "NEUTRAL_4H")
         )
         filter_path = (
@@ -773,14 +805,15 @@ class StrategyEngine:
 
         df_1h = self._closed_df(df_1h_raw) if len(df_1h_raw) >= 6 else None
         df_4h = self._closed_df(df_4h_raw)
-        if len(df_4h) < 5 and df_1h is not None and len(df_1h) >= 6:
-            df_4h = df_1h
-
         df_15m = self._closed_df(df_15m_raw) if len(df_15m_raw) >= 6 else None
 
+        # تثبيت فريم 1h كمرجع أساسي ثابت، والرجوع لـ 4h ثم 15m فقط عند غياب 1h
         if df_1h is not None and len(df_1h) >= 6:
             exec_df = df_1h
             tf_label = "1h"
+        elif len(df_4h) >= 5:
+            exec_df = df_4h
+            tf_label = "4h"
         elif df_15m is not None and len(df_15m) >= 6:
             exec_df = df_15m
             tf_label = "15m"
@@ -814,6 +847,9 @@ class StrategyEngine:
                 },
             )
 
+        if len(df_4h) < 5:
+            df_4h = exec_df
+
         live_price = (
             float(df_15m_raw["close"].iloc[-1])
             if not df_15m_raw.empty
@@ -835,7 +871,7 @@ class StrategyEngine:
 
         adx = self._calculate_adx(exec_df, 14)
         bias_4h = self._trend_4h_bias(df_4h)
-        regime = self._classify_regime(bias_4h, adx, atr_pct_raw)
+        regime = self._classify_regime(bias_4h, adx, atr_pct_raw, tf_label=tf_label)
         smc_info = self._detect_smc_concepts(exec_df)
         mom_info = self._momentum_metrics(exec_df)
 
@@ -844,6 +880,7 @@ class StrategyEngine:
             live_price,
             atr_tf,
             adx,
+            tf_label,
             smc_info,
             mom_info,
             bias_4h,
@@ -855,6 +892,7 @@ class StrategyEngine:
             live_price,
             atr_tf,
             adx,
+            tf_label,
             smc_info,
             mom_info,
             bias_4h,
@@ -862,7 +900,6 @@ class StrategyEngine:
             volume_24h_usd=volume_24h_usd,
         )
 
-        # إعطاء أفضلية للـ LONG عندما يكون متقاربًا أو في اتجاه صاعد/زخم نشط
         h4_bias = str(bias_4h.get("bias") or "NEUTRAL")
         if h4_bias == "BULLISH" and cand_long["score"] + 6 >= cand_short["score"]:
             best = cand_long
@@ -891,9 +928,11 @@ class StrategyEngine:
         )
 
         rvol_val = float(smc_info.get("rvol") or 1.0)
-        vol_label = f"RVOL {rvol_val:.2f}x | ADX {adx:.1f}"
+        vol_label = f"RVOL {rvol_val:.2f}x | {tf_label.upper()} ADX {adx:.1f}"
         eq_txt = f"EQH/EQL:{smc_info['ref_low']:.6g}-{smc_info['ref_high']:.6g}"
-        evidence_str = " | ".join(best["reasons"][:4]) if best["reasons"] else best["filter_path"]
+        evidence_str = (
+            " | ".join(best["reasons"][:4]) if best["reasons"] else best["filter_path"]
+        )
 
         details: Dict[str, Any] = {
             "quality": tier,
