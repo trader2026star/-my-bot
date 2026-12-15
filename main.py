@@ -109,15 +109,15 @@ _ohlcv_cache = {}
 _volume_24h_cache = {}
 OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "30"))
 
-SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "14400"))
-SYMBOL_COOLDOWN_SECONDS = int(os.environ.get("SYMBOL_COOLDOWN_SECONDS", "21600"))
-MAX_TOTAL_SIGNALS_PER_SCAN = int(os.environ.get("MAX_TOTAL_SIGNALS_PER_SCAN", "3"))
-MAX_PER_DIRECTION_PER_SCAN = int(os.environ.get("MAX_PER_DIRECTION_PER_SCAN", "2"))
-MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "0"))
+SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "7200"))
+SYMBOL_COOLDOWN_SECONDS = int(os.environ.get("SYMBOL_COOLDOWN_SECONDS", "10800"))
+MAX_TOTAL_SIGNALS_PER_SCAN = int(os.environ.get("MAX_TOTAL_SIGNALS_PER_SCAN", "5"))
+MAX_PER_DIRECTION_PER_SCAN = int(os.environ.get("MAX_PER_DIRECTION_PER_SCAN", "3"))
+MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "140"))
 MAX_MANUAL_SCAN_SYMBOLS = int(os.environ.get("MAX_MANUAL_SCAN_SYMBOLS", "0"))
 MAX_POSITIONS_PER_SYMBOL = 2
 POSITION_TTL_SECONDS = 86400 * 7
-SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "900"))
+SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "600"))
 
 EXCLUDED_CRYPTO_PREFIXES = ("NCSK",)
 EXCLUDED_CRYPTO_SUFFIXES = ("2USD", "2CHF", "2EUR", "2GBP", "2JPY")
@@ -205,10 +205,30 @@ def _is_signal_stale_by_live_price(direction, live_price, signal):
         if lp <= 0:
             return False
         sl = float(signal.get("stop_loss") or 0.0)
-        if direction == "LONG" and sl > 0 and lp <= sl:
-            return True
-        if direction == "SHORT" and sl > 0 and lp >= sl:
-            return True
+        tps = [float(x) for x in (signal.get("take_profits") or []) if float(x or 0.0) > 0]
+        tp2 = tps[1] if len(tps) >= 2 else 0.0
+        tp3 = tps[2] if len(tps) >= 3 else 0.0
+        entry_low = float(signal.get("entry_low") or 0.0)
+        entry_high = float(signal.get("entry_high") or 0.0)
+
+        if direction == "LONG":
+            if sl > 0 and lp <= sl:
+                return True
+            if tp2 > 0 and lp >= tp2:
+                return True
+            if tp3 > 0 and lp >= tp3:
+                return True
+            if entry_high > 0 and lp > entry_high * 1.035:
+                return True
+        elif direction == "SHORT":
+            if sl > 0 and lp >= sl:
+                return True
+            if tp2 > 0 and lp <= tp2:
+                return True
+            if tp3 > 0 and lp <= tp3:
+                return True
+            if entry_low > 0 and lp < entry_low * 0.965:
+                return True
         return False
     except Exception:
         return False
@@ -1121,6 +1141,9 @@ def analyze_symbol(
         if direction in ("LONG", "SHORT") and _passes_strategy_filters(
             direction, signal, details, manual=manual
         ):
+            if _is_signal_stale_by_live_price(direction, live_price, signal):
+                return False, signal
+
             base_sym_key = _extract_base_symbol(resolved)
             key = f"{base_sym_key}:{direction}"
             now_ts = time.time()
@@ -1133,8 +1156,6 @@ def analyze_symbol(
                     return False, signal
 
             if not manual:
-                if _is_signal_stale_by_live_price(direction, live_price, signal):
-                    return False, signal
                 if sym_open_count >= MAX_POSITIONS_PER_SYMBOL:
                     return False, signal
                 if direction_counts is not None:
