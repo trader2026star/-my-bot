@@ -55,9 +55,9 @@ _http_session.headers.update(
     }
 )
 
-BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "75")), 50)
-AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "75")), 50)
-MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "4.5")), 0.3), 12.0)
+BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "70")), 50)
+AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "70")), 50)
+MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "5.5")), 0.3), 12.0)
 BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
 BOT_RISK_PER_TRADE = min(
     max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.015")), 0.01), 0.02
@@ -1348,8 +1348,9 @@ def background_auto_scheduler():
         try:
             if TELEGRAM_CHAT_ID:
                 logger.info(
-                    "Auto scheduler starting cycle (every %ss)",
+                    "Auto scheduler starting cycle (every %ss, chat_id=%s)",
                     SCAN_INTERVAL_SECONDS,
+                    TELEGRAM_CHAT_ID,
                 )
                 run_full_scan()
                 logger.info("Auto scheduler finished cycle")
