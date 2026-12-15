@@ -62,7 +62,7 @@ BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
 BOT_RISK_PER_TRADE = min(
     max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.015")), 0.01), 0.02
 )
-MIN_24H_VOLUME_USD = float(os.environ.get("MIN_24H_VOLUME_USD", "25000000"))
+MIN_24H_VOLUME_USD = float(os.environ.get("MIN_24H_VOLUME_USD", "5000000"))
 MAX_FUNDING_RATE_8H = float(os.environ.get("MAX_FUNDING_RATE_8H", "0.0012"))
 ALLOW_COUNTER_TREND = os.environ.get("ALLOW_COUNTER_TREND", "false").strip().lower() in (
     "1",
