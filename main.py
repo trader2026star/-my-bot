@@ -1446,4 +1446,44 @@ def index():
             "strategy": "GANAAS_HC_MOMENTUM_15M_1H",
             "timeframes": ["15m", "1h"],
             "min_score": AUTO_MIN_SCORE,
-            "
+            "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
+            "max_stop_pct": MAX_STOP_PCT,
+            "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
+            "stats": stats_snap,
+        }
+    )
+
+
+@app.route("/health")
+def health():
+    return "OK", 200
+
+
+@app.route("/tg-webhook", methods=["POST"])
+def telegram_webhook():
+    data = request.get_json(silent=True) or {}
+    uid = data.get("update_id")
+    with _seen_lock:
+        if uid is not None and uid in _seen_updates:
+            return "OK", 200
+        if uid is not None:
+            _seen_updates.append(uid)
+    threading.Thread(target=handle_update, args=(data,), daemon=True).start()
+    return "OK", 200
+
+
+def bootstrap():
+    db_init()
+    logger.info("Bot bootstrapped with GANAAS_HC_MOMENTUM_15M_1H.")
+    threading.Thread(target=configure_webhook, daemon=True).start()
+    threading.Thread(target=background_auto_scheduler, daemon=True).start()
+
+
+bootstrap()
+
+if __name__ == "__main__":
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 5000)),
+        threaded=True,
+    )
