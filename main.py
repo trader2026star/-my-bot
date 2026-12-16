@@ -1277,4 +1277,108 @@ def analyze_symbol(
         if manual and send_wait_report:
             tg_send(
                 f"⚪ <code>{sym_label}</code>\n"
-                "<code>WAIT — NO TRADE (تعذر إتمام الفحص المؤقت لب
+                "<code>WAIT — NO TRADE (تعذر إتمام الفحص المؤقت لبعض الفريمات، جرّب مجدداً بعد قليل)</code>",
+                chat_id,
+            )
+        return False, None
+
+
+def run_full_scan(chat_id=None):
+    is_manual_scan = chat_id is not None
+    if not scan_lock.acquire(blocking=False):
+        if is_manual_scan:
+            tg_send("⏳ يوجد فحص قيد التشغيل حاليًا.", chat_id)
+        return
+    try:
+        try:
+            monitor_tracked_positions(chat_id=chat_id)
+        except Exception as exc:
+            logger.debug("Monitor step error: %s", exc)
+
+        if not is_manual_scan:
+            try:
+                send_scheduled_reports_if_due(chat_id=None)
+            except Exception as exc:
+                logger.debug("Scheduled report error: %s", exc)
+
+        btc_bullish = get_btc_bullish_status(force=True)
+        macro_info = get_macro_long_regime(force=True)
+        if is_manual_scan:
+            tg_send(
+                f"🧭 جارٍ فحص أزواج BingX Futures وفق CRYPTO ALPHA ENGINE (Min {BASE_MIN_SCORE}%)...\n"
+                f"{macro_info.get('summary', '')}",
+                chat_id,
+            )
+        symbols = get_full_market_universe(auto_scan=(not is_manual_scan), manual_scan=is_manual_scan)
+        found = 0
+        direction_counts = {"TOTAL": 0, "LONG": 0, "SHORT": 0}
+        for sym in symbols:
+            try:
+                ok, _ = analyze_symbol(
+                    sym,
+                    chat_id=chat_id,
+                    manual=is_manual_scan,
+                    direction_counts=direction_counts,
+                    btc_bullish=btc_bullish,
+                    send_wait_report=False,
+                )
+                if ok:
+                    found += 1
+            except Exception as exc:
+                _inc_stat("errors", 1)
+                logger.debug("Scan skip %s: %s", sym, exc)
+            time.sleep(0.015)
+
+        leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
+        logger.info("ALPHA Leaders check:\n%s", leaders_diag)
+
+        journal = get_journal_summary(limit=30)
+        if journal["review_needed"]:
+            tg_send(
+                f"📊 <b>مراجعة بعد {journal['count']} صفقات:</b>\n"
+                f"• معدل الفوز: <code>{journal['win_rate']}%</code> (الهدف > 35%)\n"
+                f"• متوسط العائد: <code>{journal['avg_r']:+.2f}R</code>\n"
+                f"⚠️ يُنصح بمراجعة وتعديل الفلاتر حالياً.",
+                chat_id,
+            )
+
+        with stats_lock:
+            stats_snap = dict(scan_stats)
+        logger.info("ALPHA Market scan complete: total=%s, found=%s, stats=%s", len(symbols), found, stats_snap)
+        if is_manual_scan:
+            tg_send(
+                f"✅ انتهى فحص BingX Futures (CRYPTO ALPHA ENGINE).\n\n"
+                f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
+                f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}%+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
+                f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
+                chat_id,
+            )
+    except Exception as exc:
+        _inc_stat("errors", 1)
+        logger.exception("Full scan error: %s", exc)
+        if is_manual_scan:
+            tg_send("❌ حدث خطأ أثناء الفحص.", chat_id)
+    finally:
+        scan_lock.release()
+
+
+def background_auto_scheduler():
+    time.sleep(12)
+    while True:
+        try:
+            if TELEGRAM_CHAT_ID:
+                logger.info(
+                    "Auto scheduler starting cycle (every %ss, chat_id=%s)",
+                    SCAN_INTERVAL_SECONDS,
+                    TELEGRAM_CHAT_ID,
+                )
+                run_full_scan()
+                logger.info("Auto scheduler finished cycle")
+            else:
+                logger.warning("Scheduler skipped: TELEGRAM_CHAT_ID is empty")
+        except Exception as exc:
+            logger.exception("Scheduler error: %s", exc)
+        time.sleep(SCAN_INTERVAL_SECONDS)
+
+
+HELP_
