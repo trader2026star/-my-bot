@@ -12,10 +12,10 @@ logger = logging.getLogger("GanaasHcEngine")
 
 class StrategyEngine:
     """
-    GANAAS - HC Engine (15m Momentum, Session, Liquidity Flow & Risk/Reward):
-    - Consistent liquidity inflow/outflow scoring (no contradictory 100% outflow + 92% score).
-    - Anti-chase guard against overextended 15m impulse spikes.
-    - Entry, stop-loss, 3 progressive targets (~1:2.5 R:R), and 24h / momentum-fade exit rule.
+    GANAAS - HC Expert Engine:
+    - Combines 15m momentum/candle structure/volume with 1h higher-timeframe directional context.
+    - Enforces consistent liquidity inflow/outflow scoring and session awareness.
+    - Guards against chasing overextended 15m/24h moves and computes SL + 3 TPs (~1:2.5 R:R).
     """
 
     def __init__(
@@ -164,6 +164,42 @@ class StrategyEngine:
         except Exception:
             return None, "UNAVAILABLE"
 
+    def _htf_bias_metrics(
+        self, df_htf: Optional[pd.DataFrame], live_price: float = 0.0
+    ) -> Dict[str, Any]:
+        if df_htf is None or df_htf.empty or len(df_htf) < 5:
+            return {
+                "available": False,
+                "bias": "NEUTRAL",
+                "htf_move_pct": 0.0,
+                "above_ref": None,
+            }
+        c = df_htf["close"].astype(float).to_numpy()
+        o = df_htf["open"].astype(float).to_numpy()
+        px = float(live_price) if float(live_price or 0.0) > 0 else float(c[-1])
+
+        win_n = min(6, len(c))
+        base_c = float(c[-win_n]) if float(c[-win_n]) > 0 else float(o[-win_n])
+        htf_move_pct = ((px - base_c) / max(base_c, 1e-12)) * 100.0
+
+        ema_n = min(20, len(c))
+        ema_ref = float(pd.Series(c).ewm(span=ema_n, adjust=False).mean().iloc[-1])
+        above_ref = px >= ema_ref
+
+        if htf_move_pct > 0.8 and above_ref:
+            bias = "BULLISH"
+        elif htf_move_pct < -0.8 and (not above_ref):
+            bias = "BEARISH"
+        else:
+            bias = "NEUTRAL"
+
+        return {
+            "available": True,
+            "bias": bias,
+            "htf_move_pct": round(htf_move_pct, 2),
+            "above_ref": above_ref,
+        }
+
     def _m15_momentum_metrics(
         self, df_m15: pd.DataFrame, live_price: float = 0.0
     ) -> Dict[str, Any]:
@@ -187,7 +223,6 @@ class StrategyEngine:
 
         cur_open = float(o[-1]) if float(o[-1]) > 0 else px
         rng = max(float(h[-1] - l[-1]), 1e-12)
-        # Position of current price inside the candle range (-1 to +1 relative to open)
         delta_ratio = float((px - cur_open) / rng)
         candle_push = float((px - cur_open) / max(cur_open, 1e-12)) * 100.0
 
@@ -216,6 +251,7 @@ class StrategyEngine:
         direction: str,
         m15_metrics: Dict[str, Any],
         session_info: Dict[str, Any],
+        htf_info: Optional[Dict[str, Any]] = None,
         change_24h_pct: Optional[float] = None,
         obi_val: Optional[float] = None,
         funding_rate: Optional[float] = None,
@@ -229,6 +265,21 @@ class StrategyEngine:
         rvol = float(m15_metrics.get("rvol") or 0.0)
         delta_ratio = float(m15_metrics.get("delta_ratio") or 0.0)
         liq_usd = float(m15_metrics.get("instant_liquidity_usd") or 0.0)
+
+        htf = htf_info or {
+            "available": False,
+            "bias": "NEUTRAL",
+            "htf_move_pct": 0.0,
+            "above_ref": None,
+        }
+        htf_bias = htf.get("bias", "NEUTRAL")
+        htf_move = float(htf.get("htf_move_pct") or 0.0)
+        htf_aligned = (is_long and htf_bias == "BULLISH") or (
+            (not is_long) and htf_bias == "BEARISH"
+        )
+        htf_opposed = (is_long and htf_bias == "BEARISH") or (
+            (not is_long) and htf_bias == "BULLISH"
+        )
 
         reasons: List[str] = []
         rejects: List[str] = []
@@ -246,6 +297,23 @@ class StrategyEngine:
             trend_pts = "5 / 1"
             trend_score = 5
             rejects.append("اتجاه/زخم الفريم 15m غير مكتمل أو غير مستقر")
+
+        htf_bonus = 0
+        if htf.get("available"):
+            if htf_aligned:
+                htf_bonus = 6
+                reasons.append(
+                    f"توافق الفريم الأكبر (1h): {htf_bias} ({htf_move:+.2f}%)"
+                )
+            elif htf_opposed:
+                htf_bonus = -10
+                reasons.append(
+                    f"مخالفة الفريم الأكبر (1h): {htf_bias} ({htf_move:+.2f}%)"
+                )
+                if not self.allow_counter_trend:
+                    rejects.append("الفريم الأكبر (1h) يعاكس اتجاه الصفقة")
+            else:
+                reasons.append(f"الفريم الأكبر (1h): محايد ({htf_move:+.2f}%)")
 
         mom_pct = min(
             100,
@@ -268,7 +336,6 @@ class StrategyEngine:
         timing_pts = session_info.get("timing_pts", "3 / 1")
         timing_score = 14 if session_info.get("active") else 4
 
-        # Liquidity direction check (works with or without Order Book)
         if obi_val is not None:
             liq_inflow = (obi_val > 0.03) if is_long else (obi_val < -0.03)
         else:
@@ -291,12 +358,13 @@ class StrategyEngine:
             liq_score = 4
             rejects.append("السيولة ليست داخلة بوضوح في اتجاه الصفقة")
 
-        score = min(100, max(0, 8 + trend_score + mom_score + timing_score + liq_score))
+        score = min(
+            100,
+            max(0, 8 + trend_score + htf_bonus + mom_score + timing_score + liq_score),
+        )
 
-        # Anti-chase guard on 15m overextension
-        overextended_15m = (
-            (is_long and frame_move > self.max_15m_chase_pct)
-            or ((not is_long) and frame_move < -self.max_15m_chase_pct)
+        overextended_15m = (is_long and frame_move > self.max_15m_chase_pct) or (
+            (not is_long) and frame_move < -self.max_15m_chase_pct
         )
         if overextended_15m:
             score = max(0, score - 12)
@@ -356,6 +424,7 @@ class StrategyEngine:
             if liq_usd >= 1_000_000
             else f"${liq_usd:,.0f}"
         )
+        aligned_cnt = (1 if aligned_move else 0) + (1 if htf_aligned else 0)
 
         return {
             "direction": direction,
@@ -366,13 +435,13 @@ class StrategyEngine:
             "entry_high": round(entry + band, 10),
             "entry_price": round(entry, 10),
             "poc_price": round(entry, 10),
-            "mtf_aligned_count": 2 if aligned_move else 1,
+            "mtf_aligned_count": max(1, aligned_cnt),
             "mtf_summary": (
-                f"15m:{frame_move:+.2f}% | 24h:{chg_24h_str} | "
-                f"زخم:{mom_pct}% | سيولة:{liq_pct}% ({liq_dir_txt}) | {session_info.get('code')}"
+                f"15m:{frame_move:+.2f}% | 1h:{htf_bias}({htf_move:+.2f}%) | "
+                f"24h:{chg_24h_str} | زخم:{mom_pct}% | سيولة:{liq_pct}% ({liq_dir_txt}) | {session_info.get('code')}"
             ),
             "entry_status": "GANAAS_HC_LIVE",
-            "alignment_status": "ALIGNED" if aligned_move else "NEUTRAL",
+            "alignment_status": "ALIGNED" if (aligned_move and htf_aligned) else "PARTIAL",
             "stop_loss": round(max(sl, 1e-12), 10),
             "tp1": round(max(tp1, 1e-12), 10),
             "tp2": round(max(tp2, 1e-12), 10),
@@ -385,9 +454,9 @@ class StrategyEngine:
             "window_candles": 96,
             "window_hours": 24.0,
             "leverage_range": "3x - 5x",
-            "zone_source": "GANAAS_HC_15M",
-            "trend_counter": False,
-            "filter_path": f"GANAAS_HC[{direction}|Score:{score}|Liq:{liq_m_str}]",
+            "zone_source": "GANAAS_HC_15M_1H",
+            "trend_counter": htf_opposed,
+            "filter_path": f"GANAAS_HC[{direction}|1h:{htf_bias}|Score:{score}|Liq:{liq_m_str}]",
             "chase_reasons": rejects,
             "reasons": reasons
             + [
@@ -572,11 +641,14 @@ class StrategyEngine:
         session_info = self.get_session_status()
         obi_val, obi_lbl = self._order_book_imbalance(order_book)
         m15_metrics = self._m15_momentum_metrics(base_df, live_price=live_px)
+        df_1h = self.prepare_dataframe(ohlcv_1h)
+        htf_info = self._htf_bias_metrics(df_1h, live_price=live_px)
 
         long_res = self._evaluate_momentum_direction(
             "LONG",
             m15_metrics,
             session_info,
+            htf_info=htf_info,
             change_24h_pct=change_24h_pct,
             obi_val=obi_val,
             funding_rate=funding_rate,
@@ -585,6 +657,7 @@ class StrategyEngine:
             "SHORT",
             m15_metrics,
             session_info,
+            htf_info=htf_info,
             change_24h_pct=change_24h_pct,
             obi_val=obi_val,
             funding_rate=funding_rate,
@@ -623,7 +696,7 @@ class StrategyEngine:
             "quality": tier,
             "signal_label": best["signal_label"],
             "setup_type": best["setup_type"],
-            "timeframe": "15m (GANAAS - HC)",
+            "timeframe": "15m + 1h (GANAAS - HC)",
             "entry_low": best["entry_low"],
             "entry_high": best["entry_high"],
             "entry_status": best["entry_status"],
@@ -677,7 +750,7 @@ class StrategyEngine:
                 "score": score,
                 "setup_type": best["setup_type"],
                 "signal_label": best["signal_label"],
-                "timeframe": "15m (GANAAS - HC)",
+                "timeframe": "15m + 1h (GANAAS - HC)",
                 "entry_low": best["entry_low"],
                 "entry_high": best["entry_high"],
                 "entry_price": best["entry_price"],
@@ -714,7 +787,7 @@ class StrategyEngine:
             "score": score,
             "setup_type": best["setup_type"],
             "signal_label": best["signal_label"],
-            "timeframe": "15m (GANAAS - HC)",
+            "timeframe": "15m + 1h (GANAAS - HC)",
             "entry_low": best["entry_low"],
             "entry_high": best["entry_high"],
             "entry_price": best["entry_price"],
