@@ -20,7 +20,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("CryptoAlphaBot")
+logger = logging.getLogger("TopDownFuturesBot")
 app = Flask(__name__)
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -55,9 +55,9 @@ _http_session.headers.update(
     }
 )
 
-BASE_MIN_SCORE = min(max(int(os.environ.get("MIN_SIGNAL_SCORE", "75")), 50), 95)
-AUTO_MIN_SCORE = min(max(int(os.environ.get("AUTO_MIN_SCORE", "75")), 50), 95)
-MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "7.5")), 0.3), 15.0)
+BASE_MIN_SCORE = min(max(int(os.environ.get("MIN_SIGNAL_SCORE", "68")), 50), 95)
+AUTO_MIN_SCORE = min(max(int(os.environ.get("AUTO_MIN_SCORE", "68")), 50), 95)
+MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "6.0")), 0.3), 15.0)
 BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
 BOT_RISK_PER_TRADE = min(
     max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.015")), 0.01), 0.02
@@ -68,8 +68,8 @@ ALLOW_COUNTER_TREND = os.environ.get("ALLOW_COUNTER_TREND", "false").strip().low
     "true",
     "yes",
 )
-MIN_ADX = float(os.environ.get("MIN_ADX", "18.0"))
-MIN_RVOL = float(os.environ.get("MIN_RVOL", "1.25"))
+MIN_ADX = float(os.environ.get("MIN_ADX", "16.0"))
+MIN_RVOL = float(os.environ.get("MIN_RVOL", "1.15"))
 
 DAILY_REPORT_SECONDS = int(os.environ.get("DAILY_REPORT_SECONDS", str(86400)))
 FIVE_DAY_REPORT_SECONDS = int(os.environ.get("FIVE_DAY_REPORT_SECONDS", str(86400 * 5)))
@@ -350,7 +350,7 @@ def record_trade_outcome(signal_id, symbol, direction, filter_path, r_result, ou
                 str(signal_id or ""),
                 str(symbol or ""),
                 str(direction or ""),
-                str(filter_path or "CRYPTO_ALPHA"),
+                str(filter_path or "3L_TOP_DOWN"),
                 round(float(r_result or 0.0), 2),
                 str(outcome or ""),
                 time.time(),
@@ -495,7 +495,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
         tp4_v = float(signal.get("tp4") or tps[3] or tp3_v)
         entry_price = float(signal.get("entry_price") or 0.0)
         direction = str(signal.get("direction") or "LONG").upper()
-        filter_path = str(signal.get("filter_path") or "CRYPTO_ALPHA")
+        filter_path = str(signal.get("filter_path") or "3L_TOP_DOWN")
         now_ts = time.time()
         sig_id = str(signal.get("signal_id") or uuid.uuid4().hex[:16])
 
@@ -948,7 +948,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "🧭 CRYPTO ALPHA ENGINE (D1 -> H4 -> H1 -> M15 -> M5)"
+    title = "🧭 3-LAYER MTF ENGINE (D1 -> H4 -> H1 -> M15 -> M5)"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -983,7 +983,7 @@ def _build_leaders_diagnostics(btc_bullish=True):
             )
             det = (sig or {}).get("details") or {}
             rvol = det.get("rvol", "N/A")
-            cand = det.get("best_candidate", "ALPHA")
+            cand = det.get("best_candidate", "3L-MTF")
             lines.append(f"• {_extract_base_symbol(resolved)}: {cand} | {rvol}x")
         except Exception:
             continue
@@ -1057,7 +1057,7 @@ def monitor_tracked_positions(chat_id=None):
             r_val = float(res.get("r_result") or 0.0)
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — CRYPTO ALPHA</b>\n"
+                "🛡️ <b>متابعة صفقة — 3L MTF</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1075,7 +1075,7 @@ def monitor_tracked_positions(chat_id=None):
                     pos["signal_id"],
                     pos["resolved"],
                     side,
-                    pos.get("filter_path") or "CRYPTO_ALPHA",
+                    pos.get("filter_path") or "3L_TOP_DOWN",
                     r_val,
                     action,
                 )
@@ -1210,7 +1210,7 @@ def analyze_symbol(
             entry_high = signal.get("entry_high")
             rr_text = signal.get("rr_ratio") or details.get("rr_ratio") or "N/A"
             window_txt = signal.get("signal_expiry") or details.get("time_window") or ""
-            lev_txt = signal.get("leverage_range") or details.get("suggested_leverage") or "3x - 4x"
+            lev_txt = signal.get("leverage_range") or details.get("suggested_leverage") or "3x - 5x"
             reasons_block = _format_reasons_block(signal.get("reasons") or details.get("reasons"))
 
             msg = (
@@ -1265,7 +1265,7 @@ def analyze_symbol(
                 f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 CRYPTO ALPHA ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
+                f"📌 3-LAYER MTF ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
                 f"📋 <b>مستويات وخطة الصفقة المحتملة:</b>\n<code>{diag_text}</code>\n\n"
                 f"📊 <b>عناصر التأكيد المكتشفة:</b>\n<code>{reasons_block}</code>",
                 chat_id,
@@ -1305,7 +1305,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"🧭 جارٍ فحص أزواج BingX Futures وفق CRYPTO ALPHA ENGINE (Min {BASE_MIN_SCORE}%)...\n"
+                f"🧭 جارٍ فحص أزواج BingX Futures وفق 3-LAYER MTF ENGINE (Min {BASE_MIN_SCORE}%)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1330,7 +1330,7 @@ def run_full_scan(chat_id=None):
             time.sleep(0.015)
 
         leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
-        logger.info("ALPHA Leaders check:\n%s", leaders_diag)
+        logger.info("3L-MTF Leaders check:\n%s", leaders_diag)
 
         journal = get_journal_summary(limit=30)
         if journal["review_needed"]:
@@ -1344,10 +1344,10 @@ def run_full_scan(chat_id=None):
 
         with stats_lock:
             stats_snap = dict(scan_stats)
-        logger.info("ALPHA Market scan complete: total=%s, found=%s, stats=%s", len(symbols), found, stats_snap)
+        logger.info("3L-MTF Market scan complete: total=%s, found=%s, stats=%s", len(symbols), found, stats_snap)
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (CRYPTO ALPHA ENGINE).\n\n"
+                f"✅ انتهى فحص BingX Futures (3-LAYER MTF ENGINE).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
                 f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}%+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
@@ -1381,4 +1381,130 @@ def background_auto_scheduler():
         time.sleep(SCAN_INTERVAL_SECONDS)
 
 
-HELP_
+HELP_TEXT = (
+    "🧭 3-LAYER MTF ENGINE (D1 -> H4 -> H1 -> M15 -> M5)\n━━━━━━━━━━━━━━━━━━\n\n"
+    "📌 أرسل أي رمز عملة (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
+    "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
+    "🌐 أرسل /regime لعرض اتجاه EMA50/EMA200 على 4H.\n"
+    "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
+    "📅 أرسل /daily لعرض إحصائية اليوم، أو /report5 لعرض تقرير 5 أيام.\n"
+    "📒 أرسل /journal لعرض سجل النتائج بـ R ومعدل الفوز.\n"
+    "💚 أرسل /health للتحقق من حالة البوت.\n"
+    "📌 Telegram Signals Only — لا يتم تنفيذ أي أمر شراء أو بيع تلقائياً على المنصة."
+)
+
+
+def handle_update(data):
+    try:
+        message = data.get("message") or data.get("edited_message")
+        if not message:
+            return
+        chat_id = message.get("chat", {}).get("id")
+        text = (message.get("text") or "").strip()
+        if not chat_id or not text:
+            return
+        if ALLOWED_CHAT_IDS and str(chat_id) not in ALLOWED_CHAT_IDS:
+            return
+        parts = text.split()
+        cmd = parts[0].split("@")[0].lower()
+        if cmd in ("/start", "/help"):
+            tg_send(HELP_TEXT, chat_id)
+        elif cmd == "/health":
+            tg_send(
+                f"🟢 <b>BOT ONLINE</b> — 3-LAYER MTF ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
+                chat_id,
+            )
+        elif cmd == "/daily":
+            tg_send(build_periodic_report_text(days=1, title_prefix="إحصائية يومية"), chat_id)
+        elif cmd == "/report5":
+            tg_send(build_periodic_report_text(days=5, title_prefix="تقرير كل 5 أيام (كسبان وخسران)"), chat_id)
+        elif cmd == "/regime":
+            info = get_macro_long_regime(force=True)
+            tg_send(f"🌐 حالة الاتجاه العام (4H EMA50 / EMA200)\n━━━━━━━━━━━━━━━━━━\n{info['summary']}", chat_id)
+        elif cmd in ("/scan", "/gainers"):
+            threading.Thread(target=run_full_scan, args=(chat_id,), daemon=True).start()
+        elif cmd == "/journal":
+            j = get_journal_summary(limit=30)
+            lines = [
+                f"📒 <b>سجل الصفقات (آخر {j['count']} صفقة)</b>",
+                "━━━━━━━━━━━━━━━━━━",
+                f"• معدل الفوز: <code>{j['win_rate']}%</code>",
+                f"• متوسط العائد: <code>{j['avg_r']:+.2f}R</code>",
+                f"• تنبيه مراجعة الفلاتر (بعد 30 صفقة): <code>{'نعم' if j['review_needed'] else 'لا'}</code>",
+            ]
+            for it in j["items"][:8]:
+                lines.append(
+                    f"• {it['symbol']} ({it['direction']}) | {it['filter_path']} | <code>{float(it['r_result']):+.2f}R</code> ({it['outcome']})"
+                )
+            tg_send("\n".join(lines), chat_id)
+        elif cmd == "/positions":
+            pos_list = get_active_positions()
+            if not pos_list:
+                tg_send("📭 لا توجد صفقات نشطة حالياً.", chat_id)
+            else:
+                lines = ["🛡️ الصفقات المتابعة حاليًا:\n"]
+                for p in pos_list:
+                    d = decimals_for(p["entry_price"])
+                    lines.append(
+                        f"• {p['resolved']} ({p['direction']}) | دخول: {format_num(p['entry_price'], d)} | "
+                        f"وقف: {format_num(p['stop_loss'], d)} | "
+                        f"TP1: {format_num(p['tp1'], d)} | TP2: {format_num(p['tp2'], d)} | "
+                        f"TP3: {format_num(p['tp3'], d)} | حالة: {p['last_action']}"
+                    )
+                tg_send("\n".join(lines), chat_id)
+        elif cmd == "/clearpos":
+            clear_tracked_positions()
+            tg_send("🧹 تم مسح قائمة الصفقات المتابعة.", chat_id)
+        else:
+            analyze_symbol(parts[0], chat_id=chat_id, manual=True, send_wait_report=True)
+    except Exception:
+        logger.exception("handle_update error")
+
+
+@app.route("/")
+def index():
+    with stats_lock:
+        stats_snap = dict(scan_stats)
+    return jsonify(
+        {
+            "status": "running",
+            "strategy": "THREE_LAYER_TOP_DOWN_MTF",
+            "timeframes": ["1d", "4h", "1h", "15m", "5m"],
+            "min_score": AUTO_MIN_SCORE,
+            "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
+            "max_stop_pct": MAX_STOP_PCT,
+            "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
+            "stats": stats_snap,
+        }
+    )
+
+
+@app.route("/health")
+def health():
+    return "OK", 200
+
+
+@app.route("/tg-webhook", methods=["POST"])
+def telegram_webhook():
+    data = request.get_json(silent=True) or {}
+    uid = data.get("update_id")
+    with _seen_lock:
+        if uid is not None and uid in _seen_updates:
+            return "OK", 200
+        if uid is not None:
+            _seen_updates.append(uid)
+    threading.Thread(target=handle_update, args=(data,), daemon=True).start()
+    return "OK", 200
+
+
+def bootstrap():
+    db_init()
+    logger.info("Bot bootstrapped with THREE_LAYER_TOP_DOWN_MTF.")
+    threading.Thread(target=configure_webhook, daemon=True).start()
+    threading.Thread(target=background_auto_scheduler, daemon=True).start()
+
+
+bootstrap()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True)
