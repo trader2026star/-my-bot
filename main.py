@@ -1171,4 +1171,110 @@ def analyze_symbol(
             sig_score = 0
 
         if direction in ("LONG", "SHORT") and _passes_strategy_filters(
-            
+            direction, signal, details, manual=manual
+        ):
+            if _is_signal_stale_by_live_price(direction, live_price, signal):
+                return False, signal
+
+            base_sym_key = _extract_base_symbol(resolved)
+            key = f"{base_sym_key}:{direction}"
+            now_ts = time.time()
+            with cache_lock:
+                last_sym_ts = _symbol_cooldown_cache.get(base_sym_key, 0)
+                if not manual and (now_ts - last_sym_ts) < SYMBOL_COOLDOWN_SECONDS:
+                    return False, signal
+                last_sent = _sent_signals_cache.get(key, 0)
+                if not manual and (now_ts - last_sent) < SIGNAL_COOLDOWN_SECONDS:
+                    return False, signal
+
+            if not manual:
+                if sym_open_count >= MAX_POSITIONS_PER_SYMBOL:
+                    return False, signal
+                if direction_counts is not None:
+                    if direction_counts.get("TOTAL", 0) >= MAX_TOTAL_SIGNALS_PER_SCAN:
+                        return False, signal
+                    if direction_counts.get(direction, 0) >= MAX_PER_DIRECTION_PER_SCAN:
+                        return False, signal
+
+            d = decimals_for(display_price)
+            tps = list(signal.get("take_profits") or [])
+            while len(tps) < 3:
+                tps.append(0)
+
+            dir_badge = "شراء صاعد 🟢 (LONG)" if direction == "LONG" else "بيع هابط 🔴 (SHORT)"
+            sig_label = signal.get("signal_label") or details.get("signal_label") or "إشارة قوية"
+            tf_txt = signal.get("timeframe") or "D1->H4->H1->M15->M5"
+            mtf_sum = signal.get("mtf_summary") or details.get("mtf_summary") or ""
+            layer_intel = details.get("layer_intel") or ""
+            entry_low = signal.get("entry_low")
+            entry_high = signal.get("entry_high")
+            rr_text = signal.get("rr_ratio") or details.get("rr_ratio") or "N/A"
+            window_txt = signal.get("signal_expiry") or details.get("time_window") or ""
+            lev_txt = signal.get("leverage_range") or details.get("suggested_leverage") or "3x - 4x"
+            reasons_block = _format_reasons_block(signal.get("reasons") or details.get("reasons"))
+
+            msg = (
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"💎 <code>{resolved}</code> — <b>{sig_label}</b>\n"
+                f"⏱ <b>المسار:</b> <code>{tf_txt}</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
+                f"🧭 <b>الفريمات:</b> <code>{mtf_sum}</code>\n"
+                f"🌐 <b>الذكاء السوقي:</b> <code>{layer_intel}</code>\n"
+                f"⭐ <b>قوة القرار:</b> <code>{sig_score}%</code>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"🎯 <b>نطاق الدخول:</b> <code>{format_num(entry_low, d)}</code> - <code>{format_num(entry_high, d)}</code>\n"
+                f"🏆 <b>الهدف الأول (TP1):</b> <code>{format_num(tps[0], d)}</code>\n"
+                f"🥇 <b>الهدف الثاني (TP2):</b> <code>{format_num(tps[1], d)}</code>\n"
+                f"🚀 <b>الهدف الثالث (TP3):</b> <code>{format_num(tps[2], d)}</code>\n"
+                f"🛑 <b>وقف الخسارة (SL):</b> <code>{format_num(signal.get('stop_loss'), d)}</code>\n"
+                f"⚖️ <b>العائد للمخاطرة (R:R):</b> <code>{rr_text}</code>\n"
+                f"⏳ <b>النافذة الزمنية:</b> <code>{window_txt}</code>\n"
+                f"⚙️ <b>الرافعة المقترحة:</b> <code>{lev_txt}</code>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"📊 <b>عناصر التأكيد المكتشفة:</b>\n<code>{reasons_block}</code>"
+            )
+            sent = tg_send(msg, chat_id)
+            if sent:
+                _inc_stat("signals_sent", 1)
+                with cache_lock:
+                    _sent_signals_cache[key] = now_ts
+                    _symbol_cooldown_cache[base_sym_key] = now_ts
+                save_tracked_position(signal, symbol_raw, resolved)
+                if not manual and direction_counts is not None:
+                    direction_counts["TOTAL"] = direction_counts.get("TOTAL", 0) + 1
+                    direction_counts[direction] = direction_counts.get(direction, 0) + 1
+            return sent, signal
+
+        if manual and send_wait_report:
+            reason = (signal or {}).get("reason") or "WAIT — NO TRADE"
+            d_live = decimals_for(display_price)
+            tps = list((signal or {}).get("take_profits") or [])
+            while len(tps) < 3:
+                tps.append(0)
+            reasons_block = _format_reasons_block((signal or {}).get("reasons") or details.get("reasons"))
+            diag_text = (
+                f"• السعر اللحظي (Live): {format_num(live_price, d_live)} | إغلاق التحليل: {format_num(closed_price, d_live)}\n"
+                f"• قوة القرار: {sig_score}% | الحالة: {details.get('regime', 'N/A')}\n"
+                f"• الفريمات: {details.get('mtf_summary', 'N/A')}\n"
+                f"• الذكاء السوقي: {details.get('layer_intel', 'N/A')}\n"
+                f"• نطاق الدخول: {format_num((signal or {}).get('entry_low'), d_live)} - {format_num((signal or {}).get('entry_high'), d_live)}\n"
+                f"• TP1: {format_num(tps[0], d_live)} | TP2: {format_num(tps[1], d_live)} | TP3: {format_num(tps[2], d_live)}\n"
+                f"• وقف الخسارة (SL): {format_num((signal or {}).get('stop_loss'), d_live)} | R:R: {(signal or {}).get('rr_ratio', 'N/A')}\n"
+                f"• النافذة الزمنية: {details.get('time_window', 'N/A')}"
+            )
+            tg_send(
+                f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>\n"
+                f"<code>{reason}</code>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"📌 CRYPTO ALPHA ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
+                f"📋 <b>مستويات وخطة الصفقة المحتملة:</b>\n<code>{diag_text}</code>\n\n"
+                f"📊 <b>عناصر التأكيد المكتشفة:</b>\n<code>{reasons_block}</code>",
+                chat_id,
+            )
+        return False, signal
+    except Exception as exc:
+        _inc_stat("errors", 1)
+        logger.exception("Analyze %s error: %s", symbol_raw, exc)
+        if manual and send_wait_report:
+            tg_send(
+                f"⚪ <code>{sym_label}</code>\n"
+                "<code>WAIT — NO TRADE (تعذر إتمام الفحص المؤقت لب
