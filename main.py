@@ -20,7 +20,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("MtfProFuturesBot")
+logger = logging.getLogger("TopDownFuturesBot")
 app = Flask(__name__)
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -55,22 +55,22 @@ _http_session.headers.update(
     }
 )
 
-BASE_MIN_SCORE = max(int(os.environ.get("MIN_SIGNAL_SCORE", "70")), 50)
-AUTO_MIN_SCORE = max(int(os.environ.get("AUTO_MIN_SCORE", "70")), 50)
-MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "5.5")), 0.3), 12.0)
+BASE_MIN_SCORE = min(max(int(os.environ.get("MIN_SIGNAL_SCORE", "68")), 50), 95)
+AUTO_MIN_SCORE = min(max(int(os.environ.get("AUTO_MIN_SCORE", "68")), 50), 95)
+MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "6.0")), 0.3), 15.0)
 BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
 BOT_RISK_PER_TRADE = min(
     max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.015")), 0.01), 0.02
 )
 MIN_24H_VOLUME_USD = float(os.environ.get("MIN_24H_VOLUME_USD", "5000000"))
-MAX_FUNDING_RATE_8H = float(os.environ.get("MAX_FUNDING_RATE_8H", "0.0012"))
+MAX_FUNDING_RATE_8H = float(os.environ.get("MAX_FUNDING_RATE_8H", "0.0015"))
 ALLOW_COUNTER_TREND = os.environ.get("ALLOW_COUNTER_TREND", "false").strip().lower() in (
     "1",
     "true",
     "yes",
 )
-MIN_ADX = float(os.environ.get("MIN_ADX", "18.0"))
-MIN_RVOL = float(os.environ.get("MIN_RVOL", "1.25"))
+MIN_ADX = float(os.environ.get("MIN_ADX", "16.0"))
+MIN_RVOL = float(os.environ.get("MIN_RVOL", "1.15"))
 
 engine = StrategyEngine(
     capital=BOT_CAPITAL,
@@ -109,10 +109,10 @@ _ohlcv_cache = {}
 _volume_24h_cache = {}
 OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "30"))
 
-SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "7200"))
-SYMBOL_COOLDOWN_SECONDS = int(os.environ.get("SYMBOL_COOLDOWN_SECONDS", "10800"))
-MAX_TOTAL_SIGNALS_PER_SCAN = int(os.environ.get("MAX_TOTAL_SIGNALS_PER_SCAN", "5"))
-MAX_PER_DIRECTION_PER_SCAN = int(os.environ.get("MAX_PER_DIRECTION_PER_SCAN", "3"))
+SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "5400"))
+SYMBOL_COOLDOWN_SECONDS = int(os.environ.get("SYMBOL_COOLDOWN_SECONDS", "7200"))
+MAX_TOTAL_SIGNALS_PER_SCAN = int(os.environ.get("MAX_TOTAL_SIGNALS_PER_SCAN", "6"))
+MAX_PER_DIRECTION_PER_SCAN = int(os.environ.get("MAX_PER_DIRECTION_PER_SCAN", "4"))
 MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "140"))
 MAX_MANUAL_SCAN_SYMBOLS = int(os.environ.get("MAX_MANUAL_SCAN_SYMBOLS", "0"))
 MAX_POSITIONS_PER_SYMBOL = 2
@@ -184,18 +184,15 @@ def _passes_strategy_filters(direction, signal, details, manual=False):
         score = int(signal.get("score") or 0)
     except Exception:
         score = 0
-
     req_score = BASE_MIN_SCORE if manual else AUTO_MIN_SCORE
     if score < req_score:
         return False
-
     try:
         stop_pct = float(details.get("risk_pct") or 0.0)
     except Exception:
         stop_pct = 999.0
     if stop_pct <= 0 or stop_pct > MAX_STOP_PCT:
         return False
-
     return True
 
 
@@ -270,16 +267,6 @@ def _set_state_kv(key, value):
         logger.debug("set_state_kv error for %s: %s", key, exc)
 
 
-def _get_state_kv(key, default=None):
-    try:
-        row = db_query("SELECT value FROM bot_state WHERE key = ?", (key,), one=True)
-        if not row:
-            return default
-        return json.loads(row["value"])
-    except Exception:
-        return default
-
-
 def _ensure_position_columns():
     try:
         cols = db_query("PRAGMA table_info(tracked_positions)")
@@ -296,9 +283,7 @@ def _ensure_position_columns():
 
 def db_init():
     try:
-        db_query(
-            "CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT)"
-        )
+        db_query("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT)")
         db_query(
             """
             CREATE TABLE IF NOT EXISTS tracked_positions (
@@ -351,7 +336,7 @@ def record_trade_outcome(signal_id, symbol, direction, filter_path, r_result, ou
                 str(signal_id or ""),
                 str(symbol or ""),
                 str(direction or ""),
-                str(filter_path or "MTF_PRO"),
+                str(filter_path or "TOP_DOWN_MTF"),
                 round(float(r_result or 0.0), 2),
                 str(outcome or ""),
                 time.time(),
@@ -363,19 +348,11 @@ def record_trade_outcome(signal_id, symbol, direction, filter_path, r_result, ou
 
 def get_journal_summary(limit=30):
     try:
-        rows = db_query(
-            "SELECT * FROM trade_journal ORDER BY id DESC LIMIT ?", (int(limit),)
-        )
+        rows = db_query("SELECT * FROM trade_journal ORDER BY id DESC LIMIT ?", (int(limit),))
         items = [dict(r) for r in rows]
         total = len(items)
         if total == 0:
-            return {
-                "count": 0,
-                "win_rate": 0.0,
-                "avg_r": 0.0,
-                "review_needed": False,
-                "items": [],
-            }
+            return {"count": 0, "win_rate": 0.0, "avg_r": 0.0, "review_needed": False, "items": []}
         wins = sum(1 for x in items if float(x.get("r_result") or 0.0) > 0)
         avg_r = sum(float(x.get("r_result") or 0.0) for x in items) / total
         win_rate = (wins / total) * 100.0
@@ -388,13 +365,7 @@ def get_journal_summary(limit=30):
             "items": items,
         }
     except Exception:
-        return {
-            "count": 0,
-            "win_rate": 0.0,
-            "avg_r": 0.0,
-            "review_needed": False,
-            "items": [],
-        }
+        return {"count": 0, "win_rate": 0.0, "avg_r": 0.0, "review_needed": False, "items": []}
 
 
 def _sync_positions_snapshot():
@@ -420,7 +391,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
         tp4_v = float(signal.get("tp4") or tps[3] or tp3_v)
         entry_price = float(signal.get("entry_price") or 0.0)
         direction = str(signal.get("direction") or "LONG").upper()
-        filter_path = str(signal.get("filter_path") or "MTF_PRO")
+        filter_path = str(signal.get("filter_path") or "TOP_DOWN_MTF")
         now_ts = time.time()
         sig_id = str(signal.get("signal_id") or uuid.uuid4().hex[:16])
 
@@ -432,10 +403,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
         if len(same_sym_rows) >= MAX_POSITIONS_PER_SYMBOL:
             excess = len(same_sym_rows) - MAX_POSITIONS_PER_SYMBOL + 1
             for r in same_sym_rows[:excess]:
-                db_query(
-                    "DELETE FROM tracked_positions WHERE signal_id = ?",
-                    (r["signal_id"],),
-                )
+                db_query("DELETE FROM tracked_positions WHERE signal_id = ?", (r["signal_id"],))
 
         db_query(
             """
@@ -482,10 +450,7 @@ def get_active_positions(force_refresh=False):
             if not force_refresh and (now_ts - _active_pos_cache["ts"]) < 5.0:
                 return list(_active_pos_cache["items"])
 
-        db_query(
-            "DELETE FROM tracked_positions WHERE (? - created_ts) > ?",
-            (now_ts, POSITION_TTL_SECONDS),
-        )
+        db_query("DELETE FROM tracked_positions WHERE (? - created_ts) > ?", (now_ts, POSITION_TTL_SECONDS))
         rows = db_query("SELECT * FROM tracked_positions ORDER BY created_ts DESC")
         items = [dict(r) for r in rows]
         with cache_lock:
@@ -500,9 +465,7 @@ def get_active_positions(force_refresh=False):
 def _count_symbol_positions(resolved):
     base_sym = _extract_base_symbol(resolved)
     return sum(
-        1
-        for pos in get_active_positions()
-        if _extract_base_symbol(pos.get("resolved")) == base_sym
+        1 for pos in get_active_positions() if _extract_base_symbol(pos.get("resolved")) == base_sym
     )
 
 
@@ -520,12 +483,7 @@ def fetch_live_price(symbol_raw, fallback_price=0.0):
             try:
                 t = ex_call(bingx.fetch_ticker, c_sym)
                 if isinstance(t, dict):
-                    px = float(
-                        t.get("last")
-                        or t.get("close")
-                        or t.get("mark")
-                        or 0.0
-                    )
+                    px = float(t.get("last") or t.get("close") or t.get("mark") or 0.0)
                     if px > 0:
                         return px
             except Exception:
@@ -564,11 +522,7 @@ def fetch_market_metrics(symbol_raw):
         except Exception:
             pass
         with cache_lock:
-            _volume_24h_cache[c_sym] = {
-                "vol_24h": vol_24h,
-                "funding": funding,
-                "ts": now_ts,
-            }
+            _volume_24h_cache[c_sym] = {"vol_24h": vol_24h, "funding": funding, "ts": now_ts}
     except Exception:
         pass
     return vol_24h, funding
@@ -682,10 +636,8 @@ def _get_cached_ohlcv(cache_key, ttl_seconds=OHLCV_CACHE_TTL_SECONDS):
 def _set_cached_ohlcv(cache_key, data):
     now_ts = time.time()
     with cache_lock:
-        if len(_ohlcv_cache) > 800:
-            oldest_keys = sorted(
-                _ohlcv_cache.keys(), key=lambda k: _ohlcv_cache[k]["ts"]
-            )[:200]
+        if len(_ohlcv_cache) > 1000:
+            oldest_keys = sorted(_ohlcv_cache.keys(), key=lambda k: _ohlcv_cache[k]["ts"])[:250]
             for k in oldest_keys:
                 _ohlcv_cache.pop(k, None)
         _ohlcv_cache[cache_key] = {"data": data, "ts": now_ts}
@@ -704,7 +656,7 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=220, use_cache=True):
                 return cached
 
         base = _extract_base_symbol(sym)
-        min_bars = 8
+        min_bars = 6
         for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
             try:
                 bars = ex_call(bingx.fetch_ohlcv, c_sym, timeframe=timeframe, limit=limit)
@@ -724,7 +676,7 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=220, use_cache=True):
 def _safe_secondary_tf(symbol_raw, tf, limit, use_cache):
     try:
         _, bars, _ = fetch_ohlcv(symbol_raw, tf, limit, use_cache=use_cache)
-        return bars if bars and len(bars) >= 8 else None
+        return bars if bars and len(bars) >= 6 else None
     except Exception:
         return None
 
@@ -763,9 +715,7 @@ def tg_send(message, chat_id=None):
             retry_after = 0.0
             try:
                 err_json = response.json()
-                retry_after = float(
-                    (err_json.get("parameters") or {}).get("retry_after") or 0.0
-                )
+                retry_after = float((err_json.get("parameters") or {}).get("retry_after") or 0.0)
             except Exception:
                 retry_after = 0.0
             if 0 < retry_after <= 15.0:
@@ -787,27 +737,15 @@ def tg_send(message, chat_id=None):
             )
             fallback = _http_session.post(
                 url,
-                json={
-                    "chat_id": target,
-                    "text": plain_msg,
-                    "disable_web_page_preview": True,
-                },
+                json={"chat_id": target, "text": plain_msg, "disable_web_page_preview": True},
                 timeout=15,
             )
             if fallback.ok:
                 return True
-            logger.error(
-                "Telegram fallback failed: %s %s",
-                fallback.status_code,
-                fallback.text[:300],
-            )
+            logger.error("Telegram fallback failed: %s %s", fallback.status_code, fallback.text[:300])
             return False
 
-        logger.error(
-            "Telegram send failed: %s %s",
-            response.status_code,
-            response.text[:300],
-        )
+        logger.error("Telegram send failed: %s %s", response.status_code, response.text[:300])
         return False
     except Exception as exc:
         logger.error("Telegram send error: %s", exc)
@@ -819,9 +757,7 @@ def configure_webhook():
         logger.warning("Telegram token missing; webhook not configured.")
         return
     if not WEBHOOK_URL:
-        logger.warning(
-            "WEBHOOK_URL/RENDER_EXTERNAL_URL missing; keeping existing Telegram webhook state."
-        )
+        logger.warning("WEBHOOK_URL/RENDER_EXTERNAL_URL missing; keeping existing Telegram webhook state.")
         return
     try:
         url = f"{WEBHOOK_URL}/tg-webhook"
@@ -908,7 +844,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "🧭 MTF PRO ENGINE (1D -> 4H -> 1H -> 15M | Pullback / Breakout / Reversal)"
+    title = "🧭 TOP-DOWN MTF ENGINE (D1 -> H4 -> H1 -> M15 -> M5)"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -928,12 +864,14 @@ def _build_leaders_diagnostics(btc_bullish=True):
             daily = _safe_secondary_tf(sym, "1d", 100, True)
             h1 = _safe_secondary_tf(sym, "1h", 150, True)
             m15 = _safe_secondary_tf(sym, "15m", 120, True)
+            m5 = _safe_secondary_tf(sym, "5m", 100, True)
             vol_24h, funding = fetch_market_metrics(resolved)
             _, _, sig = engine.analyze_multi_timeframe(
                 ohlcv_daily=daily,
                 ohlcv_4h=h4,
                 ohlcv_1h=h1,
                 ohlcv_15m=m15,
+                ohlcv_5m=m5,
                 asset_type=asset_type,
                 btc_bullish=btc_bullish,
                 btc_closes=btc_closes,
@@ -942,15 +880,11 @@ def _build_leaders_diagnostics(btc_bullish=True):
             )
             det = (sig or {}).get("details") or {}
             rvol = det.get("rvol", "N/A")
-            cand = det.get("best_candidate", "MTF-PRO")
+            cand = det.get("best_candidate", "TOP-DOWN")
             lines.append(f"• {_extract_base_symbol(resolved)}: {cand} | {rvol}x")
         except Exception:
             continue
-    return (
-        "\n".join(lines)
-        if lines
-        else "• لا تتوفر قراءة إضافية للعملات القيادية حالياً."
-    )
+    return "\n".join(lines) if lines else "• لا تتوفر قراءة إضافية للعملات القيادية حالياً."
 
 
 def decimals_for(price):
@@ -989,9 +923,7 @@ def monitor_tracked_positions(chat_id=None):
         try:
             m15 = _safe_secondary_tf(pos["symbol_raw"], "15m", 60, False)
             _, h4, _ = fetch_ohlcv(pos["symbol_raw"], "4h", 60, use_cache=False)
-            fallback_p = (
-                float(m15[-1][4]) if m15 else (float(h4[-1][4]) if h4 else 0.0)
-            )
+            fallback_p = float(m15[-1][4]) if m15 else (float(h4[-1][4]) if h4 else 0.0)
             current_price = fetch_live_price(pos["symbol_raw"], fallback_price=fallback_p)
             if current_price <= 0:
                 continue
@@ -1022,7 +954,7 @@ def monitor_tracked_positions(chat_id=None):
             r_val = float(res.get("r_result") or 0.0)
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — MTF PRO</b>\n"
+                "🛡️ <b>متابعة صفقة — TOP-DOWN MTF</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1040,14 +972,11 @@ def monitor_tracked_positions(chat_id=None):
                     pos["signal_id"],
                     pos["resolved"],
                     side,
-                    pos.get("filter_path") or "MTF_PRO",
+                    pos.get("filter_path") or "TOP_DOWN_MTF",
                     r_val,
                     action,
                 )
-                db_query(
-                    "DELETE FROM tracked_positions WHERE signal_id = ?",
-                    (pos["signal_id"],),
-                )
+                db_query("DELETE FROM tracked_positions WHERE signal_id = ?", (pos["signal_id"],))
             else:
                 db_query(
                     "UPDATE tracked_positions SET stop_loss = ?, last_action = ?, r_result = ?, updated_ts = ? WHERE signal_id = ?",
@@ -1056,15 +985,13 @@ def monitor_tracked_positions(chat_id=None):
             _invalidate_positions_cache()
             time.sleep(0.1)
         except Exception as exc:
-            logger.debug(
-                "Monitor position error for %s: %s", pos.get("resolved"), exc
-            )
+            logger.debug("Monitor position error for %s: %s", pos.get("resolved"), exc)
 
 
 def _format_reasons_block(reasons):
     if not reasons:
         return "• لا توجد إشارات قوية مكتملة بعد"
-    return "\n".join(f"• {r}" for r in reasons[:5])
+    return "\n".join(f"• {r}" for r in reasons[:6])
 
 
 def analyze_symbol(
@@ -1081,10 +1008,8 @@ def analyze_symbol(
             return False, None
 
         use_cache = not manual
-        resolved, h4, asset_type = fetch_ohlcv(
-            symbol_raw, "4h", 220, use_cache=use_cache
-        )
-        if not resolved or not h4 or len(h4) < 8:
+        resolved, h4, asset_type = fetch_ohlcv(symbol_raw, "4h", 220, use_cache=use_cache)
+        if not resolved or not h4 or len(h4) < 6:
             if manual and send_wait_report:
                 tg_send(
                     f"❌ الأصل <code>{sym_label}</code> غير متوفر حالياً على BingX Futures أو بياناته غير كافية.",
@@ -1095,6 +1020,7 @@ def analyze_symbol(
         daily = _safe_secondary_tf(symbol_raw, "1d", 100, use_cache)
         h1 = _safe_secondary_tf(symbol_raw, "1h", 150, use_cache)
         m15 = _safe_secondary_tf(symbol_raw, "15m", 120, use_cache)
+        m5 = _safe_secondary_tf(symbol_raw, "5m", 100, use_cache)
 
         vol_24h, funding = fetch_market_metrics(resolved)
         if not manual and vol_24h is not None and vol_24h < MIN_24H_VOLUME_USD:
@@ -1122,6 +1048,7 @@ def analyze_symbol(
             ohlcv_4h=h4,
             ohlcv_1h=h1,
             ohlcv_15m=m15,
+            ohlcv_5m=m5,
             asset_type=asset_type,
             btc_bullish=btc_bullish,
             btc_closes=btc_closes,
@@ -1171,31 +1098,23 @@ def analyze_symbol(
 
             dir_badge = "شراء صاعد 🟢 (LONG)" if direction == "LONG" else "بيع هابط 🔴 (SHORT)"
             sig_label = signal.get("signal_label") or details.get("signal_label") or "إشارة قوية"
-            tf_txt = signal.get("timeframe") or details.get("timeframe") or "1h"
-            mtf_sum = signal.get("mtf_summary") or details.get("mtf_summary") or "1D/4H/1H/15M"
+            tf_txt = signal.get("timeframe") or "D1->H4->H1->M15->M5"
+            mtf_sum = signal.get("mtf_summary") or details.get("mtf_summary") or ""
             entry_low = signal.get("entry_low")
             entry_high = signal.get("entry_high")
             rr_text = signal.get("rr_ratio") or details.get("rr_ratio") or "N/A"
-            window_txt = (
-                signal.get("signal_expiry")
-                or details.get("time_window")
-                or "خلال عدة شموع 1h"
-            )
-            lev_txt = (
-                signal.get("leverage_range")
-                or details.get("suggested_leverage")
-                or "3x - 6x"
-            )
+            window_txt = signal.get("signal_expiry") or details.get("time_window") or ""
+            lev_txt = signal.get("leverage_range") or details.get("suggested_leverage") or "3x - 5x"
             reasons_block = _format_reasons_block(signal.get("reasons") or details.get("reasons"))
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <code>{resolved}</code> — <b>{sig_label}</b>\n"
-                f"⏱ <b>الفريم:</b> <code>{tf_txt}</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
+                f"⏱ <b>المسار:</b> <code>{tf_txt}</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
                 f"🧭 <b>الفريمات:</b> <code>{mtf_sum}</code>\n"
                 f"⭐ <b>قوة القرار:</b> <code>{sig_score}%</code>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🎯 <b>نطاق الدخول (OB/FVG):</b> <code>{format_num(entry_low, d)}</code> - <code>{format_num(entry_high, d)}</code>\n"
+                f"🎯 <b>نطاق الدخول:</b> <code>{format_num(entry_low, d)}</code> - <code>{format_num(entry_high, d)}</code>\n"
                 f"🏆 <b>الهدف الأول (TP1):</b> <code>{format_num(tps[0], d)}</code>\n"
                 f"🥇 <b>الهدف الثاني (TP2):</b> <code>{format_num(tps[1], d)}</code>\n"
                 f"🚀 <b>الهدف الثالث (TP3):</b> <code>{format_num(tps[2], d)}</code>\n"
@@ -1224,9 +1143,7 @@ def analyze_symbol(
             tps = list((signal or {}).get("take_profits") or [])
             while len(tps) < 3:
                 tps.append(0)
-            reasons_block = _format_reasons_block(
-                (signal or {}).get("reasons") or details.get("reasons")
-            )
+            reasons_block = _format_reasons_block((signal or {}).get("reasons") or details.get("reasons"))
             diag_text = (
                 f"• السعر اللحظي (Live): {format_num(live_price, d_live)} | إغلاق التحليل: {format_num(closed_price, d_live)}\n"
                 f"• قوة القرار: {sig_score}% | الحالة: {details.get('regime', 'N/A')}\n"
@@ -1240,7 +1157,7 @@ def analyze_symbol(
                 f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 MTF PRO ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
+                f"📌 TOP-DOWN MTF ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
                 f"📋 <b>مستويات وخطة الصفقة المحتملة:</b>\n<code>{diag_text}</code>\n\n"
                 f"📊 <b>عناصر التأكيد المكتشفة:</b>\n<code>{reasons_block}</code>",
                 chat_id,
@@ -1274,19 +1191,13 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"🧭 جارٍ فحص أزواج BingX Futures وفق MTF PRO ENGINE (Min {BASE_MIN_SCORE}%)...\n"
+                f"🧭 جارٍ فحص أزواج BingX Futures وفق TOP-DOWN MTF ENGINE (Min {BASE_MIN_SCORE}%)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
-        symbols = get_full_market_universe(
-            auto_scan=(not is_manual_scan), manual_scan=is_manual_scan
-        )
+        symbols = get_full_market_universe(auto_scan=(not is_manual_scan), manual_scan=is_manual_scan)
         found = 0
-        direction_counts = {
-            "TOTAL": 0,
-            "LONG": 0,
-            "SHORT": 0,
-        }
+        direction_counts = {"TOTAL": 0, "LONG": 0, "SHORT": 0}
         for sym in symbols:
             try:
                 ok, _ = analyze_symbol(
@@ -1305,7 +1216,7 @@ def run_full_scan(chat_id=None):
             time.sleep(0.015)
 
         leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
-        logger.info("MTF-PRO Leaders check:\n%s", leaders_diag)
+        logger.info("TOP-DOWN Leaders check:\n%s", leaders_diag)
 
         journal = get_journal_summary(limit=30)
         if journal["review_needed"]:
@@ -1319,15 +1230,10 @@ def run_full_scan(chat_id=None):
 
         with stats_lock:
             stats_snap = dict(scan_stats)
-        logger.info(
-            "MTF-PRO Market scan complete: total=%s, found=%s, stats=%s",
-            len(symbols),
-            found,
-            stats_snap,
-        )
+        logger.info("TOP-DOWN Market scan complete: total=%s, found=%s, stats=%s", len(symbols), found, stats_snap)
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (MTF PRO ENGINE).\n\n"
+                f"✅ انتهى فحص BingX Futures (TOP-DOWN MTF ENGINE).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
                 f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}%+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
@@ -1362,7 +1268,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "🧭 MTF PRO ENGINE (1D -> 4H -> 1H -> 15M | Pullback / Breakout / Reversal)\n━━━━━━━━━━━━━━━━━━\n\n"
+    "🧭 TOP-DOWN MTF ENGINE (D1 -> H4 -> H1 -> M15 -> M5)\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لعرض اتجاه EMA50/EMA200 على 4H.\n"
@@ -1390,19 +1296,14 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                f"🟢 <b>BOT ONLINE</b> — MTF PRO ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
+                f"🟢 <b>BOT ONLINE</b> — TOP-DOWN MTF ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
                 chat_id,
             )
         elif cmd == "/regime":
             info = get_macro_long_regime(force=True)
-            tg_send(
-                f"🌐 حالة الاتجاه العام (4H EMA50 / EMA200)\n━━━━━━━━━━━━━━━━━━\n{info['summary']}",
-                chat_id,
-            )
+            tg_send(f"🌐 حالة الاتجاه العام (4H EMA50 / EMA200)\n━━━━━━━━━━━━━━━━━━\n{info['summary']}", chat_id)
         elif cmd in ("/scan", "/gainers"):
-            threading.Thread(
-                target=run_full_scan, args=(chat_id,), daemon=True
-            ).start()
+            threading.Thread(target=run_full_scan, args=(chat_id,), daemon=True).start()
         elif cmd == "/journal":
             j = get_journal_summary(limit=30)
             lines = [
@@ -1436,9 +1337,7 @@ def handle_update(data):
             clear_tracked_positions()
             tg_send("🧹 تم مسح قائمة الصفقات المتابعة.", chat_id)
         else:
-            analyze_symbol(
-                parts[0], chat_id=chat_id, manual=True, send_wait_report=True
-            )
+            analyze_symbol(parts[0], chat_id=chat_id, manual=True, send_wait_report=True)
     except Exception:
         logger.exception("handle_update error")
 
@@ -1450,7 +1349,8 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "MTF_PRO_ENGINE",
+            "strategy": "TOP_DOWN_MTF_ENGINE",
+            "timeframes": ["1d", "4h", "1h", "15m", "5m"],
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "max_stop_pct": MAX_STOP_PCT,
@@ -1480,7 +1380,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with MTF_PRO_ENGINE.")
+    logger.info("Bot bootstrapped with TOP_DOWN_MTF_ENGINE.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
@@ -1488,6 +1388,4 @@ def bootstrap():
 bootstrap()
 
 if __name__ == "__main__":
-    app.run(
-        host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True
-    )
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True)
