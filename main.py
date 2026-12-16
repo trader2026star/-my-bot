@@ -72,6 +72,9 @@ ALLOW_COUNTER_TREND = os.environ.get("ALLOW_COUNTER_TREND", "false").strip().low
 MIN_ADX = float(os.environ.get("MIN_ADX", "16.0"))
 MIN_RVOL = float(os.environ.get("MIN_RVOL", "1.15"))
 
+DAILY_REPORT_SECONDS = int(os.environ.get("DAILY_REPORT_SECONDS", str(86400)))
+FIVE_DAY_REPORT_SECONDS = int(os.environ.get("FIVE_DAY_REPORT_SECONDS", str(86400 * 5)))
+
 engine = StrategyEngine(
     capital=BOT_CAPITAL,
     risk_per_trade=BOT_RISK_PER_TRADE,
@@ -267,6 +270,16 @@ def _set_state_kv(key, value):
         logger.debug("set_state_kv error for %s: %s", key, exc)
 
 
+def _get_state_kv(key, default=None):
+    try:
+        row = db_query("SELECT value FROM bot_state WHERE key = ?", (key,), one=True)
+        if not row or row["value"] is None:
+            return default
+        return json.loads(row["value"])
+    except Exception:
+        return default
+
+
 def _ensure_position_columns():
     try:
         cols = db_query("PRAGMA table_info(tracked_positions)")
@@ -344,6 +357,96 @@ def record_trade_outcome(signal_id, symbol, direction, filter_path, r_result, ou
         )
     except Exception as exc:
         logger.debug("record_trade_outcome error: %s", exc)
+
+
+def get_period_stats(days=1):
+    try:
+        cutoff = time.time() - (max(float(days), 0.1) * 86400.0)
+        rows = db_query(
+            "SELECT * FROM trade_journal WHERE closed_ts >= ? ORDER BY id DESC",
+            (cutoff,),
+        )
+        items = [dict(r) for r in rows]
+        total = len(items)
+        wins = [x for x in items if float(x.get("r_result") or 0.0) > 0]
+        losses = [x for x in items if float(x.get("r_result") or 0.0) <= 0]
+        win_count = len(wins)
+        loss_count = len(losses)
+        total_r = sum(float(x.get("r_result") or 0.0) for x in items)
+        avg_r = (total_r / total) if total > 0 else 0.0
+        win_rate = ((win_count / total) * 100.0) if total > 0 else 0.0
+        return {
+            "days": days,
+            "total": total,
+            "wins": win_count,
+            "losses": loss_count,
+            "win_rate": round(win_rate, 1),
+            "total_r": round(total_r, 2),
+            "avg_r": round(avg_r, 2),
+            "items": items,
+        }
+    except Exception:
+        return {
+            "days": days,
+            "total": 0,
+            "wins": 0,
+            "losses": 0,
+            "win_rate": 0.0,
+            "total_r": 0.0,
+            "avg_r": 0.0,
+            "items": [],
+        }
+
+
+def build_periodic_report_text(days=1, title_prefix="إحصائية يومية"):
+    st = get_period_stats(days=days)
+    lines = [
+        f"📊 <b>{title_prefix} ({days} {'يوم' if days == 1 else 'أيام'})</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"• إجمالي الصفقات المغلقة: <code>{st['total']}</code>",
+        f"• الصفقات الكسبانة: <code>{st['wins']}</code> 🟢",
+        f"• الصفقات الخسرانة: <code>{st['losses']}</code> 🔴",
+        f"• معدل الفوز: <code>{st['win_rate']}%</code>",
+        f"• إجمالي العائد: <code>{st['total_r']:+.2f}R</code> | المتوسط: <code>{st['avg_r']:+.2f}R</code>",
+    ]
+    if st["items"]:
+        lines.append("━━━━━━━━━━━━━━━━━━")
+        lines.append("<b>آخر الصفقات المسجلة:</b>")
+        for it in st["items"][:10]:
+            r_val = float(it.get("r_result") or 0.0)
+            badge = "🟢" if r_val > 0 else "🔴"
+            lines.append(
+                f"{badge} {it['symbol']} ({it['direction']}) | <code>{r_val:+.2f}R</code> | {it['outcome']}"
+            )
+    else:
+        lines.append("• لا توجد صفقات مغلقة مسجلة في هذه الفترة حتى الآن.")
+    return "\n".join(lines)
+
+
+def send_scheduled_reports_if_due(chat_id=None):
+    target_chat = chat_id or TELEGRAM_CHAT_ID
+    if not TELEGRAM_BOT_TOKEN or not target_chat:
+        return
+    now_ts = time.time()
+    try:
+        last_daily = float(_get_state_kv("last_daily_report_ts", 0.0) or 0.0)
+        if last_daily <= 0.0:
+            _set_state_kv("last_daily_report_ts", now_ts)
+        elif (now_ts - last_daily) >= DAILY_REPORT_SECONDS:
+            if tg_send(build_periodic_report_text(days=1, title_prefix="إحصائية يومية"), target_chat):
+                _set_state_kv("last_daily_report_ts", now_ts)
+    except Exception as exc:
+        logger.debug("Daily report check error: %s", exc)
+
+    try:
+        last_5d = float(_get_state_kv("last_5d_report_ts", 0.0) or 0.0)
+        if last_5d <= 0.0:
+            _set_state_kv("last_5d_report_ts", now_ts)
+        elif (now_ts - last_5d) >= FIVE_DAY_REPORT_SECONDS:
+            if tg_send(build_periodic_report_text(days=5, title_prefix="تقرير كل 5 أيام (كسبان وخسران)"), target_chat):
+                _set_state_kv("last_5d_report_ts", now_ts)
+    except Exception as exc:
+        logger.debug("5-day report check error: %s", exc)
 
 
 def get_journal_summary(limit=30):
@@ -1187,6 +1290,12 @@ def run_full_scan(chat_id=None):
         except Exception as exc:
             logger.debug("Monitor step error: %s", exc)
 
+        if not is_manual_scan:
+            try:
+                send_scheduled_reports_if_due(chat_id=None)
+            except Exception as exc:
+                logger.debug("Scheduled report error: %s", exc)
+
         btc_bullish = get_btc_bullish_status(force=True)
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
@@ -1273,6 +1382,7 @@ HELP_TEXT = (
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لعرض اتجاه EMA50/EMA200 على 4H.\n"
     "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
+    "📅 أرسل /daily لعرض إحصائية اليوم، أو /report5 لعرض تقرير 5 أيام.\n"
     "📒 أرسل /journal لعرض سجل النتائج بـ R ومعدل الفوز.\n"
     "💚 أرسل /health للتحقق من حالة البوت.\n"
     "📌 Telegram Signals Only — لا يتم تنفيذ أي أمر شراء أو بيع تلقائياً على المنصة."
@@ -1299,6 +1409,10 @@ def handle_update(data):
                 f"🟢 <b>BOT ONLINE</b> — TOP-DOWN MTF ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
                 chat_id,
             )
+        elif cmd == "/daily":
+            tg_send(build_periodic_report_text(days=1, title_prefix="إحصائية يومية"), chat_id)
+        elif cmd == "/report5":
+            tg_send(build_periodic_report_text(days=5, title_prefix="تقرير كل 5 أيام (كسبان وخسران)"), chat_id)
         elif cmd == "/regime":
             info = get_macro_long_regime(force=True)
             tg_send(f"🌐 حالة الاتجاه العام (4H EMA50 / EMA200)\n━━━━━━━━━━━━━━━━━━\n{info['summary']}", chat_id)
