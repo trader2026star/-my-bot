@@ -21,7 +21,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("GanaasMomentumBot")
+logger = logging.getLogger("GanaasHcBot")
 app = Flask(__name__)
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -56,9 +56,9 @@ _http_session.headers.update(
     }
 )
 
-BASE_MIN_SCORE = min(max(int(os.environ.get("MIN_SIGNAL_SCORE", "68")), 50), 95)
-AUTO_MIN_SCORE = min(max(int(os.environ.get("AUTO_MIN_SCORE", "68")), 50), 95)
-MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "7.5")), 0.3), 15.0)
+BASE_MIN_SCORE = min(max(int(os.environ.get("MIN_SIGNAL_SCORE", "70")), 50), 95)
+AUTO_MIN_SCORE = min(max(int(os.environ.get("AUTO_MIN_SCORE", "70")), 50), 95)
+MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "9.5")), 0.3), 35.0)
 BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
 BOT_RISK_PER_TRADE = min(
     max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.015")), 0.01), 0.02
@@ -71,7 +71,7 @@ ALLOW_COUNTER_TREND = os.environ.get("ALLOW_COUNTER_TREND", "false").strip().low
 )
 MIN_ADX = float(os.environ.get("MIN_ADX", "16.0"))
 MIN_RVOL = float(os.environ.get("MIN_RVOL", "1.15"))
-MAX_24H_CHASE_PCT = float(os.environ.get("MAX_24H_CHASE_PCT", "65.0"))
+MAX_24H_CHASE_PCT = float(os.environ.get("MAX_24H_CHASE_PCT", "80.0"))
 
 DAILY_REPORT_SECONDS = int(os.environ.get("DAILY_REPORT_SECONDS", str(86400)))
 FIVE_DAY_REPORT_SECONDS = int(os.environ.get("FIVE_DAY_REPORT_SECONDS", str(86400 * 5)))
@@ -108,6 +108,7 @@ _all_markets_cache = []
 _markets_cache_time = 0.0
 _sent_signals_cache = {}
 _symbol_cooldown_cache = {}
+_last_symbol_direction_cache = {}  # {base_sym: {"dir": "LONG"/"SHORT", "ts": float}}
 _active_pos_cache = {"items": [], "ts": 0.0}
 _ohlcv_cache = {}
 _ticker_cache = {}
@@ -117,6 +118,9 @@ OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "30"))
 
 SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "5400"))
 SYMBOL_COOLDOWN_SECONDS = int(os.environ.get("SYMBOL_COOLDOWN_SECONDS", "7200"))
+OPPOSITE_FLIP_COOLDOWN_SECONDS = int(
+    os.environ.get("OPPOSITE_FLIP_COOLDOWN_SECONDS", "7200")
+)
 MAX_TOTAL_SIGNALS_PER_SCAN = int(os.environ.get("MAX_TOTAL_SIGNALS_PER_SCAN", "6"))
 MAX_PER_DIRECTION_PER_SCAN = int(os.environ.get("MAX_PER_DIRECTION_PER_SCAN", "4"))
 MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "0"))
@@ -622,7 +626,11 @@ def fetch_ticker_snapshot(symbol_raw, use_cache=True):
                 if isinstance(t, dict):
                     px = float(t.get("last") or t.get("close") or t.get("mark") or 0.0)
                     pct = t.get("percentage")
-                    chg = float(pct) if pct is not None and math.isfinite(float(pct)) else None
+                    chg = (
+                        float(pct)
+                        if pct is not None and math.isfinite(float(pct))
+                        else None
+                    )
                     if px > 0 or chg is not None:
                         out = {
                             "last": px if px > 0 else 0.0,
@@ -1023,6 +1031,21 @@ def _format_reasons_block(reasons):
     return "\n".join(f"• {r}" for r in reasons[:6])
 
 
+def _is_blocked_by_anti_flip(base_sym_key, direction, now_ts, manual=False):
+    if manual:
+        return False
+    with cache_lock:
+        prev = _last_symbol_direction_cache.get(base_sym_key)
+        if not prev:
+            return False
+        prev_dir = prev.get("dir")
+        prev_ts = float(prev.get("ts") or 0.0)
+        if prev_dir and prev_dir != direction:
+            if (now_ts - prev_ts) < OPPOSITE_FLIP_COOLDOWN_SECONDS:
+                return True
+    return False
+
+
 def analyze_symbol(
     symbol_raw,
     chat_id=None,
@@ -1084,6 +1107,10 @@ def analyze_symbol(
             base_sym_key = _extract_base_symbol(resolved)
             key = f"{base_sym_key}:{direction}"
             now_ts = time.time()
+
+            if _is_blocked_by_anti_flip(base_sym_key, direction, now_ts, manual=manual):
+                return False, signal
+
             with cache_lock:
                 last_sym_ts = _symbol_cooldown_cache.get(base_sym_key, 0)
                 if not manual and (now_ts - last_sym_ts) < SYMBOL_COOLDOWN_SECONDS:
@@ -1117,7 +1144,7 @@ def analyze_symbol(
             sig_label = (
                 signal.get("signal_label")
                 or details.get("signal_label")
-                or "إشارة زخم"
+                or "GANAAS - HC"
             )
             mtf_sum = signal.get("mtf_summary") or details.get("mtf_summary") or ""
             layer_intel = details.get("layer_intel") or ""
@@ -1127,7 +1154,7 @@ def analyze_symbol(
             window_txt = (
                 signal.get("signal_expiry")
                 or details.get("time_window")
-                or "24 ساعة حد أقصى"
+                or "24h max / خروج عند فتور الزخم وخروج السيولة"
             )
             lev_txt = (
                 signal.get("leverage_range")
@@ -1163,6 +1190,10 @@ def analyze_symbol(
                 with cache_lock:
                     _sent_signals_cache[key] = now_ts
                     _symbol_cooldown_cache[base_sym_key] = now_ts
+                    _last_symbol_direction_cache[base_sym_key] = {
+                        "dir": direction,
+                        "ts": now_ts,
+                    }
                 save_tracked_position(signal, symbol_raw, resolved)
                 if not manual and direction_counts is not None:
                     direction_counts["TOTAL"] = direction_counts.get("TOTAL", 0) + 1
