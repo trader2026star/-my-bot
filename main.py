@@ -62,7 +62,6 @@ BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
 BOT_RISK_PER_TRADE = min(
     max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.015")), 0.01), 0.02
 )
-MIN_24H_VOLUME_USD = float(os.environ.get("MIN_24H_VOLUME_USD", "5000000"))
 MAX_FUNDING_RATE_8H = float(os.environ.get("MAX_FUNDING_RATE_8H", "0.0015"))
 ALLOW_COUNTER_TREND = os.environ.get("ALLOW_COUNTER_TREND", "false").strip().lower() in (
     "1",
@@ -109,14 +108,16 @@ _symbol_cooldown_cache = {}
 _active_pos_cache = {"items": [], "ts": 0.0}
 _btc_regime_cache = {"bullish": True, "ts": 0.0}
 _ohlcv_cache = {}
-_volume_24h_cache = {}
+_funding_cache = {}
+_oi_cache = {}
+_ob_cache = {}
 OHLCV_CACHE_TTL_SECONDS = int(os.environ.get("OHLCV_CACHE_TTL_SECONDS", "30"))
 
 SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "5400"))
 SYMBOL_COOLDOWN_SECONDS = int(os.environ.get("SYMBOL_COOLDOWN_SECONDS", "7200"))
 MAX_TOTAL_SIGNALS_PER_SCAN = int(os.environ.get("MAX_TOTAL_SIGNALS_PER_SCAN", "6"))
 MAX_PER_DIRECTION_PER_SCAN = int(os.environ.get("MAX_PER_DIRECTION_PER_SCAN", "4"))
-MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "140"))
+MAX_AUTO_SCAN_SYMBOLS = int(os.environ.get("MAX_AUTO_SCAN_SYMBOLS", "0"))
 MAX_MANUAL_SCAN_SYMBOLS = int(os.environ.get("MAX_MANUAL_SCAN_SYMBOLS", "0"))
 MAX_POSITIONS_PER_SYMBOL = 2
 POSITION_TTL_SECONDS = 86400 * 7
@@ -349,7 +350,7 @@ def record_trade_outcome(signal_id, symbol, direction, filter_path, r_result, ou
                 str(signal_id or ""),
                 str(symbol or ""),
                 str(direction or ""),
-                str(filter_path or "TOP_DOWN_MTF"),
+                str(filter_path or "3L_TOP_DOWN"),
                 round(float(r_result or 0.0), 2),
                 str(outcome or ""),
                 time.time(),
@@ -494,7 +495,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
         tp4_v = float(signal.get("tp4") or tps[3] or tp3_v)
         entry_price = float(signal.get("entry_price") or 0.0)
         direction = str(signal.get("direction") or "LONG").upper()
-        filter_path = str(signal.get("filter_path") or "TOP_DOWN_MTF")
+        filter_path = str(signal.get("filter_path") or "3L_TOP_DOWN")
         now_ts = time.time()
         sig_id = str(signal.get("signal_id") or uuid.uuid4().hex[:16])
 
@@ -596,89 +597,90 @@ def fetch_live_price(symbol_raw, fallback_price=0.0):
     return float(fallback_price or 0.0)
 
 
-def fetch_market_metrics(symbol_raw):
-    vol_24h = None
-    funding = None
+def fetch_funding_only(symbol_raw):
     try:
         base = _extract_base_symbol(symbol_raw)
         if not base:
-            return None, None
+            return None
         c_sym = f"{base}/USDT:USDT"
         now_ts = time.time()
         with cache_lock:
-            cached = _volume_24h_cache.get(c_sym)
+            cached = _funding_cache.get(c_sym)
             if cached and (now_ts - cached["ts"]) < 300:
-                return cached["vol_24h"], cached["funding"]
-        try:
-            t = ex_call(bingx.fetch_ticker, c_sym)
-            if isinstance(t, dict):
-                q_vol = t.get("quoteVolume")
-                if q_vol is not None and float(q_vol) > 0:
-                    vol_24h = float(q_vol)
-        except Exception:
-            pass
-        try:
-            if hasattr(bingx, "fetch_funding_rate"):
-                fr = ex_call(bingx.fetch_funding_rate, c_sym)
-                if isinstance(fr, dict) and fr.get("fundingRate") is not None:
-                    funding = float(fr["fundingRate"])
-        except Exception:
-            pass
+                return cached["funding"]
+        funding = None
+        if hasattr(bingx, "fetch_funding_rate"):
+            fr = ex_call(bingx.fetch_funding_rate, c_sym)
+            if isinstance(fr, dict) and fr.get("fundingRate") is not None:
+                funding = float(fr["fundingRate"])
         with cache_lock:
-            _volume_24h_cache[c_sym] = {"vol_24h": vol_24h, "funding": funding, "ts": now_ts}
+            _funding_cache[c_sym] = {"funding": funding, "ts": now_ts}
+        return funding
     except Exception:
-        pass
-    return vol_24h, funding
+        return None
 
 
-def _prioritize_universe(symbols, hot_symbols=None):
+def fetch_oi_change_if_available(symbol_raw):
+    try:
+        base = _extract_base_symbol(symbol_raw)
+        if not base or not hasattr(bingx, "fetch_open_interest"):
+            return None
+        c_sym = f"{base}/USDT:USDT"
+        now_ts = time.time()
+        with cache_lock:
+            cached = _oi_cache.get(c_sym)
+            if cached and (now_ts - cached["ts"]) < 300:
+                return cached["chg_pct"]
+        oi_data = ex_call(bingx.fetch_open_interest, c_sym)
+        val = None
+        if isinstance(oi_data, dict):
+            raw_v = oi_data.get("openInterestAmount") or oi_data.get("openInterestValue")
+            if raw_v is not None and float(raw_v) > 0:
+                cur_v = float(raw_v)
+                prev_v = cached["last_v"] if cached and cached.get("last_v") else None
+                if prev_v and prev_v > 0:
+                    val = round(((cur_v - prev_v) / prev_v) * 100.0, 2)
+                with cache_lock:
+                    _oi_cache[c_sym] = {"chg_pct": val, "last_v": cur_v, "ts": now_ts}
+                return val
+        with cache_lock:
+            _oi_cache[c_sym] = {"chg_pct": None, "last_v": None, "ts": now_ts}
+        return None
+    except Exception:
+        return None
+
+
+def fetch_order_book_if_available(symbol_raw):
+    try:
+        base = _extract_base_symbol(symbol_raw)
+        if not base or not hasattr(bingx, "fetch_order_book"):
+            return None
+        c_sym = f"{base}/USDT:USDT"
+        now_ts = time.time()
+        with cache_lock:
+            cached = _ob_cache.get(c_sym)
+            if cached and (now_ts - cached["ts"]) < 60:
+                return cached["ob"]
+        ob = ex_call(bingx.fetch_order_book, c_sym, 15)
+        with cache_lock:
+            _ob_cache[c_sym] = {"ob": ob if isinstance(ob, dict) else None, "ts": now_ts}
+        return ob if isinstance(ob, dict) else None
+    except Exception:
+        return None
+
+
+def _prioritize_universe(symbols):
     seen = set()
     ordered = []
     for p in PRIORITY_SYMBOLS:
         if p in symbols and p not in seen:
             ordered.append(p)
             seen.add(p)
-    if hot_symbols:
-        for h in hot_symbols:
-            if h in symbols and h not in seen:
-                ordered.append(h)
-                seen.add(h)
     for s in symbols:
         if s not in seen:
             ordered.append(s)
             seen.add(s)
     return ordered
-
-
-def _get_hot_crypto_symbols(valid_crypto):
-    hot = []
-    try:
-        tickers = ex_call(bingx.fetch_tickers)
-        if isinstance(tickers, dict):
-            scored = []
-            valid_set = set(valid_crypto)
-            for sym, t in tickers.items():
-                if sym not in valid_set or _is_excluded_crypto(sym):
-                    continue
-                q_vol = float(t.get("quoteVolume") or 0.0)
-                if q_vol < MIN_24H_VOLUME_USD:
-                    continue
-                bid = float(t.get("bid") or 0.0)
-                ask = float(t.get("ask") or 0.0)
-                last = float(t.get("last") or t.get("close") or 0.0)
-                if bid > 0 and ask > 0 and last > 0:
-                    spread_pct = ((ask - bid) / last) * 100.0
-                    if spread_pct > 0.45:
-                        continue
-                chg = abs(float(t.get("percentage") or 0.0))
-                if chg > 55.0:
-                    continue
-                scored.append((min(q_vol / 1e7, 80.0) + chg * 5.0, sym))
-            scored.sort(key=lambda x: x[0], reverse=True)
-            hot = [sym for _, sym in scored[:120]]
-    except Exception as exc:
-        logger.debug("Hot tickers rank fallback: %s", exc)
-    return hot
 
 
 def get_full_market_universe(auto_scan=False, manual_scan=False):
@@ -703,9 +705,8 @@ def get_full_market_universe(auto_scan=False, manual_scan=False):
                 logger.warning("load_markets fallback: %s", exc)
                 crypto = [s for s in PRIORITY_SYMBOLS if "/USDT:USDT" in s]
 
-            hot_syms = _get_hot_crypto_symbols(crypto)
             merged = sorted(set(crypto))
-            cached = _prioritize_universe(merged, hot_symbols=hot_syms) or [
+            cached = _prioritize_universe(merged) or [
                 s for s in PRIORITY_SYMBOLS if "/USDT:USDT" in s
             ]
             with cache_lock:
@@ -947,7 +948,7 @@ def get_macro_long_regime(force=False):
         except Exception:
             continue
 
-    title = "🧭 TOP-DOWN MTF ENGINE (D1 -> H4 -> H1 -> M15 -> M5)"
+    title = "🧭 3-LAYER MTF ENGINE (D1 -> H4 -> H1 -> M15 -> M5)"
     summary = (
         f"{title}\n" + "\n".join(lines)
         if lines
@@ -968,7 +969,7 @@ def _build_leaders_diagnostics(btc_bullish=True):
             h1 = _safe_secondary_tf(sym, "1h", 150, True)
             m15 = _safe_secondary_tf(sym, "15m", 120, True)
             m5 = _safe_secondary_tf(sym, "5m", 100, True)
-            vol_24h, funding = fetch_market_metrics(resolved)
+            funding = fetch_funding_only(resolved)
             _, _, sig = engine.analyze_multi_timeframe(
                 ohlcv_daily=daily,
                 ohlcv_4h=h4,
@@ -979,11 +980,10 @@ def _build_leaders_diagnostics(btc_bullish=True):
                 btc_bullish=btc_bullish,
                 btc_closes=btc_closes,
                 funding_rate=funding,
-                volume_24h_usd=vol_24h,
             )
             det = (sig or {}).get("details") or {}
             rvol = det.get("rvol", "N/A")
-            cand = det.get("best_candidate", "TOP-DOWN")
+            cand = det.get("best_candidate", "3L-MTF")
             lines.append(f"• {_extract_base_symbol(resolved)}: {cand} | {rvol}x")
         except Exception:
             continue
@@ -1057,7 +1057,7 @@ def monitor_tracked_positions(chat_id=None):
             r_val = float(res.get("r_result") or 0.0)
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — TOP-DOWN MTF</b>\n"
+                "🛡️ <b>متابعة صفقة — 3L MTF</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1075,7 +1075,7 @@ def monitor_tracked_positions(chat_id=None):
                     pos["signal_id"],
                     pos["resolved"],
                     side,
-                    pos.get("filter_path") or "TOP_DOWN_MTF",
+                    pos.get("filter_path") or "3L_TOP_DOWN",
                     r_val,
                     action,
                 )
@@ -1125,11 +1125,12 @@ def analyze_symbol(
         m15 = _safe_secondary_tf(symbol_raw, "15m", 120, use_cache)
         m5 = _safe_secondary_tf(symbol_raw, "5m", 100, use_cache)
 
-        vol_24h, funding = fetch_market_metrics(resolved)
-        if not manual and vol_24h is not None and vol_24h < MIN_24H_VOLUME_USD:
-            return False, None
+        funding = fetch_funding_only(resolved)
         if not manual and funding is not None and funding > MAX_FUNDING_RATE_8H:
             return False, None
+
+        oi_chg = fetch_oi_change_if_available(resolved) if manual else None
+        ob_data = fetch_order_book_if_available(resolved) if manual else None
 
         sym_open_count = _count_symbol_positions(resolved)
 
@@ -1156,7 +1157,8 @@ def analyze_symbol(
             btc_bullish=btc_bullish,
             btc_closes=btc_closes,
             funding_rate=funding,
-            volume_24h_usd=vol_24h,
+            oi_change_pct=oi_chg,
+            order_book=ob_data,
         )
 
         live_price = fetch_live_price(resolved, fallback_price=closed_price)
@@ -1203,6 +1205,7 @@ def analyze_symbol(
             sig_label = signal.get("signal_label") or details.get("signal_label") or "إشارة قوية"
             tf_txt = signal.get("timeframe") or "D1->H4->H1->M15->M5"
             mtf_sum = signal.get("mtf_summary") or details.get("mtf_summary") or ""
+            layer_intel = details.get("layer_intel") or ""
             entry_low = signal.get("entry_low")
             entry_high = signal.get("entry_high")
             rr_text = signal.get("rr_ratio") or details.get("rr_ratio") or "N/A"
@@ -1215,6 +1218,7 @@ def analyze_symbol(
                 f"💎 <code>{resolved}</code> — <b>{sig_label}</b>\n"
                 f"⏱ <b>المسار:</b> <code>{tf_txt}</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
                 f"🧭 <b>الفريمات:</b> <code>{mtf_sum}</code>\n"
+                f"🌐 <b>الذكاء السوقي:</b> <code>{layer_intel}</code>\n"
                 f"⭐ <b>قوة القرار:</b> <code>{sig_score}%</code>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"🎯 <b>نطاق الدخول:</b> <code>{format_num(entry_low, d)}</code> - <code>{format_num(entry_high, d)}</code>\n"
@@ -1251,6 +1255,7 @@ def analyze_symbol(
                 f"• السعر اللحظي (Live): {format_num(live_price, d_live)} | إغلاق التحليل: {format_num(closed_price, d_live)}\n"
                 f"• قوة القرار: {sig_score}% | الحالة: {details.get('regime', 'N/A')}\n"
                 f"• الفريمات: {details.get('mtf_summary', 'N/A')}\n"
+                f"• الذكاء السوقي: {details.get('layer_intel', 'N/A')}\n"
                 f"• نطاق الدخول: {format_num((signal or {}).get('entry_low'), d_live)} - {format_num((signal or {}).get('entry_high'), d_live)}\n"
                 f"• TP1: {format_num(tps[0], d_live)} | TP2: {format_num(tps[1], d_live)} | TP3: {format_num(tps[2], d_live)}\n"
                 f"• وقف الخسارة (SL): {format_num((signal or {}).get('stop_loss'), d_live)} | R:R: {(signal or {}).get('rr_ratio', 'N/A')}\n"
@@ -1260,7 +1265,7 @@ def analyze_symbol(
                 f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 TOP-DOWN MTF ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
+                f"📌 3-LAYER MTF ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
                 f"📋 <b>مستويات وخطة الصفقة المحتملة:</b>\n<code>{diag_text}</code>\n\n"
                 f"📊 <b>عناصر التأكيد المكتشفة:</b>\n<code>{reasons_block}</code>",
                 chat_id,
@@ -1300,7 +1305,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"🧭 جارٍ فحص أزواج BingX Futures وفق TOP-DOWN MTF ENGINE (Min {BASE_MIN_SCORE}%)...\n"
+                f"🧭 جارٍ فحص أزواج BingX Futures وفق 3-LAYER MTF ENGINE (Min {BASE_MIN_SCORE}%)...\n"
                 f"{macro_info.get('summary', '')}",
                 chat_id,
             )
@@ -1325,7 +1330,7 @@ def run_full_scan(chat_id=None):
             time.sleep(0.015)
 
         leaders_diag = _build_leaders_diagnostics(btc_bullish=btc_bullish)
-        logger.info("TOP-DOWN Leaders check:\n%s", leaders_diag)
+        logger.info("3L-MTF Leaders check:\n%s", leaders_diag)
 
         journal = get_journal_summary(limit=30)
         if journal["review_needed"]:
@@ -1339,10 +1344,10 @@ def run_full_scan(chat_id=None):
 
         with stats_lock:
             stats_snap = dict(scan_stats)
-        logger.info("TOP-DOWN Market scan complete: total=%s, found=%s, stats=%s", len(symbols), found, stats_snap)
+        logger.info("3L-MTF Market scan complete: total=%s, found=%s, stats=%s", len(symbols), found, stats_snap)
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (TOP-DOWN MTF ENGINE).\n\n"
+                f"✅ انتهى فحص BingX Futures (3-LAYER MTF ENGINE).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
                 f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}%+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})\n\n"
                 f"🧭 <b>حالة العملات القيادية:</b>\n<code>{leaders_diag}</code>",
@@ -1377,7 +1382,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "🧭 TOP-DOWN MTF ENGINE (D1 -> H4 -> H1 -> M15 -> M5)\n━━━━━━━━━━━━━━━━━━\n\n"
+    "🧭 3-LAYER MTF ENGINE (D1 -> H4 -> H1 -> M15 -> M5)\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🌐 أرسل /regime لعرض اتجاه EMA50/EMA200 على 4H.\n"
@@ -1406,7 +1411,7 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                f"🟢 <b>BOT ONLINE</b> — TOP-DOWN MTF ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
+                f"🟢 <b>BOT ONLINE</b> — 3-LAYER MTF ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
                 chat_id,
             )
         elif cmd == "/daily":
@@ -1463,7 +1468,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "TOP_DOWN_MTF_ENGINE",
+            "strategy": "THREE_LAYER_TOP_DOWN_MTF",
             "timeframes": ["1d", "4h", "1h", "15m", "5m"],
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
@@ -1494,7 +1499,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with TOP_DOWN_MTF_ENGINE.")
+    logger.info("Bot bootstrapped with THREE_LAYER_TOP_DOWN_MTF.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
