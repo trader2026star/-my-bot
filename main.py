@@ -108,7 +108,7 @@ _all_markets_cache = []
 _markets_cache_time = 0.0
 _sent_signals_cache = {}
 _symbol_cooldown_cache = {}
-_last_symbol_direction_cache = {}
+_last_symbol_direction_cache = {}  # {base_sym: {"dir": "LONG"/"SHORT", "ts": float}}
 _active_pos_cache = {"items": [], "ts": 0.0}
 _ohlcv_cache = {}
 _ticker_cache = {}
@@ -1071,10 +1071,6 @@ def analyze_symbol(
                 )
             return False, None
 
-        _, h1_bars, _ = fetch_ohlcv(
-            symbol_raw, timeframe="1h", limit=40, use_cache=use_cache
-        )
-
         ticker_snap = fetch_ticker_snapshot(resolved, use_cache=use_cache)
         chg_24h = ticker_snap.get("chg_24h")
         live_price = float(ticker_snap.get("last") or 0.0)
@@ -1083,12 +1079,11 @@ def analyze_symbol(
         if not manual and funding is not None and funding > MAX_FUNDING_RATE_8H:
             return False, None
 
-        ob_data = fetch_order_book_if_available(resolved)
+        ob_data = fetch_order_book_if_available(resolved) if manual else None
         sym_open_count = _count_symbol_positions(resolved)
 
         _inc_stat("scanned_pairs", 1)
         direction, eval_price, signal = engine.analyze_multi_timeframe(
-            ohlcv_1h=h1_bars,
             ohlcv_15m=m15_bars,
             asset_type=asset_type,
             funding_rate=funding,
@@ -1173,7 +1168,7 @@ def analyze_symbol(
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <code>{resolved}</code> — <b>{sig_label}</b>\n"
-                f"⏱ <b>الفريم:</b> <code>15m + 1h</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
+                f"⏱ <b>الفريم:</b> <code>15m</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
                 f"🧭 <b>الزخم والسيولة:</b> <code>{mtf_sum}</code>\n"
                 f"🌐 <b>بيانات لحظية:</b> <code>{layer_intel}</code>\n"
                 f"⭐ <b>قوة القرار:</b> <code>{sig_score}%</code>\n"
@@ -1344,7 +1339,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "⚡ GANAAS - HC ENGINE (15m + 1h Momentum & Liquidity Flow)\n━━━━━━━━━━━━━━━━━━\n\n"
+    "⚡ GANAAS - HC ENGINE (15m Momentum & Liquidity Flow)\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🕒 أرسل /regime لعرض الجلسة الزمنية الحالية.\n"
@@ -1443,8 +1438,8 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "GANAAS_HC_MOMENTUM_15M_1H",
-            "timeframes": ["15m", "1h"],
+            "strategy": "GANAAS_HC_MOMENTUM_15M",
+            "timeframes": ["15m"],
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "max_stop_pct": MAX_STOP_PCT,
@@ -1474,7 +1469,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with GANAAS_HC_MOMENTUM_15M_1H.")
+    logger.info("Bot bootstrapped with GANAAS_HC_MOMENTUM_15M.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
