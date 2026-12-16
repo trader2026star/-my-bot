@@ -913,4 +913,262 @@ def get_btc_bullish_status(force=False):
 
 def get_btc_closes(force=False):
     try:
-        _, h4_bars, _ = fetch_ohlcv("BTC/USDT:USDT", "4h", 220, use
+        _, h4_bars, _ = fetch_ohlcv("BTC/USDT:USDT", "4h", 220, use_cache=not force)
+        if not h4_bars or len(h4_bars) < 8:
+            return None
+        df_b = engine._closed_df(engine.prepare_dataframe(h4_bars))
+        if df_b is None or len(df_b) < 6:
+            return None
+        return [float(x) for x in df_b["close"].tolist() if float(x) > 0]
+    except Exception:
+        return None
+
+
+def get_macro_long_regime(force=False):
+    ready_count = 0
+    lines = []
+
+    for sym in LEAD_CRYPTO_SYMBOLS:
+        try:
+            resolved, h4_bars, _ = fetch_ohlcv(sym, "4h", 220, use_cache=not force)
+            h1_bars = _safe_secondary_tf(sym, "1h", 150, not force)
+            if not resolved or not h4_bars or len(h4_bars) < 8:
+                continue
+            h4_lbl = _simple_trend_label(h4_bars, "4H")
+            h1_lbl = _simple_trend_label(h1_bars, "1H") if h1_bars else "1H: NEUTRAL"
+            short_name = _extract_base_symbol(resolved)
+            if "BULLISH" in h4_lbl:
+                icon = "🟢"
+                ready_count += 1
+            elif "BEARISH" in h4_lbl:
+                icon = "🔴"
+            else:
+                icon = "🟡"
+            lines.append(f"{icon} {short_name}: {h4_lbl} / {h1_lbl}")
+        except Exception:
+            continue
+
+    title = "🧭 CRYPTO ALPHA ENGINE (D1 -> H4 -> H1 -> M15 -> M5)"
+    summary = (
+        f"{title}\n" + "\n".join(lines)
+        if lines
+        else f"{title}\nبيانات العملات غير كافية حالياً"
+    )
+    return {"summary": summary, "ready_count": ready_count}
+
+
+def _build_leaders_diagnostics(btc_bullish=True):
+    btc_closes = get_btc_closes(force=False)
+    lines = []
+    for sym in LEAD_CRYPTO_SYMBOLS:
+        try:
+            resolved, h4, asset_type = fetch_ohlcv(sym, "4h", 220, use_cache=True)
+            if not resolved or not h4 or len(h4) < 8:
+                continue
+            daily = _safe_secondary_tf(sym, "1d", 100, True)
+            h1 = _safe_secondary_tf(sym, "1h", 150, True)
+            m15 = _safe_secondary_tf(sym, "15m", 120, True)
+            m5 = _safe_secondary_tf(sym, "5m", 100, True)
+            funding = fetch_funding_only(resolved)
+            _, _, sig = engine.analyze_multi_timeframe(
+                ohlcv_daily=daily,
+                ohlcv_4h=h4,
+                ohlcv_1h=h1,
+                ohlcv_15m=m15,
+                ohlcv_5m=m5,
+                asset_type=asset_type,
+                btc_bullish=btc_bullish,
+                btc_closes=btc_closes,
+                funding_rate=funding,
+            )
+            det = (sig or {}).get("details") or {}
+            rvol = det.get("rvol", "N/A")
+            cand = det.get("best_candidate", "ALPHA")
+            lines.append(f"• {_extract_base_symbol(resolved)}: {cand} | {rvol}x")
+        except Exception:
+            continue
+    return "\n".join(lines) if lines else "• لا تتوفر قراءة إضافية للعملات القيادية حالياً."
+
+
+def decimals_for(price):
+    try:
+        price = float(price)
+        if price <= 0:
+            return 4
+        if price < 0.0001:
+            return 10
+        if price < 0.01:
+            return 8
+        if price < 0.1:
+            return 7
+        if price < 1:
+            return 6
+        if price < 100:
+            return 4
+        return 2
+    except Exception:
+        return 4
+
+
+def format_num(value, decimals):
+    try:
+        value = float(value)
+        return "N/A" if value <= 0 else f"{value:.{decimals}f}"
+    except Exception:
+        return "N/A"
+
+
+def monitor_tracked_positions(chat_id=None):
+    positions = get_active_positions(force_refresh=True)
+    if not positions:
+        return
+    for pos in positions:
+        try:
+            m15 = _safe_secondary_tf(pos["symbol_raw"], "15m", 60, False)
+            _, h4, _ = fetch_ohlcv(pos["symbol_raw"], "4h", 60, use_cache=False)
+            fallback_p = float(m15[-1][4]) if m15 else (float(h4[-1][4]) if h4 else 0.0)
+            current_price = fetch_live_price(pos["symbol_raw"], fallback_price=fallback_p)
+            if current_price <= 0:
+                continue
+
+            side = str(pos.get("direction") or "LONG").upper()
+            entry_px = float(pos.get("entry_price") or 0.0)
+            last_act = str(pos.get("last_action") or "ACTIVE")
+
+            tps = [pos["tp1"], pos["tp2"], pos["tp3"]]
+            res = engine.evaluate_open_position(
+                direction=side,
+                entry_price=entry_px,
+                stop_loss=pos["stop_loss"],
+                take_profits=tps,
+                current_price=current_price,
+                candles_15m=m15,
+            )
+            action = res.get("action", "HOLD")
+            if action == "HOLD" or action == last_act:
+                continue
+
+            new_sl = float(pos["stop_loss"])
+            if float(res.get("new_stop_loss") or 0.0) > 0:
+                new_sl = float(res["new_stop_loss"])
+            elif action == "TP1_REACHED" and entry_px > 0:
+                new_sl = entry_px
+
+            r_val = float(res.get("r_result") or 0.0)
+            d = decimals_for(current_price)
+            msg = (
+                "🛡️ <b>متابعة صفقة — CRYPTO ALPHA</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
+                f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
+                f"🎯 <b>نقطة الدخول المرجعية:</b> <code>{format_num(entry_px, d)}</code>\n"
+                f"🛑 <b>وقف الخسارة المحدّث:</b> <code>{format_num(new_sl, d)}</code>\n"
+                f"🏆 <b>TP1:</b> <code>{format_num(pos['tp1'], d)}</code> | 🥇 <b>TP2:</b> <code>{format_num(pos['tp2'], d)}</code> | 🚀 <b>TP3:</b> <code>{format_num(pos['tp3'], d)}</code>\n\n"
+                f"{res.get('message', '')}"
+            )
+            target_chat = chat_id or TELEGRAM_CHAT_ID
+            if tg_send(msg, target_chat):
+                _inc_stat("guard_alerts_sent", 1)
+
+            if action in ("STOP_HIT", "TP3_REACHED"):
+                record_trade_outcome(
+                    pos["signal_id"],
+                    pos["resolved"],
+                    side,
+                    pos.get("filter_path") or "CRYPTO_ALPHA",
+                    r_val,
+                    action,
+                )
+                db_query("DELETE FROM tracked_positions WHERE signal_id = ?", (pos["signal_id"],))
+            else:
+                db_query(
+                    "UPDATE tracked_positions SET stop_loss = ?, last_action = ?, r_result = ?, updated_ts = ? WHERE signal_id = ?",
+                    (new_sl, action, r_val, time.time(), pos["signal_id"]),
+                )
+            _invalidate_positions_cache()
+            time.sleep(0.1)
+        except Exception as exc:
+            logger.debug("Monitor position error for %s: %s", pos.get("resolved"), exc)
+
+
+def _format_reasons_block(reasons):
+    if not reasons:
+        return "• لا توجد إشارات قوية مكتملة بعد"
+    return "\n".join(f"• {r}" for r in reasons[:6])
+
+
+def analyze_symbol(
+    symbol_raw,
+    chat_id=None,
+    manual=False,
+    direction_counts=None,
+    btc_bullish=None,
+    send_wait_report=True,
+):
+    sym_label = str(symbol_raw or "").strip() or "UNKNOWN"
+    try:
+        if not manual and _is_excluded_crypto(symbol_raw):
+            return False, None
+
+        use_cache = not manual
+        resolved, h4, asset_type = fetch_ohlcv(symbol_raw, "4h", 220, use_cache=use_cache)
+        if not resolved or not h4 or len(h4) < 6:
+            if manual and send_wait_report:
+                tg_send(
+                    f"❌ الأصل <code>{sym_label}</code> غير متوفر حالياً على BingX Futures أو بياناته غير كافية.",
+                    chat_id,
+                )
+            return False, None
+
+        daily = _safe_secondary_tf(symbol_raw, "1d", 100, use_cache)
+        h1 = _safe_secondary_tf(symbol_raw, "1h", 150, use_cache)
+        m15 = _safe_secondary_tf(symbol_raw, "15m", 120, use_cache)
+        m5 = _safe_secondary_tf(symbol_raw, "5m", 100, use_cache)
+
+        funding = fetch_funding_only(resolved)
+        if not manual and funding is not None and funding > MAX_FUNDING_RATE_8H:
+            return False, None
+
+        oi_chg = fetch_oi_change_if_available(resolved) if manual else None
+        ob_data = fetch_order_book_if_available(resolved) if manual else None
+
+        sym_open_count = _count_symbol_positions(resolved)
+
+        if btc_bullish is None:
+            try:
+                btc_bullish = get_btc_bullish_status(force=not manual)
+            except Exception:
+                btc_bullish = True
+
+        btc_closes = None
+        try:
+            btc_closes = get_btc_closes(force=not manual)
+        except Exception:
+            btc_closes = None
+
+        _inc_stat("scanned_pairs", 1)
+        direction, closed_price, signal = engine.analyze_multi_timeframe(
+            ohlcv_daily=daily,
+            ohlcv_4h=h4,
+            ohlcv_1h=h1,
+            ohlcv_15m=m15,
+            ohlcv_5m=m5,
+            asset_type=asset_type,
+            btc_bullish=btc_bullish,
+            btc_closes=btc_closes,
+            funding_rate=funding,
+            oi_change_pct=oi_chg,
+            order_book=ob_data,
+        )
+
+        live_price = fetch_live_price(resolved, fallback_price=closed_price)
+        display_price = live_price if live_price > 0 else closed_price
+
+        details = (signal or {}).get("details") or {}
+        try:
+            sig_score = int((signal or {}).get("score") or 0)
+        except Exception:
+            sig_score = 0
+
+        if direction in ("LONG", "SHORT") and _passes_strategy_filters(
+            
