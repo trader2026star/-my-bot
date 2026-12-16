@@ -6,54 +6,50 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("MtfProEngine")
+logger = logging.getLogger("TopDownMtfEngine")
 
 
 class StrategyEngine:
     """
-    MTF PRO Swing — Crypto Futures, LONG + SHORT, signal-only.
-
-    Decision flow:
-      1D = primary market bias
-      4H = setup, liquidity sweep, displacement, OB/FVG context
-      1H = structure confirmation (BOS / CHoCH)
-      15M = entry trigger and anti-chase filter
-
-    The engine never places orders. Signals are returned to main.py.
+    Top-Down Multi-Timeframe Engine (D1 -> H4 -> H1 -> M15 -> M5)
+    for crypto perpetual futures (LONG + SHORT), signal-only.
     """
 
     def __init__(
         self,
         capital: float = 10000.0,
         risk_per_trade: float = 0.015,
-        min_score: int = 70,
-        max_stop_pct: float = 5.5,
-        auto_min_score: int = 70,
+        min_score: int = 68,
+        max_stop_pct: float = 6.0,
+        auto_min_score: int = 68,
         max_auto_risk_pct: float = 2.0,
         allow_counter_trend: bool = False,
-        min_adx: float = 18.0,
-        min_rvol: float = 1.25,
+        min_adx: float = 16.0,
+        min_rvol: float = 1.15,
     ) -> None:
         self.capital = max(float(capital or 10000.0), 100.0)
         risk = float(risk_per_trade if risk_per_trade is not None else 0.015)
         if risk > 1:
             risk /= 100.0
         self.default_risk_pct = min(max(risk, 0.001), 0.02)
+
         cap = float(max_auto_risk_pct or 2.0)
         if cap > 1:
             cap /= 100.0
         self.max_risk_cap_pct = min(max(cap, 0.001), 0.02)
         self.risk_per_trade = self.default_risk_pct
-        self.min_score = min(max(int(min_score or 70), 55), 95)
-        self.auto_min_score = min(max(int(auto_min_score or 70), 55), 95)
-        self.max_stop_pct = min(max(float(max_stop_pct or 5.5), 0.3), 12.0)
+
+        self.min_score = min(max(int(min_score or 68), 50), 95)
+        self.auto_min_score = min(max(int(auto_min_score or 68), 50), 95)
+        self.max_stop_pct = min(max(float(max_stop_pct or 6.0), 0.3), 15.0)
         self.allow_counter_trend = bool(allow_counter_trend)
-        self.min_adx = max(float(min_adx or 18.0), 0.0)
-        self.min_rvol = max(float(min_rvol or 1.25), 0.5)
-        self.min_funding_rate = -0.0012
-        self.max_funding_rate = 0.0012
+        self.min_adx = max(float(min_adx or 16.0), 0.0)
+        self.min_rvol = max(float(min_rvol or 1.15), 0.5)
+
+        self.min_funding_rate = -0.0015
+        self.max_funding_rate = 0.0015
         self.min_volume_24h_usd = 5_000_000.0
-        self.min_tp2_rr = 2.0
+        self.min_tp2_rr = 1.8
         self.fee_rate = 0.0006
         self.slippage_rate = 0.0005
         self.funding_buffer_rate = 0.0004
@@ -61,7 +57,7 @@ class StrategyEngine:
         self.oi_status = "UNAVAILABLE (No verified live Open Interest feed configured)"
 
     # ------------------------------------------------------------------
-    # Data preparation and indicators
+    # Data preparation & indicators
     # ------------------------------------------------------------------
     def prepare_dataframe(self, bars: Optional[List[Any]]) -> pd.DataFrame:
         cols = ["ts", "open", "high", "low", "close", "volume"]
@@ -103,7 +99,9 @@ class StrategyEngine:
             return pd.Series(dtype=float)
         high, low, close = (df[x].astype(float) for x in ("high", "low", "close"))
         prev = close.shift(1).fillna(df["open"].astype(float))
-        tr = pd.concat([(high - low).abs(), (high - prev).abs(), (low - prev).abs()], axis=1).max(axis=1)
+        tr = pd.concat(
+            [(high - low).abs(), (high - prev).abs(), (low - prev).abs()], axis=1
+        ).max(axis=1)
         return tr.ewm(alpha=1 / max(int(period or 14), 1), adjust=False, min_periods=1).mean()
 
     def _calculate_adx(self, df: pd.DataFrame, period: int = 14) -> float:
@@ -125,427 +123,383 @@ class StrategyEngine:
             logger.exception("ADX calculation failed")
             return 0.0
 
-    def _tf_bias(self, df: Optional[pd.DataFrame]) -> str:
-        if df is None or len(df) < 20:
-            return "NEUTRAL"
-        c = df["close"].astype(float)
-        e20 = float(self.calculate_ema(c, 20).iloc[-1])
-        e50 = float(self.calculate_ema(c, min(50, len(c))).iloc[-1])
+    # ------------------------------------------------------------------
+    # Step 1 (D1): Primary Trend
+    # ------------------------------------------------------------------
+    def _d1_trend(self, df_d1: Optional[pd.DataFrame]) -> Dict[str, Any]:
+        if df_d1 is None or len(df_d1) < 15:
+            return {"bias": "NEUTRAL", "strong": False, "label": "D1:NEUTRAL"}
+        c = df_d1["close"].astype(float)
+        ema20 = float(self.calculate_ema(c, 20).iloc[-1])
+        ema50 = float(self.calculate_ema(c, min(50, len(c))).iloc[-1])
         px = float(c.iloc[-1])
-        if px > e20 > e50:
-            return "BULLISH"
-        if px < e20 < e50:
-            return "BEARISH"
-        return "NEUTRAL"
 
-    def _trend_4h_bias(self, df_4h: pd.DataFrame) -> Dict[str, Any]:
-        c = df_4h["close"].astype(float)
-        e20 = float(self.calculate_ema(c, 20).iloc[-1])
-        e50 = float(self.calculate_ema(c, min(50, len(c))).iloc[-1])
-        e200 = float(self.calculate_ema(c, min(200, len(c))).iloc[-1])
-        px = float(c.iloc[-1])
-        bull = e20 > e50 > e200 and px > e20
-        bear = e20 < e50 < e200 and px < e20
-        bias = "BULLISH" if bull else "BEARISH" if bear else self._tf_bias(df_4h)
-        return {
-            "bias": bias,
-            "strong_bull": bull,
-            "strong_bear": bear,
-            "ema20": e20,
-            "ema50": e50,
-            "ema200": e200,
-        }
-
-    def _mtf_alignment_summary(self, df_daily, df_4h, df_1h, df_15m=None) -> Dict[str, Any]:
-        d, h4, h1, m15 = map(self._tf_bias, (df_daily, df_4h, df_1h, df_15m))
-        bull = sum(x == "BULLISH" for x in (d, h4, h1))
-        bear = sum(x == "BEARISH" for x in (d, h4, h1))
-        return {
-            "d1_bias": d,
-            "h4_bias": h4,
-            "h1_bias": h1,
-            "m15_bias": m15,
-            "bull_count": bull,
-            "bear_count": bear,
-            "summary": f"1D:{d} | 4H:{h4} | 1H:{h1} | 15M:{m15}",
-        }
-
-    def _momentum_metrics(self, df: pd.DataFrame) -> Dict[str, Any]:
-        c, o = df["close"].astype(float), df["open"].astype(float)
-        n = len(c)
-        e8, e13, e21 = (float(self.calculate_ema(c, p).iloc[-1]) for p in (8, 13, 21))
-        px = float(c.iloc[-1])
-        base = float(c.iloc[max(0, n - 5)])
-        ret = (px / base - 1) * 100 if base else 0.0
-        recent = min(4, n)
-        bull_c = sum(c.iloc[i] > o.iloc[i] for i in range(n - recent, n))
-        bear_c = sum(c.iloc[i] < o.iloc[i] for i in range(n - recent, n))
-        return {
-            "ema8": e8,
-            "ema13": e13,
-            "ema21": e21,
-            "above_ema21": px > e21,
-            "below_ema21": px < e21,
-            "ema_stack_bull": px > e8 > e13 > e21,
-            "ema_stack_bear": px < e8 < e13 < e21,
-            "ret_pct": round(ret, 2),
-            "bull_momentum": ret > 0.25 and px > e21 and bull_c >= 2,
-            "bear_momentum": ret < -0.25 and px < e21 and bear_c >= 2,
-        }
+        if px > ema20 and ema20 >= ema50 * 0.995:
+            return {"bias": "BULLISH", "strong": px > ema20 > ema50, "label": "D1:BULLISH"}
+        if px < ema20 and ema20 <= ema50 * 1.005:
+            return {"bias": "BEARISH", "strong": px < ema20 < ema50, "label": "D1:BEARISH"}
+        return {"bias": "NEUTRAL", "strong": False, "label": "D1:NEUTRAL"}
 
     # ------------------------------------------------------------------
-    # Market structure, liquidity and zones
+    # Step 2 (H4): Key Levels, Zones & Liquidity
     # ------------------------------------------------------------------
-    def _detect_smc_concepts(self, df: pd.DataFrame) -> Dict[str, Any]:
-        n = len(df)
-        o, h, l, c, v = [df[x].astype(float).to_numpy() for x in ("open", "high", "low", "close", "volume")]
+    def _h4_levels_and_zones(self, df_h4: pd.DataFrame) -> Dict[str, Any]:
+        n = len(df_h4)
+        o, h, l, c, v = [
+            df_h4[x].astype(float).to_numpy() for x in ("open", "high", "low", "close", "volume")
+        ]
         last = n - 1
-        ref_h = float(np.max(h[max(0, n - 22):last - 1])) if n > 5 else float(h[-2])
-        ref_l = float(np.min(l[max(0, n - 22):last - 1])) if n > 5 else float(l[-2])
+        ref_h = float(np.max(h[max(0, n - 24):last - 1])) if n > 5 else float(h[-2])
+        ref_l = float(np.min(l[max(0, n - 24):last - 1])) if n > 5 else float(l[-2])
+        recent_h = float(np.max(h[max(0, n - 12):]))
+        recent_l = float(np.min(l[max(0, n - 12):]))
+
         avg_v = float(np.mean(v[max(0, n - 21):last])) if last > 0 else 0.0
         rvol = float(v[-1] / avg_v) if avg_v > 0 else 0.0
 
         bull_sweep = bool(l[-1] < ref_l and c[-1] > ref_l and c[-1] > o[-1])
         bear_sweep = bool(h[-1] > ref_h and c[-1] < ref_h and c[-1] < o[-1])
-        rng = max(h[-1] - l[-1], 1e-12)
-        lower_wick = min(o[-1], c[-1]) - l[-1]
-        upper_wick = h[-1] - max(o[-1], c[-1])
-        bull_rejection = bool(lower_wick / rng >= 0.38 and c[-1] > o[-1])
-        bear_rejection = bool(upper_wick / rng >= 0.38 and c[-1] < o[-1])
 
-        prior_h = float(np.max(h[max(0, n - 8):last]))
-        prior_l = float(np.min(l[max(0, n - 8):last]))
-        bull_mss = bool(c[-1] > prior_h)
-        bear_mss = bool(c[-1] < prior_l)
+        rng = max(h[-1] - l[-1], 1e-12)
+        bull_rej = bool(((min(o[-1], c[-1]) - l[-1]) / rng) >= 0.35 and c[-1] > o[-1])
+        bear_rej = bool(((h[-1] - max(o[-1], c[-1])) / rng) >= 0.35 and c[-1] < o[-1])
 
         bull_fvg = bear_fvg = bull_ob = bear_ob = None
-        for i in range(max(2, n - 12), n):
-            if l[i] > h[i - 2]:
-                lo, hi = float(h[i - 2]), float(l[i])
-                if c[-1] >= lo:
-                    bull_fvg = (lo, hi)
-            if h[i] < l[i - 2]:
-                lo, hi = float(h[i]), float(l[i - 2])
-                if c[-1] <= hi:
-                    bear_fvg = (lo, hi)
-        for i in range(max(0, n - 8), n - 1):
+        for i in range(max(2, n - 14), n):
+            if l[i] > h[i - 2] and c[-1] >= h[i - 2]:
+                bull_fvg = (float(h[i - 2]), float(l[i]))
+            if h[i] < l[i - 2] and c[-1] <= l[i - 2]:
+                bear_fvg = (float(h[i]), float(l[i - 2]))
+
+        for i in range(max(0, n - 10), n - 1):
             body_next = abs(c[i + 1] - o[i + 1])
-            if c[i] < o[i] and c[i + 1] > h[i] and body_next >= 0.65 * max(rng, 1e-12):
+            if c[i] < o[i] and c[i + 1] > h[i] and body_next >= 0.6 * max(rng, 1e-12):
                 bull_ob = (float(l[i]), float(h[i]))
-            if c[i] > o[i] and c[i + 1] < l[i] and body_next >= 0.65 * max(rng, 1e-12):
+            if c[i] > o[i] and c[i + 1] < l[i] and body_next >= 0.6 * max(rng, 1e-12):
                 bear_ob = (float(l[i]), float(h[i]))
 
-        return {
-            "rvol": round(rvol, 2),
-            "ref_high": ref_h,
-            "ref_low": ref_l,
-            "recent_high": float(np.max(h[max(0, n - 12):])),
-            "recent_low": float(np.min(l[max(0, n - 12):])),
-            "bull_sweep": bull_sweep,
-            "bear_sweep": bear_sweep,
-            "bull_rejection": bull_rejection,
-            "bear_rejection": bear_rejection,
-            "bull_mss": bull_mss,
-            "bear_mss": bear_mss,
-            "bull_fvg": bull_fvg,
-            "bear_fvg": bear_fvg,
-            "bull_ob": bull_ob,
-            "bear_ob": bear_ob,
-            "eqh_found": False,
-            "eql_found": False,
-        }
-
-    def _volume_profile_poc(self, df: pd.DataFrame, bins: int = 24) -> Dict[str, Any]:
-        sub = df.iloc[-min(60, len(df)):]
+        sub = df_h4.iloc[-min(60, n):]
         lo, hi = float(sub.low.min()), float(sub.high.max())
         px = float(sub.close.iloc[-1])
         vols = sub.volume.to_numpy(dtype=float)
         closes = sub.close.to_numpy(dtype=float)
-        if hi <= lo or float(vols.sum()) <= 0:
-            return {
-                "poc_price": px,
-                "near_poc_bull": False,
-                "near_poc_bear": False,
-                "trend_support": lo,
-                "trend_resistance": hi,
-                "near_trend_bull": False,
-                "near_trend_bear": False,
-            }
-        edges = np.linspace(lo, hi, max(int(bins), 8) + 1)
-        hist, _ = np.histogram(closes, bins=edges, weights=vols)
-        k = int(np.argmax(hist))
-        poc = float((edges[k] + edges[k + 1]) / 2)
+        poc = px
+        if hi > lo and float(vols.sum()) > 0:
+            edges = np.linspace(lo, hi, 25)
+            hist, _ = np.histogram(closes, bins=edges, weights=vols)
+            k = int(np.argmax(hist))
+            poc = float((edges[k] + edges[k + 1]) / 2)
+
         atr = float(self._calculate_atr(sub).iloc[-1])
-        tol = max(atr * 0.45, px * 0.002)
-        support = float(sub.low.iloc[-12:].min())
-        resistance = float(sub.high.iloc[-12:].max())
+        tol = max(atr * 0.5, px * 0.0025)
+        near_key_bull = (
+            abs(px - recent_l) <= tol
+            or abs(px - ref_l) <= tol
+            or (abs(px - poc) <= tol and px >= poc)
+            or (bull_ob is not None and bull_ob[0] * 0.995 <= px <= bull_ob[1] * 1.01)
+            or (bull_fvg is not None and bull_fvg[0] * 0.995 <= px <= bull_fvg[1] * 1.01)
+        )
+        near_key_bear = (
+            abs(px - recent_h) <= tol
+            or abs(px - ref_h) <= tol
+            or (abs(px - poc) <= tol and px <= poc)
+            or (bear_ob is not None and bear_ob[0] * 0.99 <= px <= bear_ob[1] * 1.005)
+            or (bear_fvg is not None and bear_fvg[0] * 0.99 <= px <= bear_fvg[1] * 1.005)
+        )
+
+        e20 = float(self.calculate_ema(df_h4.close.astype(float), 20).iloc[-1])
+        e50 = float(self.calculate_ema(df_h4.close.astype(float), min(50, n)).iloc[-1])
+        h4_bias = (
+            "BULLISH"
+            if (px > e20 and e20 >= e50 * 0.995)
+            else ("BEARISH" if (px < e20 and e20 <= e50 * 1.005) else "NEUTRAL")
+        )
+
         return {
+            "h4_bias": h4_bias,
+            "rvol": round(rvol, 2),
+            "ref_high": ref_h,
+            "ref_low": ref_l,
+            "recent_high": recent_h,
+            "recent_low": recent_l,
             "poc_price": poc,
-            "near_poc_bull": abs(px - poc) <= tol and px >= poc,
-            "near_poc_bear": abs(px - poc) <= tol and px <= poc,
-            "trend_support": support,
-            "trend_resistance": resistance,
-            "near_trend_bull": abs(px - support) <= tol,
-            "near_trend_bear": abs(px - resistance) <= tol,
+            "bull_sweep": bull_sweep,
+            "bear_sweep": bear_sweep,
+            "bull_rej": bull_rej,
+            "bear_rej": bear_rej,
+            "bull_ob": bull_ob,
+            "bear_ob": bear_ob,
+            "bull_fvg": bull_fvg,
+            "bear_fvg": bear_fvg,
+            "near_key_bull": bool(near_key_bull),
+            "near_key_bear": bool(near_key_bear),
         }
 
-    def _detect_mtf_setup_type(self, is_long, mtf, smc, mom, vp) -> str:
-        if is_long:
-            if smc.get("bull_sweep") and (smc.get("bull_mss") or mom.get("bull_momentum")):
-                return "LIQUIDITY_SWEEP_REVERSAL"
-            if smc.get("bull_ob") or smc.get("bull_fvg"):
-                return "PULLBACK_TREND"
-            if smc.get("bull_mss"):
-                return "BREAKOUT_CONTINUATION"
-        else:
-            if smc.get("bear_sweep") and (smc.get("bear_mss") or mom.get("bear_momentum")):
-                return "LIQUIDITY_SWEEP_REVERSAL"
-            if smc.get("bear_ob") or smc.get("bear_fvg"):
-                return "PULLBACK_TREND"
-            if smc.get("bear_mss"):
-                return "BREAKOUT_CONTINUATION"
-        return "MTF_ALIGNMENT"
+    # ------------------------------------------------------------------
+    # Step 3 (H1): Find Setup
+    # ------------------------------------------------------------------
+    def _h1_setup(self, df_h1: Optional[pd.DataFrame]) -> Dict[str, Any]:
+        if df_h1 is None or len(df_h1) < 12:
+            return {"bias": "NEUTRAL", "bull_setup": False, "bear_setup": False}
+        o, h, l, c = [df_h1[x].astype(float).to_numpy() for x in ("open", "high", "low", "close")]
+        e20 = float(self.calculate_ema(df_h1.close.astype(float), 20).iloc[-1])
+        px = float(c[-1])
+        ref_hi = float(np.max(h[-8:-1]))
+        ref_lo = float(np.min(l[-8:-1]))
+        bos_bull = bool(c[-1] > ref_hi and c[-1] > o[-1])
+        bos_bear = bool(c[-1] < ref_lo and c[-1] < o[-1])
+        pull_bull = bool(px >= e20 * 0.995 and c[-1] > o[-1] and l[-1] <= e20 * 1.005)
+        pull_bear = bool(px <= e20 * 1.005 and c[-1] < o[-1] and h[-1] >= e20 * 0.995)
 
-    def _classify_regime(self, bias_4h, mtf, adx, atr_pct, tf_label="1h") -> str:
-        b = bias_4h.get("bias", "NEUTRAL")
-        tag = f"MTF {max(mtf.get('bull_count', 0), mtf.get('bear_count', 0))}/3"
-        if atr_pct >= 3.8:
-            return f"High Volatility ({atr_pct:.2f}% ATR | {tf_label.upper()} ADX {adx:.1f} | {tag})"
-        if b == "BULLISH":
-            return f"{'Strong ' if bias_4h.get('strong_bull') else ''}4H Bullish ({tf_label.upper()} ADX {adx:.1f} | {tag})"
-        if b == "BEARISH":
-            return f"{'Strong ' if bias_4h.get('strong_bear') else ''}4H Bearish ({tf_label.upper()} ADX {adx:.1f} | {tag})"
-        return f"4H Range / Liquidity ({tf_label.upper()} ADX {adx:.1f} | {tag})"
+        bias = "BULLISH" if px > e20 else ("BEARISH" if px < e20 else "NEUTRAL")
+        return {
+            "bias": bias,
+            "bull_setup": bool(bos_bull or pull_bull),
+            "bear_setup": bool(bos_bear or pull_bear),
+            "bos_bull": bos_bull,
+            "bos_bear": bos_bear,
+        }
 
-    def _tf_hours_per_candle(self, tf_label: str) -> float:
-        return {"15m": 0.25, "1h": 1.0, "4h": 4.0, "1d": 24.0}.get(str(tf_label).lower(), 1.0)
+    # ------------------------------------------------------------------
+    # Step 4 (M15): Refine Entry
+    # ------------------------------------------------------------------
+    def _m15_refine(self, df_m15: Optional[pd.DataFrame], atr_ref: float) -> Dict[str, Any]:
+        if df_m15 is None or len(df_m15) < 10:
+            return {"bias": "NEUTRAL", "bull_ready": False, "bear_ready": False, "entry_ref": 0.0}
+        h, l, c, o = [df_m15[x].astype(float).to_numpy() for x in ("high", "low", "close", "open")]
+        px = float(c[-1])
+        e21 = float(self.calculate_ema(df_m15.close.astype(float), 21).iloc[-1])
+        rh = float(np.max(h[-6:-1]))
+        rl = float(np.min(l[-6:-1]))
+        bull_ready = bool(px >= e21 * 0.995 and (c[-1] > o[-1] or c[-1] >= rh * 0.998))
+        bear_ready = bool(px <= e21 * 1.005 and (c[-1] < o[-1] or c[-1] <= rl * 1.002))
+        bias = "BULLISH" if px > e21 else ("BEARISH" if px < e21 else "NEUTRAL")
+        return {
+            "bias": bias,
+            "bull_ready": bull_ready,
+            "bear_ready": bear_ready,
+            "entry_ref": px,
+            "atr_ref": max(float(atr_ref or 0.0), px * 0.001),
+        }
 
-    def _signal_label(self, direction, score, aligned_count, setup_type="") -> str:
-        tag = {
-            "PULLBACK_TREND": " [تصحيح ترند]",
-            "LIQUIDITY_SWEEP_REVERSAL": " [سحب سيولة]",
-            "BREAKOUT_CONTINUATION": " [كسر هيكل]",
-        }.get(setup_type, "")
+    # ------------------------------------------------------------------
+    # Step 5 (M5): Execute Trade Trigger
+    # ------------------------------------------------------------------
+    def _m5_execute_trigger(self, df_m5: Optional[pd.DataFrame], fallback_price: float) -> Dict[str, Any]:
+        if df_m5 is None or len(df_m5) < 6:
+            return {"bull_trigger": False, "bear_trigger": False, "exec_price": float(fallback_price or 0.0)}
+        h, l, c, o = [df_m5[x].astype(float).to_numpy() for x in ("high", "low", "close", "open")]
+        px = float(c[-1])
+        rh = float(np.max(h[-5:-1]))
+        rl = float(np.min(l[-5:-1]))
+        bull_trig = bool(c[-1] > o[-1] and (c[-1] >= rh * 0.999 or c[-1] > c[-2]))
+        bear_trig = bool(c[-1] < o[-1] and (c[-1] <= rl * 1.001 or c[-1] < c[-2]))
+        return {
+            "bull_trigger": bull_trig,
+            "bear_trigger": bear_trig,
+            "exec_price": px,
+        }
+
+    def _classify_regime(self, d1_info, h4_info, adx, atr_pct) -> str:
+        b4 = h4_info.get("h4_bias", "NEUTRAL")
+        bd1 = d1_info.get("bias", "NEUTRAL")
+        if atr_pct >= 4.0:
+            return f"High Volatility ({atr_pct:.2f}% ATR | 4H ADX {adx:.1f} | {bd1}/{b4})"
+        if b4 == "BULLISH":
+            return f"Top-Down Bullish ({bd1} -> {b4} | 4H ADX {adx:.1f})"
+        if b4 == "BEARISH":
+            return f"Top-Down Bearish ({bd1} -> {b4} | 4H ADX {adx:.1f})"
+        return f"Range / Key Levels ({bd1} -> {b4} | 4H ADX {adx:.1f})"
+
+    def _signal_label(self, direction, score, setup_tag="") -> str:
+        suffix = f" [{setup_tag}]" if setup_tag else ""
         if direction == "LONG":
-            return ("MTF PRO شراء قوي 🚀" if score >= 88 and aligned_count >= 2 else "MTF PRO شراء 🟢") + tag
+            return ("TOP-DOWN شراء قوي 🚀" if score >= 85 else "TOP-DOWN شراء 🟢") + suffix
         if direction == "SHORT":
-            return ("MTF PRO بيع قوي 🔻" if score >= 88 and aligned_count >= 2 else "MTF PRO بيع 🔴") + tag
-        return "انتظار - عدم اكتمال الشروط"
+            return ("TOP-DOWN بيع قوي 🔻" if score >= 85 else "TOP-DOWN بيع 🔴") + suffix
+        return "انتظار - عدم اكتمال التسلسل"
 
-    # ------------------------------------------------------------------
-    # Candidate construction
-    # ------------------------------------------------------------------
     def _evaluate_direction(
         self,
-        direction,
-        live_price,
-        atr_tf,
-        adx,
-        tf_label,
-        smc,
-        mom,
-        vp,
-        mtf,
-        bias_4h,
-        funding_rate=None,
-        volume_24h_usd=None,
-        df_1h=None,
-        df_15m=None,
-        df_4h=None,
+        direction: str,
+        live_price: float,
+        atr_h4: float,
+        adx: float,
+        d1_info: Dict[str, Any],
+        h4_info: Dict[str, Any],
+        h1_info: Dict[str, Any],
+        m15_info: Dict[str, Any],
+        m5_info: Dict[str, Any],
+        df_m15: pd.DataFrame,
+        funding_rate: Optional[float] = None,
+        volume_24h_usd: Optional[float] = None,
     ) -> Dict[str, Any]:
-        long = direction == "LONG"
-        px = max(float(live_price or 0), 1e-12)
-        atr = max(float(atr_tf or 0), px * 0.001)
-        d1, h4, h1, m15 = (mtf.get(k, "NEUTRAL") for k in ("d1_bias", "h4_bias", "h1_bias", "m15_bias"))
-        aligned = int(mtf.get("bull_count" if long else "bear_count", 0))
-        same = "BULLISH" if long else "BEARISH"
-        opposite = "BEARISH" if long else "BULLISH"
-        sweep = bool(smc.get("bull_sweep" if long else "bear_sweep"))
-        rejection = bool(smc.get("bull_rejection" if long else "bear_rejection"))
-        mss_4h = bool(smc.get("bull_mss" if long else "bear_mss"))
-        ob = smc.get("bull_ob" if long else "bear_ob")
-        fvg = smc.get("bull_fvg" if long else "bear_fvg")
-        momentum = bool(mom.get("bull_momentum" if long else "bear_momentum"))
-        stack = bool(mom.get("ema_stack_bull" if long else "ema_stack_bear"))
-        rvol = float(smc.get("rvol", 0))
+        is_long = direction == "LONG"
+        same = "BULLISH" if is_long else "BEARISH"
+        opposite = "BEARISH" if is_long else "BULLISH"
+
+        px = max(float(live_price or m5_info.get("exec_price") or 0.0), 1e-12)
+        atr = max(float(atr_h4 or 0.0), px * 0.001)
+
+        d1_bias = d1_info.get("bias", "NEUTRAL")
+        h4_bias = h4_info.get("h4_bias", "NEUTRAL")
+        h1_setup = bool(h1_info.get("bull_setup" if is_long else "bear_setup"))
+        m15_ready = bool(m15_info.get("bull_ready" if is_long else "bear_ready"))
+        m5_trig = bool(m5_info.get("bull_trigger" if is_long else "bear_trigger"))
+        near_level = bool(h4_info.get("near_key_bull" if is_long else "near_key_bear"))
+        sweep = bool(h4_info.get("bull_sweep" if is_long else "bear_sweep"))
+        rej = bool(h4_info.get("bull_rej" if is_long else "bear_rej"))
+        zone = (
+            h4_info.get("bull_ob" if is_long else "bear_ob")
+            or h4_info.get("bull_fvg" if is_long else "bear_fvg")
+        )
+        rvol = float(h4_info.get("rvol", 0.0))
+
         reasons, rejects, notes = [], [], []
         score = 0
 
-        if d1 == same:
-            score += 18
-            reasons.append("اتجاه 1D متوافق")
-        elif d1 == "NEUTRAL":
-            score += 10
-            reasons.append("اتجاه 1D محايد")
-        else:
-            notes.append("اتجاه 1D معاكس للصفقة")
-
-        if h4 == same:
-            score += 18
-            reasons.append("اتجاه 4H متوافق")
-        elif h4 == "NEUTRAL":
-            score += 10
-            reasons.append("4H محايد")
-        elif not self.allow_counter_trend:
-            rejects.append("اتجاه 4H معاكس — تم رفض الصفقة")
-        else:
-            score += 5
-            reasons.append("دخول عكس 4H بحجم مخفض")
-
-        structure_1h = False
-        if df_1h is not None and len(df_1h) >= 12:
-            h = df_1h.high.to_numpy(float)
-            l = df_1h.low.to_numpy(float)
-            c = df_1h.close.to_numpy(float)
-            ref_hi = float(np.max(h[-9:-1]))
-            ref_lo = float(np.min(l[-9:-1]))
-            structure_1h = c[-1] > ref_hi if long else c[-1] < ref_lo
-        if structure_1h:
-            score += 18
-            reasons.append("تأكيد كسر هيكل 1H")
-        else:
-            notes.append("لا يوجد BOS/CHoCH مؤكد على 1H")
-
-        if sweep:
-            score += 15
-            reasons.append("سحب سيولة وإغلاق استردادي على 4H")
-        elif mss_4h:
+        # 1. D1 Trend
+        if d1_bias == same:
+            score += 22
+            reasons.append("D1: اتجاه يومي متوافق (Find Trend)")
+        elif d1_bias == "NEUTRAL":
             score += 12
-            reasons.append("كسر هيكل 4H")
-        elif rejection:
-            score += 8
-            reasons.append("شمعة رفض عند مستوى")
+            reasons.append("D1: اتجاه يومي محايد")
         else:
-            notes.append("لا يوجد Sweep أو كسر هيكل واضح على 4H")
+            notes.append("D1: اتجاه يومي معاكس")
 
-        trigger_15m = False
-        if df_15m is not None and len(df_15m) >= 10:
-            h15, l15, c15, o15 = [df_15m[x].to_numpy(float) for x in ("high", "low", "close", "open")]
-            rh = float(np.max(h15[-7:-1]))
-            rl = float(np.min(l15[-7:-1]))
-            trigger_15m = (
-                (c15[-1] > o15[-1] and c15[-1] > c15[-2] and c15[-1] > rh * 0.999)
-                if long
-                else (c15[-1] < o15[-1] and c15[-1] < c15[-2] and c15[-1] < rl * 1.001)
-            )
-        if trigger_15m:
+        # 2. H4 Key Levels & Bias
+        if near_level or sweep or zone is not None:
+            score += 20
+            reasons.append("H4: مستوى محوري/منطقة قوية محددة (Key Levels)")
+        elif rej:
             score += 12
-            reasons.append("تأكيد توقيت الدخول على 15M")
+            reasons.append("H4: شمعة رفض قرب مستوى")
         else:
-            notes.append("لا يوجد Trigger دخول مكتمل على 15M")
+            notes.append("H4: السعر بعيد عن مستوى محوري واضح")
 
-        if momentum or stack:
+        if h4_bias == same:
             score += 8
-            reasons.append("الزخم والمتوسطات يدعمان الاتجاه")
-        else:
-            notes.append("الزخم غير مؤكد")
+            reasons.append("H4: ترند 4H داعم")
+        elif h4_bias == opposite and not self.allow_counter_trend:
+            rejects.append("H4: الاتجاه العام 4H معاكس للصفقة")
+        elif h4_bias == opposite:
+            notes.append("H4: دخول عكس ترند 4H")
 
-        if adx >= self.min_adx:
-            score += 5
-            reasons.append(f"ADX داعم ({adx:.1f})")
+        # 3. H1 Setup
+        if h1_setup:
+            score += 18
+            reasons.append("H1: إعداد مكتمل على الساعة (Find Setup)")
         else:
-            notes.append(f"ADX ضعيف ({adx:.1f})")
+            notes.append("H1: إعداد الساعة لم يكتمل بالكامل")
 
+        # 4. M15 Refine Entry
+        if m15_ready:
+            score += 14
+            reasons.append("M15: تدقيق دخول جاهز (Refine Entry)")
+        else:
+            notes.append("M15: تدقيق الدخول يحتاج تأكيد أدق")
+
+        # 5. M5 Execution Trigger
+        if m5_trig:
+            score += 14
+            reasons.append("M5: تفعيل شمعة التنفيذ جاهز (Execute)")
+        else:
+            notes.append("M5: لا يوجد تفعيل حاسم على 5M بعد")
+
+        # Supporting metrics
         if rvol >= self.min_rvol:
-            score += 6
-            reasons.append(f"حجم نسبي داعم ({rvol:.2f}x)")
+            score += 4
+            reasons.append(f"سيولة حجمية داعمة ({rvol:.2f}x)")
+        if adx >= self.min_adx:
+            score += 4
+            reasons.append(f"قوة اتجاه ADX ({adx:.1f})")
+
+        # Entry zone & structural SL/TP
+        entry_ref = float(m15_info.get("entry_ref") or px)
+        if abs(entry_ref - px) / max(px, 1e-12) * 100 > 1.5:
+            rejects.append("السعر تحرك بعيداً عن مستوى التدقيق")
+
+        if zone is not None:
+            zlo, zhi = sorted((float(zone[0]), float(zone[1])))
+            entry_low, entry_high = max(zlo, 1e-12), max(zhi, zlo * 1.0001)
         else:
-            notes.append(f"RVOL أقل من المطلوب ({rvol:.2f}x)")
+            band = max(atr * 0.12, px * 0.0015)
+            entry_low = max(entry_ref - band, 1e-12)
+            entry_high = max(entry_ref + band, entry_low * 1.0001)
 
-        zone = ob or fvg
-        has_zone = zone is not None
-        if has_zone:
-            score += 6
-            reasons.append("وجود منطقة OB/FVG")
-        if vp.get("near_poc_bull" if long else "near_poc_bear") or vp.get(
-            "near_trend_bull" if long else "near_trend_bear"
-        ):
-            score += 6
-            reasons.append("توافق مع PoC أو مستوى دعم/مقاومة")
+        entry = (entry_low + entry_high) / 2.0
 
-        entry_ref = float(df_15m.close.iloc[-1]) if df_15m is not None and len(df_15m) else px
-        if abs(entry_ref - px) / max(px, 1e-12) * 100 > 1.2:
-            rejects.append("السعر تحرك بعيداً عن سعر التفعيل")
-        if abs(float(mom.get("ret_pct", 0))) > 8.0:
-            rejects.append("اندفاع سعري متأخر — ممنوع مطاردة الحركة")
+        if is_long:
+            anchors = [float(h4_info.get("recent_low", entry_low))]
+            if df_m15 is not None and len(df_m15) >= 8:
+                anchors.append(float(df_m15.low.iloc[-8:].min()))
+            sl = min(anchors) - 0.25 * atr
+            if sl >= entry:
+                sl = entry - 0.8 * atr
+            risk_dist = max(entry - sl, entry * 0.0015)
+            tp1, tp2, tp3 = entry + risk_dist, entry + 2.0 * risk_dist, entry + 3.0 * risk_dist
+        else:
+            anchors = [float(h4_info.get("recent_high", entry_high))]
+            if df_m15 is not None and len(df_m15) >= 8:
+                anchors.append(float(df_m15.high.iloc[-8:].max()))
+            sl = max(anchors) + 0.25 * atr
+            if sl <= entry:
+                sl = entry + 0.8 * atr
+            risk_dist = max(sl - entry, entry * 0.0015)
+            tp1, tp2, tp3 = entry - risk_dist, entry - 2.0 * risk_dist, entry - 3.0 * risk_dist
+
+        risk_pct = (risk_dist / max(entry, 1e-12)) * 100.0
+        rr2 = abs(tp2 - entry) / max(risk_dist, 1e-12)
+        rr3 = abs(tp3 - entry) / max(risk_dist, 1e-12)
+
+        if risk_pct > self.max_stop_pct:
+            rejects.append(f"الوقف البنيوي واسع ({risk_pct:.2f}% > {self.max_stop_pct:.2f}%)")
+        if rr2 < self.min_tp2_rr:
+            rejects.append("العائد إلى المخاطرة أقل من المطلوب")
 
         if volume_24h_usd is not None and float(volume_24h_usd) < self.min_volume_24h_usd:
             rejects.append("سيولة 24 ساعة أقل من الحد الأدنى")
         if funding_rate is not None:
             fr = float(funding_rate)
-            if long and fr > self.max_funding_rate:
+            if is_long and fr > self.max_funding_rate:
                 rejects.append("Funding مرتفع ضد صفقة LONG")
-            if not long and fr < self.min_funding_rate:
+            if not is_long and fr < self.min_funding_rate:
                 rejects.append("Funding سلبي بشدة ضد صفقة SHORT")
-
-        if zone:
-            zlo, zhi = sorted((float(zone[0]), float(zone[1])))
-            entry_low, entry_high = max(zlo, 1e-12), max(zhi, zlo * 1.0001)
-        else:
-            entry_low, entry_high = entry_ref - 0.15 * atr, entry_ref + 0.15 * atr
-            entry_low = max(entry_low, 1e-12)
-        entry = (entry_low + entry_high) / 2
-
-        if long:
-            anchors = [float(smc.get("recent_low", entry_low))]
-            if zone:
-                anchors.append(float(zone[0]))
-            if df_15m is not None and len(df_15m) >= 8:
-                anchors.append(float(df_15m.low.iloc[-8:].min()))
-            sl = min(anchors) - 0.25 * atr
-            if sl >= entry:
-                sl = entry - 0.8 * atr
-            risk_dist = entry - sl
-            tp1, tp2, tp3 = entry + risk_dist, entry + 2 * risk_dist, entry + 3 * risk_dist
-        else:
-            anchors = [float(smc.get("recent_high", entry_high))]
-            if zone:
-                anchors.append(float(zone[1]))
-            if df_15m is not None and len(df_15m) >= 8:
-                anchors.append(float(df_15m.high.iloc[-8:].max()))
-            sl = max(anchors) + 0.25 * atr
-            if sl <= entry:
-                sl = entry + 0.8 * atr
-            risk_dist = sl - entry
-            tp1, tp2, tp3 = entry - risk_dist, entry - 2 * risk_dist, entry - 3 * risk_dist
-
-        risk_pct = risk_dist / max(entry, 1e-12) * 100
-        rr2 = abs(tp2 - entry) / max(risk_dist, 1e-12)
-        rr3 = abs(tp3 - entry) / max(risk_dist, 1e-12)
-        if risk_pct > self.max_stop_pct:
-            rejects.append(f"الوقف البنيوي واسع ({risk_pct:.2f}% > {self.max_stop_pct:.2f}%)")
-        if risk_pct < 0.15:
-            rejects.append("مسافة الوقف صغيرة بشكل غير واقعي")
-        if rr2 < self.min_tp2_rr:
-            rejects.append("العائد إلى المخاطرة أقل من 1:2")
 
         score = min(max(int(round(score)), 0), 100)
         if score < self.min_score:
             rejects.append(f"النتيجة أقل من الحد الأدنى ({score}/{self.min_score})")
 
-        aligned_status = (
-            "ALIGNED_4H"
-            if h4 == same
-            else ("COUNTER_4H" if h4 == opposite else "NEUTRAL_4H")
+        aligned_count = sum(
+            [
+                d1_bias == same,
+                h4_bias == same,
+                h1_info.get("bias") == same,
+                m15_info.get("bias") == same,
+            ]
         )
-        setup = self._detect_mtf_setup_type(long, mtf, smc, mom, vp)
-        atr_pct = atr / max(entry, 1e-12) * 100
-        candles = 4 if atr_pct >= 3.5 else 8 if atr_pct >= 2 else 14
-        hours = round(candles * self._tf_hours_per_candle(tf_label), 2)
-        combined_reasons = reasons + notes
+        setup_tag = "SWEEP+M5" if (sweep and m5_trig) else ("H1+M15+M5" if (h1_setup and m5_trig) else "TOP-DOWN")
+        atr_pct = (atr / max(entry, 1e-12)) * 100.0
+        candles = 4 if atr_pct >= 3.5 else (8 if atr_pct >= 2.0 else 12)
+        hours = round(candles * 4.0, 1)
+
         return {
             "direction": direction,
             "score": score,
-            "setup_type": setup,
-            "signal_label": self._signal_label(direction, score, aligned, setup),
+            "setup_type": setup_tag,
+            "signal_label": self._signal_label(direction, score, setup_tag),
             "entry_low": round(entry_low, 10),
             "entry_high": round(entry_high, 10),
             "entry_price": round(entry, 10),
-            "poc_price": round(float(vp.get("poc_price", entry)), 10),
-            "mtf_aligned_count": aligned,
-            "mtf_summary": mtf.get("summary", ""),
-            "entry_status": "OB_FVG_ZONE" if has_zone else "15M_PULLBACK_ZONE",
-            "alignment_status": aligned_status,
+            "poc_price": round(float(h4_info.get("poc_price", entry)), 10),
+            "mtf_aligned_count": aligned_count,
+            "mtf_summary": (
+                f"D1:{d1_bias} | H4:{h4_bias} | H1:{h1_info.get('bias')} | "
+                f"M15:{m15_info.get('bias')} | M5:{'TRIG' if m5_trig else 'WAIT'}"
+            ),
+            "entry_status": "H4_ZONE" if zone is not None else "M15_M5_REFINED",
+            "alignment_status": "ALIGNED" if h4_bias == same else ("COUNTER" if h4_bias == opposite else "NEUTRAL"),
             "stop_loss": round(sl, 10),
             "tp1": round(max(tp1, 1e-12), 10),
             "tp2": round(max(tp2, 1e-12), 10),
@@ -557,48 +511,46 @@ class StrategyEngine:
             "risk_pct": round(risk_pct, 2),
             "window_candles": candles,
             "window_hours": hours,
-            "leverage_range": "2x - 4x" if atr_pct > 3 else "3x - 5x",
-            "zone_source": "OB_FVG_4H" if has_zone else "15M_ATR_PULLBACK",
-            "trend_counter": h4 == opposite,
-            "filter_path": f"MTF_PRO_SWING[{setup}|{direction}|Score:{score}]",
+            "leverage_range": "2x - 4x" if atr_pct > 3.0 else "3x - 5x",
+            "zone_source": "H4_KEY_ZONE" if zone is not None else "M15_REFINE",
+            "trend_counter": h4_bias == opposite,
+            "filter_path": f"TOP_DOWN_MTF[{setup_tag}|{direction}|Score:{score}]",
             "chase_reasons": rejects,
-            "reasons": combined_reasons,
+            "reasons": reasons + notes,
             "breakdown": {
-                "MTF_Align": 36,
-                "Momentum": 8,
-                "Structure": 27,
-                "VP_Zone": 12,
-                "ADX_RVOL": 11,
+                "D1_Trend": 22,
+                "H4_Levels": 28,
+                "H1_Setup": 18,
+                "M15_Refine": 14,
+                "M5_Execute": 14,
+                "Volume_ADX": 8,
             },
         }
 
     def _quality_tier(self, score: int) -> str:
-        if score >= 90:
+        if score >= 85:
             return "STRONG"
-        if score >= 80:
+        if score >= 75:
             return "GOOD"
-        if score >= 70:
+        if score >= self.min_score:
             return "MODERATE"
         return "WEAK"
 
-    # ------------------------------------------------------------------
-    # Risk sizing and position monitoring
-    # ------------------------------------------------------------------
     def calculate_risk_management(
         self,
         entry_price,
         stop_loss,
         risk_pct=None,
-        regime="4H Neutral",
+        regime="Top-Down Neutral",
         halve_size=False,
     ) -> Dict[str, Any]:
         entry = max(float(entry_price or 0), 1e-12)
         sl = float(stop_loss or entry * 0.98)
         dist = abs(entry - sl)
-        actual_risk_pct = dist / entry * 100
+        actual_risk_pct = (dist / entry) * 100.0
         req = self.default_risk_pct if risk_pct is None else float(risk_pct)
         if req > 1:
-            req /= 100
+            req /= 100.0
         effective = min(max(req, 0.001), self.max_risk_cap_pct)
         if halve_size:
             effective *= 0.5
@@ -638,74 +590,32 @@ class StrategyEngine:
         if side == "LONG":
             r = (cur - entry) / risk
             if sl > 0 and cur <= sl:
-                return {
-                    "action": "STOP_HIT",
-                    "new_stop_loss": sl,
-                    "r_result": -1.0,
-                    "message": "❌ تم ضرب وقف الخسارة وإغلاق الصفقة.",
-                }
+                return {"action": "STOP_HIT", "new_stop_loss": sl, "r_result": -1.0, "message": "❌ تم ضرب وقف الخسارة وإغلاق الصفقة."}
             if tp3 > 0 and cur >= tp3:
-                return {
-                    "action": "TP3_REACHED",
-                    "new_stop_loss": max(sl, tp1 or entry),
-                    "r_result": round(r, 2),
-                    "message": "🚀 تحقق TP3.",
-                }
+                return {"action": "TP3_REACHED", "new_stop_loss": max(sl, tp1 or entry), "r_result": round(r, 2), "message": "🚀 تحقق TP3."}
             if tp2 > 0 and cur >= tp2:
-                return {
-                    "action": "TP2_REACHED",
-                    "new_stop_loss": max(sl, tp1 or entry),
-                    "r_result": round(r, 2),
-                    "message": "🥇 تحقق TP2 — أمّن جزءاً من الربح.",
-                }
+                return {"action": "TP2_REACHED", "new_stop_loss": max(sl, tp1 or entry), "r_result": round(r, 2), "message": "🥇 تحقق TP2 — أمّن جزءاً من الربح."}
             if tp1 > 0 and cur >= tp1:
-                return {
-                    "action": "TP1_REACHED",
-                    "new_stop_loss": max(sl, entry),
-                    "r_result": round(r, 2),
-                    "message": "🏆 تحقق TP1 — انقل الوقف إلى التعادل.",
-                }
+                return {"action": "TP1_REACHED", "new_stop_loss": max(sl, entry), "r_result": round(r, 2), "message": "🏆 تحقق TP1 — انقل الوقف إلى التعادل."}
         else:
             r = (entry - cur) / risk
             if sl > 0 and cur >= sl:
-                return {
-                    "action": "STOP_HIT",
-                    "new_stop_loss": sl,
-                    "r_result": -1.0,
-                    "message": "❌ تم ضرب وقف الخسارة وإغلاق الصفقة.",
-                }
+                return {"action": "STOP_HIT", "new_stop_loss": sl, "r_result": -1.0, "message": "❌ تم ضرب وقف الخسارة وإغلاق الصفقة."}
             if tp3 > 0 and cur <= tp3:
-                return {
-                    "action": "TP3_REACHED",
-                    "new_stop_loss": min(sl, tp1 or entry),
-                    "r_result": round(r, 2),
-                    "message": "🚀 تحقق TP3.",
-                }
+                return {"action": "TP3_REACHED", "new_stop_loss": min(sl, tp1 or entry), "r_result": round(r, 2), "message": "🚀 تحقق TP3."}
             if tp2 > 0 and cur <= tp2:
-                return {
-                    "action": "TP2_REACHED",
-                    "new_stop_loss": min(sl, tp1 or entry),
-                    "r_result": round(r, 2),
-                    "message": "🥇 تحقق TP2 — أمّن جزءاً من الربح.",
-                }
+                return {"action": "TP2_REACHED", "new_stop_loss": min(sl, tp1 or entry), "r_result": round(r, 2), "message": "🥇 تحقق TP2 — أمّن جزءاً من الربح."}
             if tp1 > 0 and cur <= tp1:
-                return {
-                    "action": "TP1_REACHED",
-                    "new_stop_loss": min(sl, entry) if sl else entry,
-                    "r_result": round(r, 2),
-                    "message": "🏆 تحقق TP1 — انقل الوقف إلى التعادل.",
-                }
+                return {"action": "TP1_REACHED", "new_stop_loss": min(sl, entry) if sl else entry, "r_result": round(r, 2), "message": "🏆 تحقق TP1 — انقل الوقف إلى التعادل."}
         return hold
 
-    # ------------------------------------------------------------------
-    # Main public interface — signature and payload kept compatible.
-    # ------------------------------------------------------------------
     def analyze_multi_timeframe(
         self,
         ohlcv_daily: Optional[List[Any]] = None,
         ohlcv_4h: Optional[List[Any]] = None,
         ohlcv_1h: Optional[List[Any]] = None,
         ohlcv_15m: Optional[List[Any]] = None,
+        ohlcv_5m: Optional[List[Any]] = None,
         asset_type: str = "crypto",
         btc_bullish: Optional[bool] = True,
         btc_closes: Optional[List[float]] = None,
@@ -717,14 +627,20 @@ class StrategyEngine:
             "4h": self.prepare_dataframe(ohlcv_4h),
             "1h": self.prepare_dataframe(ohlcv_1h),
             "15m": self.prepare_dataframe(ohlcv_15m),
+            "5m": self.prepare_dataframe(ohlcv_5m),
         }
         frames = {k: self._closed_df(v) for k, v in raw.items()}
-        d1, h4, h1, m15 = frames["1d"], frames["4h"], frames["1h"], frames["15m"]
-        if len(h4) < 30 or len(h1) < 20 or len(m15) < 20:
+        d1, h4, h1, m15, m5 = frames["1d"], frames["4h"], frames["1h"], frames["15m"], frames["5m"]
+
+        if len(h4) < 20 or len(h1) < 12 or len(m15) < 10:
             price = (
-                float(raw["15m"].close.iloc[-1])
-                if not raw["15m"].empty
-                else (float(raw["1h"].close.iloc[-1]) if not raw["1h"].empty else 0.0)
+                float(raw["5m"].close.iloc[-1])
+                if not raw["5m"].empty
+                else (
+                    float(raw["15m"].close.iloc[-1])
+                    if not raw["15m"].empty
+                    else (float(raw["1h"].close.iloc[-1]) if not raw["1h"].empty else 0.0)
+                )
             )
             return (
                 "WAIT",
@@ -732,110 +648,81 @@ class StrategyEngine:
                 {
                     "direction": "WAIT",
                     "score": 0,
-                    "reason": "WAIT — NO TRADE (Need at least 30 closed 4H, 20 closed 1H and 20 closed 15M candles)",
+                    "reason": "WAIT — NO TRADE (بيانات الفريمات D1/H4/H1/M15 غير كافية حالياً)",
                     "details": {
                         "quality": "WEAK",
-                        "regime": "4H Neutral",
-                        "best_candidate": "MTF-PRO-WAIT",
+                        "regime": "Top-Down Neutral",
+                        "best_candidate": "TOP-DOWN-WAIT",
                         "diagnostics": {},
                     },
                 },
             )
-        daily_ok = len(d1) >= 20
 
-        price = float(m15.close.iloc[-1])
+        price = (
+            float(m5.close.iloc[-1])
+            if not m5.empty
+            else float(m15.close.iloc[-1])
+        )
         atr_s = self._calculate_atr(h4, 14)
-        atr = float(atr_s.iloc[-1]) if not atr_s.empty else price * 0.01
+        atr_h4 = float(atr_s.iloc[-1]) if not atr_s.empty else price * 0.01
         adx = self._calculate_adx(h4, 14)
-        bias4 = self._trend_4h_bias(h4)
-        mtf = self._mtf_alignment_summary(d1 if daily_ok else None, h4, h1, m15)
-        if not daily_ok:
-            mtf["d1_bias"] = "NEUTRAL"
-            mtf["summary"] = mtf["summary"].replace("1D:NEUTRAL", "1D:INSUFFICIENT")
-        regime = self._classify_regime(bias4, mtf, adx, atr / max(price, 1e-12) * 100, "4h")
-        smc4 = self._detect_smc_concepts(h4)
-        mom1 = self._momentum_metrics(h1)
-        vp4 = self._volume_profile_poc(h4)
+
+        d1_info = self._d1_trend(d1)
+        h4_info = self._h4_levels_and_zones(h4)
+        h1_info = self._h1_setup(h1)
+        m15_info = self._m15_refine(m15, atr_h4)
+        m5_info = self._m5_execute_trigger(m5, price)
+
+        atr_pct = (atr_h4 / max(price, 1e-12)) * 100.0
+        regime = self._classify_regime(d1_info, h4_info, adx, atr_pct)
+
         long = self._evaluate_direction(
-            "LONG",
-            price,
-            atr,
-            adx,
-            "4h",
-            smc4,
-            mom1,
-            vp4,
-            mtf,
-            bias4,
-            funding_rate,
-            volume_24h_usd,
-            h1,
-            m15,
-            h4,
+            "LONG", price, atr_h4, adx, d1_info, h4_info, h1_info, m15_info, m5_info, m15, funding_rate, volume_24h_usd
         )
         short = self._evaluate_direction(
-            "SHORT",
-            price,
-            atr,
-            adx,
-            "4h",
-            smc4,
-            mom1,
-            vp4,
-            mtf,
-            bias4,
-            funding_rate,
-            volume_24h_usd,
-            h1,
-            m15,
-            h4,
+            "SHORT", price, atr_h4, adx, d1_info, h4_info, h1_info, m15_info, m5_info, m15, funding_rate, volume_24h_usd
         )
 
         if btc_bullish is False and long["direction"] == "LONG":
-            long["score"] = max(0, long["score"] - 3)
-            long["reasons"].append("سياق BTC هابط — مراعاة الاتجاه العام")
+            long["score"] = max(0, long["score"] - 2)
+            long["reasons"].append("سياق BTC هابط")
         elif btc_bullish is True and short["direction"] == "SHORT":
-            short["score"] = max(0, short["score"] - 3)
-            short["reasons"].append("سياق BTC صاعد — مراعاة الاتجاه العام")
+            short["score"] = max(0, short["score"] - 2)
+            short["reasons"].append("سياق BTC صاعد")
 
         candidates = [long, short]
         qualified = [x for x in candidates if x["score"] >= self.min_score and not x["chase_reasons"]]
-        if qualified:
-            best = max(qualified, key=lambda x: x["score"])
-        else:
-            best = max(candidates, key=lambda x: x["score"])
+        best = max(qualified, key=lambda x: x["score"]) if qualified else max(candidates, key=lambda x: x["score"])
+
         chosen, score = best["direction"], int(best["score"])
         tier = self._quality_tier(score)
         is_crypto = str(asset_type or "crypto").lower() == "crypto"
         accepted = is_crypto and best in qualified
 
         risk = self.calculate_risk_management(
-            best["entry_price"],
-            best["stop_loss"],
-            self.default_risk_pct,
-            regime,
-            bool(best["trend_counter"]),
+            best["entry_price"], best["stop_loss"], self.default_risk_pct, regime, bool(best["trend_counter"])
         )
-        rvol = float(smc4.get("rvol", 0))
-        poc = float(vp4.get("poc_price", price))
+        rvol = float(h4_info.get("rvol", 0.0))
+        poc = float(h4_info.get("poc_price", price))
         aligned = int(best["mtf_aligned_count"])
         evidence = " | ".join(best["reasons"][:5]) if best["reasons"] else best["filter_path"]
+
         details = {
             "quality": tier,
             "signal_label": best["signal_label"],
             "setup_type": best["setup_type"],
-            "timeframe": "4h",
+            "timeframe": "D1->H4->H1->M15->M5",
             "entry_low": best["entry_low"],
             "entry_high": best["entry_high"],
             "entry_status": best["entry_status"],
             "alignment_status": best["alignment_status"],
-            "tf_alignment": f"TF:4h | {mtf['summary']} | RVOL {rvol:.2f}x | PoC {poc:.8g}",
+            "tf_alignment": f"D1->H4->H1->M15->M5 | {best['mtf_summary']} | RVOL {rvol:.2f}x",
             "regime": regime,
-            "volume_label": f"RVOL {rvol:.2f}x | PoC {poc:.8g} | MTF {aligned}/3",
-            "liquidity_zone_desc": f"Liquidity:{smc4['ref_low']:.8g}-{smc4['ref_high']:.8g}",
+            "volume_label": f"RVOL {rvol:.2f}x | PoC {poc:.8g}",
+            "liquidity_zone_desc": f"H4 Levels:{h4_info['ref_low']:.8g}-{h4_info['ref_high']:.8g}",
             "poc_price": poc,
             "mtf_aligned_count": aligned,
-            "mtf_summary": mtf["summary"],
+            "mtf_summary": best["mtf_summary"],
             "suggested_leverage": best["leverage_range"],
             "effective_risk_budget_pct": risk["effective_risk_budget_pct"],
             "position_size_units": risk["position_size_units"],
@@ -844,7 +731,7 @@ class StrategyEngine:
             "adx": adx,
             "reasons": best["reasons"],
             "confirmation_evidence": evidence,
-            "best_candidate": f"MTF-PRO-SWING-{chosen} ({score}% | MTF {aligned}/3)",
+            "best_candidate": f"TOP-DOWN-{chosen} ({score}% | {best['setup_type']})",
             "filter_path": best["filter_path"],
             "tp4": best["tp4"],
             "final_target": best["final_target"],
@@ -863,10 +750,10 @@ class StrategyEngine:
                 "short_rejections": short["chase_reasons"],
             },
         }
+
         if accepted:
             reason = (
-                f"{best['signal_label']} ({score}%) | MTF:{aligned}/3 | "
-                f"RR:{best['rr_ratio']} | Risk:{best['risk_pct']:.2f}%"
+                f"{best['signal_label']} ({score}%) | RR:{best['rr_ratio']} | Risk:{best['risk_pct']:.2f}%"
             )
             payload = {
                 "signal_id": uuid.uuid4().hex[:16],
@@ -874,13 +761,13 @@ class StrategyEngine:
                 "score": score,
                 "setup_type": best["setup_type"],
                 "signal_label": best["signal_label"],
-                "timeframe": "4h",
+                "timeframe": "D1->H4->H1->M15->M5",
                 "entry_low": best["entry_low"],
                 "entry_high": best["entry_high"],
                 "entry_price": best["entry_price"],
                 "poc_price": poc,
                 "mtf_aligned_count": aligned,
-                "mtf_summary": mtf["summary"],
+                "mtf_summary": best["mtf_summary"],
                 "entry_status": best["entry_status"],
                 "alignment_status": best["alignment_status"],
                 "stop_loss": best["stop_loss"],
@@ -892,34 +779,22 @@ class StrategyEngine:
                 "window_hours": best["window_hours"],
                 "leverage_range": best["leverage_range"],
                 "invalidation_level": best["stop_loss"],
-                "signal_expiry": f"خلال {best['window_hours']:.1f} ساعة (4H)",
+                "signal_expiry": f"خلال {best['window_hours']:.1f} ساعة (Top-Down)",
                 "zone_source": best["zone_source"],
                 "filter_path": best["filter_path"],
                 "reasons": best["reasons"],
                 "reason": reason,
                 "details": details,
             }
-            logger.info(
-                "MTF-PRO SWING ACCEPTED %s score=%s risk=%.2f RR=%s",
-                chosen,
-                score,
-                best["risk_pct"],
-                best["rr_ratio"],
-            )
             return chosen, price, payload
 
-        if not is_crypto:
-            block = "Non-crypto asset filtered out"
-        elif best["chase_reasons"]:
-            block = " | ".join(best["chase_reasons"])
-        else:
-            block = f"Score {score}/100 below {self.min_score}"
+        block = " | ".join(best["chase_reasons"]) if best["chase_reasons"] else f"Score {score}/100 below {self.min_score}"
         wait = {
             "direction": "WAIT",
             "score": score,
             "setup_type": best["setup_type"],
             "signal_label": best["signal_label"],
-            "timeframe": "4h",
+            "timeframe": "D1->H4->H1->M15->M5",
             "entry_low": best["entry_low"],
             "entry_high": best["entry_high"],
             "entry_price": best["entry_price"],
