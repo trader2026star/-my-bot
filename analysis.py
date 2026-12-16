@@ -6,29 +6,28 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("TopDownMtfEngine")
+logger = logging.getLogger("CryptoAlphaEngine")
 
 
 class StrategyEngine:
     """
-    3-Layer Multi-Timeframe Engine (D1 -> H4 -> H1 -> M15 -> M5):
-    1) Market Intelligence (BTC Correlation, Volume Profile, Funding, Order Book Imbalance if available)
-    2) Smart Money Detection (BOS/CHoCH, Liquidity Sweeps, OB/FVG, Candle Delta/CVD & OI if available)
-    3) Precision Entry (M15/M5 refinement, structural SL/TP, R:R & risk caps)
-    Unverified/missing feeds are explicitly marked UNAVAILABLE without fabricating values.
+    High-Conviction Crypto MTF Engine (D1 -> H4 -> H1 -> M15 -> M5):
+    - Prioritizes Liquidity Sweeps, OB/FVG zones, BOS/CHoCH, and RVOL/ADX confirmation.
+    - Places structural stops behind sweep/swing extremes with wick buffer.
+    - Never fabricates unavailable market feeds (marked UNAVAILABLE).
     """
 
     def __init__(
         self,
         capital: float = 10000.0,
         risk_per_trade: float = 0.015,
-        min_score: int = 68,
-        max_stop_pct: float = 6.0,
-        auto_min_score: int = 68,
+        min_score: int = 75,
+        max_stop_pct: float = 7.5,
+        auto_min_score: int = 75,
         max_auto_risk_pct: float = 2.0,
         allow_counter_trend: bool = False,
-        min_adx: float = 16.0,
-        min_rvol: float = 1.15,
+        min_adx: float = 18.0,
+        min_rvol: float = 1.25,
     ) -> None:
         self.capital = max(float(capital or 10000.0), 100.0)
         risk = float(risk_per_trade if risk_per_trade is not None else 0.015)
@@ -42,16 +41,16 @@ class StrategyEngine:
         self.max_risk_cap_pct = min(max(cap, 0.001), 0.02)
         self.risk_per_trade = self.default_risk_pct
 
-        self.min_score = min(max(int(min_score or 68), 50), 95)
-        self.auto_min_score = min(max(int(auto_min_score or 68), 50), 95)
-        self.max_stop_pct = min(max(float(max_stop_pct or 6.0), 0.3), 15.0)
+        self.min_score = min(max(int(min_score or 75), 50), 95)
+        self.auto_min_score = min(max(int(auto_min_score or 75), 50), 95)
+        self.max_stop_pct = min(max(float(max_stop_pct or 7.5), 0.5), 15.0)
         self.allow_counter_trend = bool(allow_counter_trend)
-        self.min_adx = max(float(min_adx or 16.0), 0.0)
-        self.min_rvol = max(float(min_rvol or 1.15), 0.5)
+        self.min_adx = max(float(min_adx or 18.0), 0.0)
+        self.min_rvol = max(float(min_rvol or 1.25), 0.5)
 
         self.min_funding_rate = -0.0015
         self.max_funding_rate = 0.0015
-        self.min_tp2_rr = 1.8
+        self.min_tp2_rr = 1.5
         self.fee_rate = 0.0006
         self.slippage_rate = 0.0005
         self.funding_buffer_rate = 0.0004
@@ -126,9 +125,6 @@ class StrategyEngine:
             logger.exception("ADX calculation failed")
             return 0.0
 
-    # ------------------------------------------------------------------
-    # Layer 1: Market Intelligence (BTC Correlation, Volume Profile, OB Imbalance)
-    # ------------------------------------------------------------------
     def _btc_correlation_status(self, df_h4: pd.DataFrame, btc_closes: Optional[List[float]]) -> Tuple[Optional[float], str]:
         try:
             if btc_closes is None or len(btc_closes) < 15 or len(df_h4) < 15:
@@ -161,9 +157,6 @@ class StrategyEngine:
         except Exception:
             return None, "UNAVAILABLE"
 
-    # ------------------------------------------------------------------
-    # Layer 2: Smart Money Detection (D1/H4/H1 Structure, Sweeps, OB/FVG, CVD Proxy)
-    # ------------------------------------------------------------------
     def _d1_trend(self, df_d1: Optional[pd.DataFrame]) -> Dict[str, Any]:
         if df_d1 is None or len(df_d1) < 15:
             return {"bias": "NEUTRAL", "strong": False, "label": "D1:NEUTRAL"}
@@ -185,18 +178,18 @@ class StrategyEngine:
         last = n - 1
         ref_h = float(np.max(h[max(0, n - 24):last - 1])) if n > 5 else float(h[-2])
         ref_l = float(np.min(l[max(0, n - 24):last - 1])) if n > 5 else float(l[-2])
-        recent_h = float(np.max(h[max(0, n - 12):]))
-        recent_l = float(np.min(l[max(0, n - 12):]))
+        recent_h = float(np.max(h[max(0, n - 16):]))
+        recent_l = float(np.min(l[max(0, n - 16):]))
 
         avg_v = float(np.mean(v[max(0, n - 21):last])) if last > 0 else 0.0
         rvol = float(v[-1] / avg_v) if avg_v > 0 else 0.0
 
-        # Candle-based CVD proxy (signed volume by body direction)
         rng_arr = np.maximum(h - l, 1e-12)
         delta_arr = ((c - o) / rng_arr) * v
         cvd_recent = float(np.sum(delta_arr[max(0, n - 8):]))
         cvd_bias = "BULLISH" if cvd_recent > 0 else ("BEARISH" if cvd_recent < 0 else "NEUTRAL")
 
+        # Liquidity sweep + reclaim
         bull_sweep = bool(l[-1] < ref_l and c[-1] > ref_l and c[-1] > o[-1])
         bear_sweep = bool(h[-1] > ref_h and c[-1] < ref_h and c[-1] < o[-1])
         bos_bull_h4 = bool(c[-1] > ref_h and c[-1] > o[-1])
@@ -233,20 +226,20 @@ class StrategyEngine:
             poc = float((edges[k] + edges[k + 1]) / 2)
 
         atr = float(self._calculate_atr(sub).iloc[-1])
-        tol = max(atr * 0.5, px * 0.0025)
+        tol = max(atr * 0.65, px * 0.004)
         near_key_bull = (
             abs(px - recent_l) <= tol
             or abs(px - ref_l) <= tol
             or (abs(px - poc) <= tol and px >= poc)
-            or (bull_ob is not None and bull_ob[0] * 0.995 <= px <= bull_ob[1] * 1.01)
-            or (bull_fvg is not None and bull_fvg[0] * 0.995 <= px <= bull_fvg[1] * 1.01)
+            or (bull_ob is not None and bull_ob[0] * 0.992 <= px <= bull_ob[1] * 1.012)
+            or (bull_fvg is not None and bull_fvg[0] * 0.992 <= px <= bull_fvg[1] * 1.012)
         )
         near_key_bear = (
             abs(px - recent_h) <= tol
             or abs(px - ref_h) <= tol
             or (abs(px - poc) <= tol and px <= poc)
-            or (bear_ob is not None and bear_ob[0] * 0.99 <= px <= bear_ob[1] * 1.005)
-            or (bear_fvg is not None and bear_fvg[0] * 0.99 <= px <= bear_fvg[1] * 1.005)
+            or (bear_ob is not None and bear_ob[0] * 0.988 <= px <= bear_ob[1] * 1.008)
+            or (bear_fvg is not None and bear_fvg[0] * 0.988 <= px <= bear_fvg[1] * 1.008)
         )
 
         e20 = float(self.calculate_ema(df_h4.close.astype(float), 20).iloc[-1])
@@ -304,9 +297,6 @@ class StrategyEngine:
             "choch_bear": choch_bear,
         }
 
-    # ------------------------------------------------------------------
-    # Layer 3: Precision Entry (M15 & M5)
-    # ------------------------------------------------------------------
     def _m15_refine(self, df_m15: Optional[pd.DataFrame], atr_ref: float) -> Dict[str, Any]:
         if df_m15 is None or len(df_m15) < 10:
             return {"bias": "NEUTRAL", "bull_ready": False, "bear_ready": False, "entry_ref": 0.0}
@@ -347,18 +337,18 @@ class StrategyEngine:
         if atr_pct >= 4.0:
             return f"High Volatility ({atr_pct:.2f}% ATR | 4H ADX {adx:.1f} | {bd1}/{b4})"
         if b4 == "BULLISH":
-            return f"Top-Down Bullish ({bd1} -> {b4} | 4H ADX {adx:.1f})"
+            return f"Bullish Structure ({bd1} -> {b4} | 4H ADX {adx:.1f})"
         if b4 == "BEARISH":
-            return f"Top-Down Bearish ({bd1} -> {b4} | 4H ADX {adx:.1f})"
-        return f"Range / Key Levels ({bd1} -> {b4} | 4H ADX {adx:.1f})"
+            return f"Bearish Structure ({bd1} -> {b4} | 4H ADX {adx:.1f})"
+        return f"Key Levels / Range ({bd1} -> {b4} | 4H ADX {adx:.1f})"
 
     def _signal_label(self, direction, score, setup_tag="") -> str:
         suffix = f" [{setup_tag}]" if setup_tag else ""
         if direction == "LONG":
-            return ("3L-MTF شراء قوي 🚀" if score >= 85 else "3L-MTF شراء 🟢") + suffix
+            return ("ALPHA شراء قوي 🚀" if score >= 85 else "ALPHA شراء 🟢") + suffix
         if direction == "SHORT":
-            return ("3L-MTF بيع قوي 🔻" if score >= 85 else "3L-MTF بيع 🔴") + suffix
-        return "انتظار - عدم اكتمال الطبقات"
+            return ("ALPHA بيع قوي 🔻" if score >= 85 else "ALPHA بيع 🔴") + suffix
+        return "انتظار - عدم اكتمال الصيغة"
 
     def _evaluate_direction(
         self,
@@ -404,62 +394,51 @@ class StrategyEngine:
         reasons, rejects, notes = [], [], []
         score = 0
 
-        # Layer 1: Market Intelligence
-        if corr_val is not None:
-            if is_long and corr_val >= 0.4:
-                score += 4
-                reasons.append(f"ارتباط إيجابي مع BTC ({corr_val:+.2f})")
-            elif not is_long and corr_val >= 0.4:
-                score += 3
-                reasons.append(f"ارتباط متوافق مع BTC ({corr_val:+.2f})")
-        if obi_val is not None:
-            if (is_long and obi_val > 0.1) or (not is_long and obi_val < -0.1):
-                score += 4
-                reasons.append(f"اختلال دفتر أوامر داعم ({obi_val:+.2f})")
-        if oi_change_pct is not None:
-            if (is_long and oi_change_pct > 0) or (not is_long and oi_change_pct < 0):
-                score += 4
-                reasons.append(f"Open Interest داعم ({oi_change_pct:+.2f}%)")
+        # Require structural zone/sweep/BOS + H1/M15/M5 confirmation
+        has_zone_or_sweep = bool(near_level or sweep or bos_h4 or zone is not None)
+        if not has_zone_or_sweep:
+            rejects.append("لا يوجد سحب سيولة أو منطقة OB/FVG أو BOS واضح")
+        if not (h1_setup or m15_ready):
+            rejects.append("ينتظر اكتمال إعداد H1 أو تدقيق M15")
 
-        # Layer 2: Smart Money & Structure
         if d1_bias == same:
             score += 18
             reasons.append("D1: اتجاه يومي متوافق")
         elif d1_bias == "NEUTRAL":
-            score += 10
+            score += 9
             reasons.append("D1: اتجاه يومي محايد")
         else:
             notes.append("D1: اتجاه يومي معاكس")
 
-        if near_level or sweep or bos_h4 or zone is not None:
+        if sweep:
+            score += 24
+            reasons.append("H4: سحب سيولة + ارتداد مؤكد")
+        elif zone is not None or near_level:
+            score += 20
+            reasons.append("H4: تمركز عند منطقة طلب/عرض أو مستوى محوري")
+        elif bos_h4:
             score += 18
-            tag = "سحب سيولة + منطقة" if sweep else ("كسر هيكل BOS" if bos_h4 else "منطقة/مستوى H4")
-            reasons.append(f"H4 SMC: {tag}")
+            reasons.append("H4: كسر هيكل BOS في الاتجاه")
         elif rej:
             score += 10
-            reasons.append("H4 SMC: شمعة رفض عند مستوى")
+            reasons.append("H4: شمعة رفض سعري")
         else:
-            notes.append("H4 SMC: السعر بعيد عن منطقة محورية واضحة")
+            notes.append("H4: السعر بعيد عن منطقة محورية واضحة")
 
         if h4_bias == same:
-            score += 8
-            reasons.append("H4: ترند 4H داعم")
+            score += 10
+            reasons.append("H4: هيكل 4H داعم")
         elif h4_bias == opposite and not self.allow_counter_trend:
             rejects.append("H4: الاتجاه العام 4H معاكس للصفقة")
         elif h4_bias == opposite:
             notes.append("H4: دخول عكس ترند 4H")
 
         if h1_setup:
-            score += 16
-            reasons.append("H1: إعداد/CHoCH/BOS مكتمل" if choch_ok else "H1: إعداد مكتمل على الساعة")
+            score += 18
+            reasons.append("H1: CHoCH/BOS أو تراجع مكتمل")
         else:
             notes.append("H1: إعداد الساعة لم يكتمل بعد")
 
-        if cvd_bias == same:
-            score += 4
-            reasons.append("زخم دلتا/CVD داعم للاتجاه")
-
-        # Layer 3: Precision Entry (M15 + M5)
         if m15_ready:
             score += 12
             reasons.append("M15: تدقيق الدخول جاهز")
@@ -467,21 +446,33 @@ class StrategyEngine:
             notes.append("M15: تدقيق الدخول ينتظر تأكيداً أدق")
 
         if m5_trig:
-            score += 12
-            reasons.append("M5: تفعيل شمعة التنفيذ جاهز")
+            score += 10
+            reasons.append("M5: شمعة تفعيل في الاتجاه")
         else:
             notes.append("M5: لا يوجد تفعيل حاسم على 5M بعد")
 
         if rvol >= self.min_rvol:
-            score += 3
-            reasons.append(f"حجم نسبي داعم ({rvol:.2f}x)")
+            score += 4
+            reasons.append(f"حجم نسبي RVOL قوي ({rvol:.2f}x)")
         if adx >= self.min_adx:
-            score += 3
+            score += 4
             reasons.append(f"قوة اتجاه ADX ({adx:.1f})")
+        if cvd_bias == same:
+            score += 2
+            reasons.append("دلتا الشموع داعمة")
+        if obi_val is not None and ((is_long and obi_val > 0.15) or (not is_long and obi_val < -0.15)):
+            score += 2
+            reasons.append(f"دفتر أوامر داعم ({obi_val:+.2f})")
+        if oi_change_pct is not None and ((is_long and oi_change_pct > 0) or (not is_long and oi_change_pct < 0)):
+            score += 2
+            reasons.append(f"OI داعم ({oi_change_pct:+.2f}%)")
+        if corr_val is not None and corr_val >= 0.45:
+            score += 1
+            reasons.append(f"ارتباط مع BTC ({corr_val:+.2f})")
 
         entry_ref = float(m15_info.get("entry_ref") or px)
-        if abs(entry_ref - px) / max(px, 1e-12) * 100 > 1.5:
-            rejects.append("السعر تحرك بعيداً عن مستوى التدقيق")
+        if abs(entry_ref - px) / max(px, 1e-12) * 100 > 1.2:
+            rejects.append("السعر ابتعد عن مستوى التدقيق")
 
         if zone is not None:
             zlo, zhi = sorted((float(zone[0]), float(zone[1])))
@@ -493,24 +484,25 @@ class StrategyEngine:
 
         entry = (entry_low + entry_high) / 2.0
 
+        sl_buffer = max(0.75 * atr, px * 0.009)
         if is_long:
             anchors = [float(h4_info.get("recent_low", entry_low))]
-            if df_m15 is not None and len(df_m15) >= 8:
-                anchors.append(float(df_m15.low.iloc[-8:].min()))
-            sl = min(anchors) - 0.25 * atr
-            if sl >= entry:
-                sl = entry - 0.8 * atr
-            risk_dist = max(entry - sl, entry * 0.0015)
-            tp1, tp2, tp3 = entry + risk_dist, entry + 2.0 * risk_dist, entry + 3.0 * risk_dist
+            if df_m15 is not None and len(df_m15) >= 12:
+                anchors.append(float(df_m15.low.iloc[-12:].min()))
+            sl = min(anchors) - sl_buffer
+            if sl >= entry * 0.992:
+                sl = entry - max(1.25 * atr, px * 0.013)
+            risk_dist = max(entry - sl, entry * 0.003)
+            tp1, tp2, tp3 = entry + risk_dist, entry + 1.8 * risk_dist, entry + 2.8 * risk_dist
         else:
             anchors = [float(h4_info.get("recent_high", entry_high))]
-            if df_m15 is not None and len(df_m15) >= 8:
-                anchors.append(float(df_m15.high.iloc[-8:].max()))
-            sl = max(anchors) + 0.25 * atr
-            if sl <= entry:
-                sl = entry + 0.8 * atr
-            risk_dist = max(sl - entry, entry * 0.0015)
-            tp1, tp2, tp3 = entry - risk_dist, entry - 2.0 * risk_dist, entry - 3.0 * risk_dist
+            if df_m15 is not None and len(df_m15) >= 12:
+                anchors.append(float(df_m15.high.iloc[-12:].max()))
+            sl = max(anchors) + sl_buffer
+            if sl <= entry * 1.008:
+                sl = entry + max(1.25 * atr, px * 0.013)
+            risk_dist = max(sl - entry, entry * 0.003)
+            tp1, tp2, tp3 = entry - risk_dist, entry - 1.8 * risk_dist, entry - 2.8 * risk_dist
 
         risk_pct = (risk_dist / max(entry, 1e-12)) * 100.0
         rr2 = abs(tp2 - entry) / max(risk_dist, 1e-12)
@@ -540,7 +532,7 @@ class StrategyEngine:
                 m15_info.get("bias") == same,
             ]
         )
-        setup_tag = "SWEEP+M5" if (sweep and m5_trig) else ("H1+M15+M5" if (h1_setup and m5_trig) else "3L-MTF")
+        setup_tag = "SWEEP+M5" if (sweep and m5_trig) else ("H1+M15+M5" if (h1_setup and m5_trig) else "ALPHA-MTF")
         atr_pct = (atr / max(entry, 1e-12)) * 100.0
         candles = 4 if atr_pct >= 3.5 else (8 if atr_pct >= 2.0 else 12)
         hours = round(candles * 4.0, 1)
@@ -572,17 +564,17 @@ class StrategyEngine:
             "risk_pct": round(risk_pct, 2),
             "window_candles": candles,
             "window_hours": hours,
-            "leverage_range": "2x - 4x" if atr_pct > 3.0 else "3x - 5x",
+            "leverage_range": "2x - 3x" if atr_pct > 3.0 else "3x - 4x",
             "zone_source": "H4_KEY_ZONE" if zone is not None else "M15_REFINE",
             "trend_counter": h4_bias == opposite,
-            "filter_path": f"3L_TOP_DOWN[{setup_tag}|{direction}|Score:{score}]",
+            "filter_path": f"CRYPTO_ALPHA[{setup_tag}|{direction}|Score:{score}]",
             "chase_reasons": rejects,
             "reasons": reasons + notes,
             "breakdown": {
-                "L1_Market_Intel": 12,
-                "L2_Smart_Money": 50,
-                "L3_Precision_Entry": 24,
-                "Momentum_Volume": 14,
+                "Liquidity_Zones": 52,
+                "MTF_Structure": 30,
+                "Momentum_Volume": 8,
+                "Market_Context": 10,
             },
         }
 
@@ -600,7 +592,7 @@ class StrategyEngine:
         entry_price,
         stop_loss,
         risk_pct=None,
-        regime="3L Neutral",
+        regime="Alpha Neutral",
         halve_size=False,
     ) -> Dict[str, Any]:
         entry = max(float(entry_price or 0), 1e-12)
@@ -616,7 +608,7 @@ class StrategyEngine:
         risk_cash = self.capital * effective
         drag = self.fee_rate * 2 + self.slippage_rate + self.funding_buffer_rate
         units = risk_cash / max(dist + entry * drag, 1e-12)
-        lev = "2x - 4x (حذر)" if "High Volatility" in str(regime) else "3x - 5x (معتدل)"
+        lev = "2x - 3x (حذر)" if "High Volatility" in str(regime) else "3x - 4x (معتدل)"
         return {
             "capital": self.capital,
             "effective_risk_budget_pct": round(effective * 100, 2),
@@ -711,8 +703,8 @@ class StrategyEngine:
                     "reason": "WAIT — NO TRADE (بيانات الفريمات D1/H4/H1/M15 غير كافية حالياً)",
                     "details": {
                         "quality": "WEAK",
-                        "regime": "3L Neutral",
-                        "best_candidate": "3L-MTF-WAIT",
+                        "regime": "Alpha Neutral",
+                        "best_candidate": "ALPHA-WAIT",
                         "diagnostics": {},
                     },
                 },
@@ -799,7 +791,7 @@ class StrategyEngine:
             "adx": adx,
             "reasons": best["reasons"],
             "confirmation_evidence": evidence,
-            "best_candidate": f"3L-MTF-{chosen} ({score}% | {best['setup_type']})",
+            "best_candidate": f"ALPHA-{chosen} ({score}% | {best['setup_type']})",
             "filter_path": best["filter_path"],
             "tp4": best["tp4"],
             "final_target": best["final_target"],
@@ -850,7 +842,7 @@ class StrategyEngine:
                 "window_hours": best["window_hours"],
                 "leverage_range": best["leverage_range"],
                 "invalidation_level": best["stop_loss"],
-                "signal_expiry": f"خلال {best['window_hours']:.1f} ساعة (3L Top-Down)",
+                "signal_expiry": f"خلال {best['window_hours']:.1f} ساعة (ALPHA)",
                 "zone_source": best["zone_source"],
                 "filter_path": best["filter_path"],
                 "reasons": best["reasons"],
