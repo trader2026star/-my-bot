@@ -72,6 +72,12 @@ ALLOW_COUNTER_TREND = os.environ.get("ALLOW_COUNTER_TREND", "false").strip().low
 MIN_ADX = float(os.environ.get("MIN_ADX", "16.0"))
 MIN_RVOL = float(os.environ.get("MIN_RVOL", "1.15"))
 MAX_24H_CHASE_PCT = float(os.environ.get("MAX_24H_CHASE_PCT", "80.0"))
+REQUIRE_4H_CLOSE_CONFIRM = os.environ.get(
+    "REQUIRE_4H_CLOSE_CONFIRM", "true"
+).strip().lower() in ("1", "true", "yes")
+REQUIRE_RETEST_AND_STRUCTURE = os.environ.get(
+    "REQUIRE_RETEST_AND_STRUCTURE", "true"
+).strip().lower() in ("1", "true", "yes")
 
 DAILY_REPORT_SECONDS = int(os.environ.get("DAILY_REPORT_SECONDS", str(86400)))
 FIVE_DAY_REPORT_SECONDS = int(os.environ.get("FIVE_DAY_REPORT_SECONDS", str(86400 * 5)))
@@ -87,6 +93,8 @@ engine = StrategyEngine(
     min_adx=MIN_ADX,
     min_rvol=MIN_RVOL,
     max_24h_chase_pct=MAX_24H_CHASE_PCT,
+    require_4h_close_confirm=REQUIRE_4H_CLOSE_CONFIRM,
+    require_retest_and_structure=REQUIRE_RETEST_AND_STRUCTURE,
 )
 
 db_lock = threading.RLock()
@@ -108,7 +116,7 @@ _all_markets_cache = []
 _markets_cache_time = 0.0
 _sent_signals_cache = {}
 _symbol_cooldown_cache = {}
-_last_symbol_direction_cache = {}  # {base_sym: {"dir": "LONG"/"SHORT", "ts": float}}
+_last_symbol_direction_cache = {}
 _active_pos_cache = {"items": [], "ts": 0.0}
 _ohlcv_cache = {}
 _ticker_cache = {}
@@ -351,7 +359,7 @@ def record_trade_outcome(signal_id, symbol, direction, filter_path, r_result, ou
                 str(signal_id or ""),
                 str(symbol or ""),
                 str(direction or ""),
-                str(filter_path or "GANAAS_HC"),
+                str(filter_path or "GANAAS_HC_SWING"),
                 round(float(r_result or 0.0), 2),
                 str(outcome or ""),
                 time.time(),
@@ -518,7 +526,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
         tp4_v = float(signal.get("tp4") or tps[3] or tp3_v)
         entry_price = float(signal.get("entry_price") or 0.0)
         direction = str(signal.get("direction") or "LONG").upper()
-        filter_path = str(signal.get("filter_path") or "GANAAS_HC")
+        filter_path = str(signal.get("filter_path") or "GANAAS_HC_SWING")
         now_ts = time.time()
         sig_id = str(signal.get("signal_id") or uuid.uuid4().hex[:16])
 
@@ -779,10 +787,10 @@ def _get_cached_ohlcv(cache_key, ttl_seconds=OHLCV_CACHE_TTL_SECONDS):
 def _set_cached_ohlcv(cache_key, data):
     now_ts = time.time()
     with cache_lock:
-        if len(_ohlcv_cache) > 1000:
+        if len(_ohlcv_cache) > 1500:
             oldest_keys = sorted(
                 _ohlcv_cache.keys(), key=lambda k: _ohlcv_cache[k]["ts"]
-            )[:250]
+            )[:350]
             for k in oldest_keys:
                 _ohlcv_cache.pop(k, None)
         _ohlcv_cache[cache_key] = {"data": data, "ts": now_ts}
@@ -820,13 +828,13 @@ def fetch_ohlcv(symbol_raw, timeframe="15m", limit=80, use_cache=True):
 
 def _get_btc_bullish_bias():
     try:
-        _, btc_1h, _ = fetch_ohlcv(
-            "BTC/USDT:USDT", timeframe="1h", limit=60, use_cache=True
+        _, btc_4h, _ = fetch_ohlcv(
+            "BTC/USDT:USDT", timeframe="4h", limit=60, use_cache=True
         )
-        if not btc_1h:
+        if not btc_4h:
             return None
-        df = engine.prepare_dataframe(btc_1h)
-        bias = engine._htf_bias(df)
+        df = engine.prepare_dataframe(btc_4h)
+        bias = engine._htf_bias(df, min_bars=12)
         if bias == "BULL":
             return True
         if bias == "BEAR":
@@ -1012,7 +1020,7 @@ def monitor_tracked_positions(chat_id=None):
             r_val = float(res.get("r_result") or 0.0)
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — GANAAS - HC</b>\n"
+                "🛡️ <b>متابعة صفقة — GANAAS - HC SWING</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -1030,7 +1038,7 @@ def monitor_tracked_positions(chat_id=None):
                     pos["signal_id"],
                     pos["resolved"],
                     side,
-                    pos.get("filter_path") or "GANAAS_HC",
+                    pos.get("filter_path") or "GANAAS_HC_SWING",
                     r_val,
                     action,
                 )
@@ -1051,7 +1059,7 @@ def monitor_tracked_positions(chat_id=None):
 
 def _format_reasons_block(reasons):
     if not reasons:
-        return "• لا توجد إشارات زخم وسيولة مكتملة بعد"
+        return "• لا توجد إشارات سوينج مكتملة بعد"
     return "\n".join(f"• {r}" for r in reasons[:6])
 
 
@@ -1098,6 +1106,12 @@ def analyze_symbol(
         _, h1_bars, _ = fetch_ohlcv(
             symbol_raw, timeframe="1h", limit=60, use_cache=use_cache
         )
+        _, h4_bars, _ = fetch_ohlcv(
+            symbol_raw, timeframe="4h", limit=60, use_cache=use_cache
+        )
+        _, d1_bars, _ = fetch_ohlcv(
+            symbol_raw, timeframe="1d", limit=60, use_cache=use_cache
+        )
 
         ticker_snap = fetch_ticker_snapshot(resolved, use_cache=use_cache)
         chg_24h = ticker_snap.get("chg_24h")
@@ -1112,6 +1126,8 @@ def analyze_symbol(
 
         _inc_stat("scanned_pairs", 1)
         direction, eval_price, signal = engine.analyze_multi_timeframe(
+            ohlcv_daily=d1_bars,
+            ohlcv_4h=h4_bars,
             ohlcv_1h=h1_bars,
             ohlcv_15m=m15_bars,
             asset_type=asset_type,
@@ -1174,7 +1190,7 @@ def analyze_symbol(
             sig_label = (
                 signal.get("signal_label")
                 or details.get("signal_label")
-                or "GANAAS - HC"
+                or "GANAAS - HC SWING"
             )
             mtf_sum = signal.get("mtf_summary") or details.get("mtf_summary") or ""
             layer_intel = details.get("layer_intel") or ""
@@ -1198,8 +1214,8 @@ def analyze_symbol(
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <code>{resolved}</code> — <b>{sig_label}</b>\n"
-                f"⏱ <b>الفريم:</b> <code>15m + 1H</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
-                f"🧭 <b>الزخم والسيولة:</b> <code>{mtf_sum}</code>\n"
+                f"⏱ <b>الفريمات:</b> <code>1D + 4H + 1H + 15m</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
+                f"🧭 <b>السوينج والسيولة:</b> <code>{mtf_sum}</code>\n"
                 f"🌐 <b>بيانات لحظية:</b> <code>{layer_intel}</code>\n"
                 f"⭐ <b>قوة القرار:</b> <code>{sig_score}%</code>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1242,7 +1258,7 @@ def analyze_symbol(
             diag_text = (
                 f"• السعر اللحظي (Live): {format_num(display_price, d_live)} | تغير 24h: {f'{chg_24h:+.2f}%' if chg_24h is not None else 'N/A'}\n"
                 f"• قوة القرار: {sig_score}% | الحالة: {details.get('regime', 'N/A')}\n"
-                f"• ملخص الزخم/السيولة: {details.get('mtf_summary', 'N/A')}\n"
+                f"• ملخص الفريمات/السيولة: {details.get('mtf_summary', 'N/A')}\n"
                 f"• نطاق الدخول: {format_num((signal or {}).get('entry_low'), d_live)} - {format_num((signal or {}).get('entry_high'), d_live)}\n"
                 f"• TP1: {format_num(tps[0], d_live)} | TP2: {format_num(tps[1], d_live)} | TP3: {format_num(tps[2], d_live)}\n"
                 f"• وقف الخسارة (SL): {format_num((signal or {}).get('stop_loss'), d_live)} | R:R: {(signal or {}).get('rr_ratio', 'N/A')}"
@@ -1251,7 +1267,7 @@ def analyze_symbol(
                 f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 GANAAS - HC ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
+                f"📌 GANAAS - HC SWING (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
                 f"📋 <b>خطة الصفقة المحتملة:</b>\n<code>{diag_text}</code>\n\n"
                 f"📊 <b>عناصر التأكيد:</b>\n<code>{reasons_block}</code>",
                 chat_id,
@@ -1289,7 +1305,7 @@ def run_full_scan(chat_id=None):
 
         if is_manual_scan:
             tg_send(
-                f"🧭 جارٍ فحص أزواج BingX Futures وفق GANAAS - HC (Min {BASE_MIN_SCORE}%)...\n"
+                f"🧭 جارٍ فحص أزواج BingX Futures وفق GANAAS - HC SWING (Min {BASE_MIN_SCORE}%)...\n"
                 f"{get_session_summary_text()}",
                 chat_id,
             )
@@ -1330,14 +1346,14 @@ def run_full_scan(chat_id=None):
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "GANAAS-HC scan complete: total=%s, found=%s, stats=%s",
+            "GANAAS-HC-SWING scan complete: total=%s, found=%s, stats=%s",
             len(symbols),
             found,
             stats_snap,
         )
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى فحص BingX Futures (GANAAS - HC).\n\n"
+                f"✅ انتهى فحص BingX Futures (GANAAS - HC SWING).\n\n"
                 f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
                 f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}%+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})",
                 chat_id,
@@ -1371,7 +1387,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "⚡ GANAAS - HC ENGINE (15m Momentum & Liquidity Flow)\n━━━━━━━━━━━━━━━━━━\n\n"
+    "⚡ GANAAS - HC SWING ENGINE (1D + 4H + 1H + 15m)\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🕒 أرسل /regime لعرض الجلسة الزمنية الحالية.\n"
@@ -1400,7 +1416,7 @@ def handle_update(data):
             tg_send(HELP_TEXT, chat_id)
         elif cmd == "/health":
             tg_send(
-                f"🟢 <b>BOT ONLINE</b> — GANAAS - HC ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
+                f"🟢 <b>BOT ONLINE</b> — GANAAS - HC SWING (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
                 chat_id,
             )
         elif cmd == "/daily":
@@ -1470,8 +1486,8 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "GANAAS_HC_MOMENTUM_15M",
-            "timeframes": ["15m", "1h"],
+            "strategy": "GANAAS_HC_SWING_1D_4H_1H_15M",
+            "timeframes": ["1d", "4h", "1h", "15m"],
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "max_stop_pct": MAX_STOP_PCT,
@@ -1501,7 +1517,7 @@ def telegram_webhook():
 
 def bootstrap():
     db_init()
-    logger.info("Bot bootstrapped with GANAAS_HC_MOMENTUM_15M.")
+    logger.info("Bot bootstrapped with GANAAS_HC_SWING_1D_4H_1H_15M.")
     threading.Thread(target=configure_webhook, daemon=True).start()
     threading.Thread(target=background_auto_scheduler, daemon=True).start()
 
