@@ -679,6 +679,12 @@ class StrategyEngine:
             max(0, 6 + trend_score + mom_score + timing_score + liq_score + struct_bonus),
         )
 
+        trend_pts = (
+            "3 / 3"
+            if (d1_aligned and h4_aligned and h1_aligned)
+            else ("3 / 2" if (h4_aligned and h1_aligned) else "3 / 1")
+        )
+
         reasons.append(f"حركة 15m: {frame_move:+.2f}% | شموع متوافقة: {bull_4 if is_long else bear_4}/4")
         if change_24h_pct is not None:
             reasons.append(f"تغير 24h: {change_24h_pct:+.2f}%")
