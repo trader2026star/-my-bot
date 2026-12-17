@@ -108,7 +108,7 @@ _all_markets_cache = []
 _markets_cache_time = 0.0
 _sent_signals_cache = {}
 _symbol_cooldown_cache = {}
-_last_symbol_direction_cache = {}
+_last_symbol_direction_cache = {}  # {base_sym: {"dir": "LONG"/"SHORT", "ts": float}}
 _active_pos_cache = {"items": [], "ts": 0.0}
 _ohlcv_cache = {}
 _ticker_cache = {}
@@ -402,8 +402,6 @@ def get_period_stats(days=1):
 
 def build_periodic_report_text(days=1, title_prefix="إحصائية يومية"):
     st = get_period_stats(days=days)
-    avg_val = float(st.get("avg_r") or 0.0)
-    tot_val = float(st.get("total_r") or 0.0)
     lines = [
         f"📊 <b>{title_prefix} ({days} {'يوم' if days == 1 else 'أيام'})</b>",
         "━━━━━━━━━━━━━━━━━━",
@@ -411,7 +409,7 @@ def build_periodic_report_text(days=1, title_prefix="إحصائية يومية")
         f"• الصفقات الكسبانة: <code>{st['wins']}</code> 🟢",
         f"• الصفقات الخسرانة: <code>{st['losses']}</code> 🔴",
         f"• معدل الفوز: <code>{st['win_rate']}%</code>",
-        f"• إجمالي العائد: <code>{tot_val:+.2f}R</code> | المتوسط: <code>{avg_val:+.2f}R</code>",
+        f"• إجمالي العائد: <code>{st['total_r']:+.2f}R</code> | المتوسط: <code>{st['avg_r']:+.2f}R</code>",
     ]
     if st["items"]:
         lines.append("━━━━━━━━━━━━━━━━━━")
@@ -822,25 +820,16 @@ def fetch_ohlcv(symbol_raw, timeframe="15m", limit=80, use_cache=True):
 
 def _get_btc_bullish_bias():
     try:
-        _, btc_4h, _ = fetch_ohlcv(
-            "BTC/USDT:USDT", timeframe="4h", limit=60, use_cache=True
-        )
-        if btc_4h:
-            bias_4h = engine._htf_bias(engine.prepare_dataframe(btc_4h))
-            if bias_4h == "BULL":
-                return True
-            if bias_4h == "BEAR":
-                return False
-
         _, btc_1h, _ = fetch_ohlcv(
             "BTC/USDT:USDT", timeframe="1h", limit=60, use_cache=True
         )
         if not btc_1h:
             return None
-        bias_1h = engine._htf_bias(engine.prepare_dataframe(btc_1h))
-        if bias_1h == "BULL":
+        df = engine.prepare_dataframe(btc_1h)
+        bias = engine._htf_bias(df)
+        if bias == "BULL":
             return True
-        if bias_1h == "BEAR":
+        if bias == "BEAR":
             return False
         return None
     except Exception:
@@ -1109,9 +1098,6 @@ def analyze_symbol(
         _, h1_bars, _ = fetch_ohlcv(
             symbol_raw, timeframe="1h", limit=60, use_cache=use_cache
         )
-        _, h4_bars, _ = fetch_ohlcv(
-            symbol_raw, timeframe="4h", limit=60, use_cache=use_cache
-        )
 
         ticker_snap = fetch_ticker_snapshot(resolved, use_cache=use_cache)
         chg_24h = ticker_snap.get("chg_24h")
@@ -1126,7 +1112,6 @@ def analyze_symbol(
 
         _inc_stat("scanned_pairs", 1)
         direction, eval_price, signal = engine.analyze_multi_timeframe(
-            ohlcv_4h=h4_bars,
             ohlcv_1h=h1_bars,
             ohlcv_15m=m15_bars,
             asset_type=asset_type,
@@ -1213,7 +1198,7 @@ def analyze_symbol(
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <code>{resolved}</code> — <b>{sig_label}</b>\n"
-                f"⏱ <b>الفريم:</b> <code>15m + 1H + 4H</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
+                f"⏱ <b>الفريم:</b> <code>15m + 1H</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
                 f"🧭 <b>الزخم والسيولة:</b> <code>{mtf_sum}</code>\n"
                 f"🌐 <b>بيانات لحظية:</b> <code>{layer_intel}</code>\n"
                 f"⭐ <b>قوة القرار:</b> <code>{sig_score}%</code>\n"
@@ -1386,7 +1371,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "⚡ GANAAS - HC ENGINE (15m Momentum + 1H + 4H & Liquidity Flow)\n━━━━━━━━━━━━━━━━━━\n\n"
+    "⚡ GANAAS - HC ENGINE (15m Momentum & Liquidity Flow)\n━━━━━━━━━━━━━━━━━━\n\n"
     "📌 أرسل أي رمز عملة (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
     "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
     "🕒 أرسل /regime لعرض الجلسة الزمنية الحالية.\n"
@@ -1486,4 +1471,46 @@ def index():
         {
             "status": "running",
             "strategy": "GANAAS_HC_MOMENTUM_15M",
-            "timeframes": ["15m", "1h", "4h"],
+            "timeframes": ["15m", "1h"],
+            "min_score": AUTO_MIN_SCORE,
+            "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
+            "max_stop_pct": MAX_STOP_PCT,
+            "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
+            "stats": stats_snap,
+        }
+    )
+
+
+@app.route("/health")
+def health():
+    return "OK", 200
+
+
+@app.route("/tg-webhook", methods=["POST"])
+def telegram_webhook():
+    data = request.get_json(silent=True) or {}
+    uid = data.get("update_id")
+    with _seen_lock:
+        if uid is not None and uid in _seen_updates:
+            return "OK", 200
+        if uid is not None:
+            _seen_updates.append(uid)
+    threading.Thread(target=handle_update, args=(data,), daemon=True).start()
+    return "OK", 200
+
+
+def bootstrap():
+    db_init()
+    logger.info("Bot bootstrapped with GANAAS_HC_MOMENTUM_15M.")
+    threading.Thread(target=configure_webhook, daemon=True).start()
+    threading.Thread(target=background_auto_scheduler, daemon=True).start()
+
+
+bootstrap()
+
+if __name__ == "__main__":
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 5000)),
+        threaded=True,
+    )
