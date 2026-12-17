@@ -232,13 +232,6 @@ class StrategyEngine:
     def _evaluate_4h_confirmation(
         self, df_4h: pd.DataFrame, direction: str, live_price: float = 0.0
     ) -> Dict[str, Any]:
-        """
-        4H Swing Confirmation:
-        - Evaluates closed 4H candles for breakout above recent resistance (LONG)
-          or breakdown below recent support (SHORT).
-        - Detects potential liquidity sweep + retest level and warns if live price
-          is mid-candle / unconfirmed or chasing.
-        """
         is_long = direction == "LONG"
         closed_4h = self._closed_df(df_4h)
         raw_4h = df_4h if df_4h is not None else pd.DataFrame()
@@ -272,10 +265,7 @@ class StrategyEngine:
 
         if is_long:
             closed_breakout = last_close > ref_high
-            # Liquidity sweep: wick broke below recent low/ref_low and closed back above it
-            sweep_detected = bool(
-                np.any(l[-4:] < ref_low) and last_close > ref_low
-            )
+            sweep_detected = bool(np.any(l[-4:] < ref_low) and last_close > ref_low)
             retest_level = ref_high if closed_breakout else (ref_low if sweep_detected else ref_high)
             dist_to_retest_pct = abs(px - retest_level) / max(retest_level, 1e-12) * 100.0
             retest_ready = bool(
@@ -296,9 +286,7 @@ class StrategyEngine:
             )
         else:
             closed_breakdown = last_close < ref_low
-            sweep_detected = bool(
-                np.any(h[-4:] > ref_high) and last_close < ref_high
-            )
+            sweep_detected = bool(np.any(h[-4:] > ref_high) and last_close < ref_high)
             retest_level = ref_low if closed_breakdown else (ref_high if sweep_detected else ref_low)
             dist_to_retest_pct = abs(px - retest_level) / max(retest_level, 1e-12) * 100.0
             retest_ready = bool(
@@ -318,7 +306,6 @@ class StrategyEngine:
                 )
             )
 
-        # Check if an active forming 4H candle is wildly diverging against confirmation
         forming_opposed = False
         if len(raw_4h) > len(closed_4h):
             cur_4h_open = float(raw_4h["open"].iloc[-1])
@@ -341,11 +328,6 @@ class StrategyEngine:
     def _evaluate_15m_structure_and_retest(
         self, df_15m: pd.DataFrame, direction: str, retest_level: Optional[float] = None
     ) -> Dict[str, Any]:
-        """
-        15M Precision Entry Trigger:
-        - Checks recent closed 15m swings for Break of Structure (BOS) or Change of Character (CHoCH).
-        - Checks whether price has retested / reacted near the level.
-        """
         is_long = direction == "LONG"
         closed = self._closed_df(df_15m)
         if len(closed) < 8:
@@ -719,7 +701,6 @@ class StrategyEngine:
             if (not is_long) and fr < self.min_funding_rate:
                 rejects.append("Funding سلبي بشدة ضد صفقة SHORT")
 
-        # Volatility-aware buffer beyond liquidity sweep / swing extreme
         entry = px
         vol_buffer_pct = min(max(atr_pct * 0.45, 0.45), 2.5)
         buf_mult = vol_buffer_pct / 100.0
@@ -1094,3 +1075,125 @@ class StrategyEngine:
         risk = self.calculate_risk_management(
             best["entry_price"],
             best["stop_loss"],
+            self.default_risk_pct,
+            "GANAAS - HC SWING",
+            False,
+        )
+
+        regime_str = f"{session_info.get('name')} | {best['mtf_summary']}"
+        layer_intel_summary = (
+            f"{obi_lbl} | 1D:{d1_bias} | 4H:{long_4h['h4_bias'] if chosen == 'LONG' else short_4h['h4_bias']} | "
+            f"1H:{h1_bias} | ADX:{m15_metrics.get('adx', 0.0):.1f} | "
+            f"Liq:${m15_metrics.get('instant_liquidity_usd', 0.0):,.0f}"
+        )
+
+        details = {
+            "quality": tier,
+            "signal_label": best["signal_label"],
+            "setup_type": best["setup_type"],
+            "timeframe": "1D + 4H + 1H + 15m (GANAAS - HC SWING)",
+            "entry_low": best["entry_low"],
+            "entry_high": best["entry_high"],
+            "entry_status": best["entry_status"],
+            "alignment_status": best["alignment_status"],
+            "tf_alignment": best["mtf_summary"],
+            "regime": regime_str,
+            "layer_intel": layer_intel_summary,
+            "volume_label": f"15m RVOL {m15_metrics.get('rvol', 0.0):.2f}x",
+            "liquidity_zone_desc": f"15m Move {m15_metrics.get('frame_move_pct', 0.0):+.2f}%",
+            "poc_price": best["poc_price"],
+            "mtf_aligned_count": best["mtf_aligned_count"],
+            "mtf_summary": best["mtf_summary"],
+            "suggested_leverage": best["leverage_range"],
+            "effective_risk_budget_pct": risk["effective_risk_budget_pct"],
+            "position_size_units": risk["position_size_units"],
+            "risk_pct": best["risk_pct"],
+            "rvol": m15_metrics.get("rvol", 0.0),
+            "adx": m15_metrics.get("adx", 0.0),
+            "reasons": best["reasons"],
+            "confirmation_evidence": " | ".join(best["reasons"][:5]),
+            "best_candidate": f"GANAAS-{chosen} ({score}%)",
+            "filter_path": best["filter_path"],
+            "tp4": best["tp4"],
+            "final_target": best["final_target"],
+            "rr_ratio": best["rr_ratio"],
+            "invalidation_level": best["stop_loss"],
+            "window_candles": best["window_candles"],
+            "window_hours": best["window_hours"],
+            "time_window": "24 ساعة كحد أقصى، أو تنتهي عند فتور الزخم وخروج السيولة، أيهما أولاً",
+            "score_breakdown": best["breakdown"],
+            "market_cap_status": self.market_cap_status,
+            "oi_status": self.oi_status,
+            "whale_status": self.whale_status,
+            "spot_vs_futures_status": self.spot_vs_futures_status,
+            "news_filter": self.news_filter_status,
+            "diagnostics": {
+                "long_score": long_res["score"],
+                "short_score": short_res["score"],
+                "long_rejections": long_res["chase_reasons"],
+                "short_rejections": short_res["chase_reasons"],
+            },
+        }
+
+        if accepted:
+            reason = (
+                f"{best['signal_label']} ({score}%) | RR:{best['rr_ratio']} | Risk:{best['risk_pct']:.2f}%"
+            )
+            payload = {
+                "signal_id": uuid.uuid4().hex[:16],
+                "direction": chosen,
+                "score": score,
+                "setup_type": best["setup_type"],
+                "signal_label": best["signal_label"],
+                "timeframe": "1D + 4H + 1H + 15m (GANAAS - HC SWING)",
+                "entry_low": best["entry_low"],
+                "entry_high": best["entry_high"],
+                "entry_price": best["entry_price"],
+                "poc_price": best["poc_price"],
+                "mtf_aligned_count": best["mtf_aligned_count"],
+                "mtf_summary": best["mtf_summary"],
+                "entry_status": best["entry_status"],
+                "alignment_status": best["alignment_status"],
+                "stop_loss": best["stop_loss"],
+                "take_profits": [best["tp1"], best["tp2"], best["tp3"], best["tp4"]],
+                "tp4": best["tp4"],
+                "final_target": best["final_target"],
+                "rr_ratio": best["rr_ratio"],
+                "window_candles": best["window_candles"],
+                "window_hours": best["window_hours"],
+                "leverage_range": best["leverage_range"],
+                "invalidation_level": best["stop_loss"],
+                "signal_expiry": "24h max / خروج عند فتور الزخم وخروج السيولة",
+                "zone_source": best["zone_source"],
+                "filter_path": best["filter_path"],
+                "reasons": best["reasons"],
+                "reason": reason,
+                "details": details,
+            }
+            return chosen, live_px, payload
+
+        block = (
+            " | ".join(best["chase_reasons"])
+            if best["chase_reasons"]
+            else f"Score {score}/100 below {self.min_score}"
+        )
+        wait = {
+            "direction": "WAIT",
+            "score": score,
+            "setup_type": best["setup_type"],
+            "signal_label": best["signal_label"],
+            "timeframe": "1D + 4H + 1H + 15m (GANAAS - HC SWING)",
+            "entry_low": best["entry_low"],
+            "entry_high": best["entry_high"],
+            "entry_price": best["entry_price"],
+            "stop_loss": best["stop_loss"],
+            "take_profits": [best["tp1"], best["tp2"], best["tp3"], best["tp4"]],
+            "rr_ratio": best["rr_ratio"],
+            "window_candles": best["window_candles"],
+            "window_hours": best["window_hours"],
+            "leverage_range": best["leverage_range"],
+            "reasons": best["reasons"],
+            "reason": f"WAIT — NO TRADE ({block} | {regime_str})",
+            "details": details,
+        }
+        return "WAIT", live_px, wait
