@@ -12,11 +12,11 @@ logger = logging.getLogger("GanaasHcEngine")
 
 class StrategyEngine:
     """
-    GANAAS - HC Engine (15m Momentum + 1H/BTC Context, Session, Liquidity Flow & R:R):
-    - Evaluates 15m momentum, 1H trend & BTC context, 24h price change, trading session,
-      momentum score, liquidity flow (داخلة / خارجة), and instant liquidity ($).
+    GANAAS - HC Engine (15m Momentum + 1H/4H & BTC Context, Session, Liquidity Flow & R:R):
+    - Evaluates 15m momentum & extension, 1H & 4H trends, BTC context, 24h price change,
+      trading session, momentum score, liquidity flow (داخلة / خارجة), and instant liquidity ($).
     - Builds entry zone, swing/volatility-aware stop-loss, 3 progressive targets (~1:2.5 R:R),
-      and monitors open positions for TP/SL or momentum fade.
+      and monitors open positions for TP/SL, breakeven accuracy, or momentum fade.
     """
 
     def __init__(
@@ -149,7 +149,7 @@ class StrategyEngine:
     def _htf_bias(self, df_htf: pd.DataFrame) -> str:
         """Determines higher-timeframe trend ('BULL', 'BEAR', 'NEUTRAL') from closed candles."""
         closed = self._closed_df(df_htf)
-        if len(closed) < 20:
+        if len(closed) < 15:
             return "NEUTRAL"
         c = closed["close"].astype(float)
         ema20 = float(self.calculate_ema(c, 20).iloc[-1])
@@ -214,19 +214,19 @@ class StrategyEngine:
         rng = max(cur_high - cur_low, 1e-12)
         delta_ratio = float((px - cur_open) / rng)
 
-        # Wick ratios to spot sudden rejection wicks
         upper_wick_ratio = float((cur_high - max(px, cur_open)) / rng)
         lower_wick_ratio = float((min(px, cur_open) - cur_low) / rng)
 
-        # Per-candle dollar liquidity sum across last 4 candles
         start_i = max(0, len(c) - 4)
         candle_usd = v[start_i:] * c[start_i:]
         recent_quote_vol = float(np.sum(candle_usd))
 
-        # Recent swing low/high over last 12 candles for stop-loss awareness
         sw_start = max(0, len(l) - 12)
         swing_low = float(np.min(l[sw_start:]))
         swing_high = float(np.max(h[sw_start:]))
+
+        ema20_15m = float(self.calculate_ema(pd.Series(c), 20).iloc[-1])
+        ema_dist_pct = ((px - ema20_15m) / max(ema20_15m, 1e-12)) * 100.0
 
         return {
             "price": px,
@@ -240,6 +240,7 @@ class StrategyEngine:
             "instant_liquidity_usd": round(recent_quote_vol, 2),
             "swing_low": swing_low,
             "swing_high": swing_high,
+            "ema_dist_pct": round(ema_dist_pct, 2),
         }
 
     def _signal_label(self, direction: str, score: int) -> str:
@@ -255,6 +256,7 @@ class StrategyEngine:
         m15_metrics: Dict[str, Any],
         session_info: Dict[str, Any],
         h1_bias: str = "NEUTRAL",
+        h4_bias: str = "NEUTRAL",
         btc_bullish: Optional[bool] = None,
         change_24h_pct: Optional[float] = None,
         obi_val: Optional[float] = None,
@@ -272,6 +274,7 @@ class StrategyEngine:
         liq_usd = float(m15_metrics.get("instant_liquidity_usd") or 0.0)
         swing_low = float(m15_metrics.get("swing_low") or px * 0.96)
         swing_high = float(m15_metrics.get("swing_high") or px * 1.04)
+        ema_dist_pct = float(m15_metrics.get("ema_dist_pct") or 0.0)
 
         reasons: List[str] = []
         rejects: List[str] = []
@@ -279,8 +282,11 @@ class StrategyEngine:
         aligned_move = (frame_move > 0.6) if is_long else (frame_move < -0.6)
         consistent_candles = (bull_4 >= 3) if is_long else (bear_4 >= 3)
 
-        htf_aligned = (is_long and h1_bias == "BULL") or ((not is_long) and h1_bias == "BEAR")
-        htf_opposed = (is_long and h1_bias == "BEAR") or ((not is_long) and h1_bias == "BULL")
+        h1_aligned = (is_long and h1_bias == "BULL") or ((not is_long) and h1_bias == "BEAR")
+        h1_opposed = (is_long and h1_bias == "BEAR") or ((not is_long) and h1_bias == "BULL")
+
+        h4_aligned = (is_long and h4_bias == "BULL") or ((not is_long) and h4_bias == "BEAR")
+        h4_opposed = (is_long and h4_bias == "BEAR") or ((not is_long) and h4_bias == "BULL")
 
         btc_aligned = (btc_bullish is True and is_long) or (
             btc_bullish is False and (not is_long)
@@ -291,20 +297,28 @@ class StrategyEngine:
 
         if aligned_move and consistent_candles:
             trend_pts = "5 / 5"
-            trend_score = 25
+            trend_score = 22
         elif aligned_move or consistent_candles:
             trend_pts = "5 / 3"
-            trend_score = 15
+            trend_score = 13
         else:
             trend_pts = "5 / 1"
             trend_score = 5
             rejects.append("اتجاه/زخم الفريم 15m غير مكتمل أو غير مستقر")
 
-        if htf_aligned:
-            trend_score = min(30, trend_score + 5)
+        if h4_aligned:
+            trend_score = min(30, trend_score + 6)
+            reasons.append(f"توافق مع إطار 4 ساعات (4H: {h4_bias})")
+        elif h4_opposed:
+            trend_score = max(0, trend_score - 10)
+            if not self.allow_counter_trend:
+                rejects.append(f"مخالفة لاتجاه 4 ساعات الرئيسي (4H: {h4_bias})")
+
+        if h1_aligned:
+            trend_score = min(30, trend_score + 4)
             reasons.append(f"توافق مع فريم الساعة (1H: {h1_bias})")
-        elif htf_opposed:
-            trend_score = max(0, trend_score - 8)
+        elif h1_opposed:
+            trend_score = max(0, trend_score - 6)
             if not self.allow_counter_trend:
                 rejects.append(f"مخالفة لاتجاه فريم الساعة (1H: {h1_bias})")
 
@@ -313,6 +327,11 @@ class StrategyEngine:
                 reasons.append("اتجاه BTC داعم للصفقة")
             elif btc_opposed:
                 rejects.append("اتجاه BTC معاكس للصفقة")
+
+        if is_long and ema_dist_pct > 3.8:
+            rejects.append(f"السعر ممتد أعلى EMA20 على 15m ({ema_dist_pct:+.2f}%)")
+        if (not is_long) and ema_dist_pct < -3.8:
+            rejects.append(f"السعر ممتد أسفل EMA20 على 15m ({ema_dist_pct:+.2f}%)")
 
         if is_long and upper_wick > 0.55 and delta_ratio < 0.15:
             rejects.append("ذيل علوي طويل يوضح ضغط بيع/رفض سعري")
@@ -422,8 +441,11 @@ class StrategyEngine:
             else f"${liq_usd:,.0f}"
         )
 
-        aligned_count = (1 if aligned_move else 0) + (1 if htf_aligned else 0) + (
-            1 if btc_aligned else 0
+        aligned_count = (
+            (1 if aligned_move else 0)
+            + (1 if h1_aligned else 0)
+            + (1 if h4_aligned else 0)
+            + (1 if btc_aligned else 0)
         )
 
         return {
@@ -437,11 +459,11 @@ class StrategyEngine:
             "poc_price": round(entry, 10),
             "mtf_aligned_count": max(1, aligned_count),
             "mtf_summary": (
-                f"15m:{frame_move:+.2f}% | 1H:{h1_bias} | 24h:{chg_24h_str} | "
+                f"15m:{frame_move:+.2f}% | 1H:{h1_bias} | 4H:{h4_bias} | 24h:{chg_24h_str} | "
                 f"زخم:{mom_pct}% | سيولة:{liq_pct}% ({liq_dir_txt}) | {session_info.get('code')}"
             ),
             "entry_status": "GANAAS_HC_LIVE",
-            "alignment_status": "ALIGNED" if htf_aligned else "NEUTRAL",
+            "alignment_status": "ALIGNED" if (h1_aligned and h4_aligned) else ("PARTIAL" if (h1_aligned or h4_aligned) else "NEUTRAL"),
             "stop_loss": round(max(sl, 1e-12), 10),
             "tp1": round(max(tp1, 1e-12), 10),
             "tp2": round(max(tp2, 1e-12), 10),
@@ -454,9 +476,9 @@ class StrategyEngine:
             "window_candles": 96,
             "window_hours": 24.0,
             "leverage_range": "3x - 5x",
-            "zone_source": "GANAAS_HC_15M_1H",
-            "trend_counter": htf_opposed or btc_opposed,
-            "filter_path": f"GANAAS_HC[{direction}|1H:{h1_bias}|Score:{score}|Liq:{liq_m_str}]",
+            "zone_source": "GANAAS_HC_15M_1H_4H",
+            "trend_counter": h1_opposed or h4_opposed or btc_opposed,
+            "filter_path": f"GANAAS_HC[{direction}|1H:{h1_bias}|4H:{h4_bias}|Score:{score}|Liq:{liq_m_str}]",
             "chase_reasons": rejects,
             "reasons": reasons
             + [
@@ -538,11 +560,18 @@ class StrategyEngine:
         if side == "LONG":
             r = (cur - entry) / risk
             if sl > 0 and cur <= sl:
+                moved_up = sl >= entry * 0.999
+                adj_r = round(max((sl - entry) / risk, 0.0), 2) if moved_up else -1.0
+                msg = (
+                    "🔒 تم إغلاق الصفقة عند وقف التعادل/التأمين (0.0R+)."
+                    if moved_up
+                    else "❌ تم ضرب وقف الخسارة وإغلاق الصفقة."
+                )
                 return {
                     "action": "STOP_HIT",
                     "new_stop_loss": sl,
-                    "r_result": -1.0,
-                    "message": "❌ تم ضرب وقف الخسارة وإغلاق الصفقة.",
+                    "r_result": adj_r,
+                    "message": msg,
                 }
             if tp3 > 0 and cur >= tp3:
                 return {
@@ -565,7 +594,6 @@ class StrategyEngine:
                     "r_result": round(r, 2),
                     "message": "🏆 تحقق TP1 — انقل الوقف إلى التعادل.",
                 }
-            # Early momentum fade warning when in profit (>= 0.8R) and last 3 closed 15m candles turn red
             df_m15 = self._closed_df(self.prepare_dataframe(candles_15m))
             if r >= 0.8 and len(df_m15) >= 3:
                 c3 = df_m15["close"].iloc[-3:].to_numpy()
@@ -580,11 +608,18 @@ class StrategyEngine:
         else:
             r = (entry - cur) / risk
             if sl > 0 and cur >= sl:
+                moved_down = sl <= entry * 1.001
+                adj_r = round(max((entry - sl) / risk, 0.0), 2) if moved_down else -1.0
+                msg = (
+                    "🔒 تم إغلاق الصفقة عند وقف التعادل/التأمين (0.0R+)."
+                    if moved_down
+                    else "❌ تم ضرب وقف الخسارة وإغلاق الصفقة."
+                )
                 return {
                     "action": "STOP_HIT",
                     "new_stop_loss": sl,
-                    "r_result": -1.0,
-                    "message": "❌ تم ضرب وقف الخسارة وإغلاق الصفقة.",
+                    "r_result": adj_r,
+                    "message": msg,
                 }
             if tp3 > 0 and cur <= tp3:
                 return {
@@ -665,12 +700,14 @@ class StrategyEngine:
         obi_val, obi_lbl = self._order_book_imbalance(order_book)
         m15_metrics = self._m15_momentum_metrics(base_df, live_price=live_px)
         h1_bias = self._htf_bias(self.prepare_dataframe(ohlcv_1h))
+        h4_bias = self._htf_bias(self.prepare_dataframe(ohlcv_4h))
 
         long_res = self._evaluate_momentum_direction(
             "LONG",
             m15_metrics,
             session_info,
             h1_bias=h1_bias,
+            h4_bias=h4_bias,
             btc_bullish=btc_bullish,
             change_24h_pct=change_24h_pct,
             obi_val=obi_val,
@@ -681,6 +718,7 @@ class StrategyEngine:
             m15_metrics,
             session_info,
             h1_bias=h1_bias,
+            h4_bias=h4_bias,
             btc_bullish=btc_bullish,
             change_24h_pct=change_24h_pct,
             obi_val=obi_val,
@@ -712,7 +750,8 @@ class StrategyEngine:
 
         regime_str = f"{session_info.get('name')} | {best['mtf_summary']}"
         layer_intel_summary = (
-            f"{obi_lbl} | 1H:{h1_bias} | 24h:{f'{change_24h_pct:+.2f}%' if change_24h_pct is not None else 'N/A'} | "
+            f"{obi_lbl} | 1H:{h1_bias} | 4H:{h4_bias} | "
+            f"24h:{f'{change_24h_pct:+.2f}%' if change_24h_pct is not None else 'N/A'} | "
             f"Liq:${m15_metrics.get('instant_liquidity_usd', 0.0):,.0f}"
         )
 
@@ -720,7 +759,7 @@ class StrategyEngine:
             "quality": tier,
             "signal_label": best["signal_label"],
             "setup_type": best["setup_type"],
-            "timeframe": "15m + 1H (GANAAS - HC)",
+            "timeframe": "15m + 1H + 4H (GANAAS - HC)",
             "entry_low": best["entry_low"],
             "entry_high": best["entry_high"],
             "entry_status": best["entry_status"],
@@ -774,7 +813,7 @@ class StrategyEngine:
                 "score": score,
                 "setup_type": best["setup_type"],
                 "signal_label": best["signal_label"],
-                "timeframe": "15m + 1H (GANAAS - HC)",
+                "timeframe": "15m + 1H + 4H (GANAAS - HC)",
                 "entry_low": best["entry_low"],
                 "entry_high": best["entry_high"],
                 "entry_price": best["entry_price"],
@@ -811,7 +850,7 @@ class StrategyEngine:
             "score": score,
             "setup_type": best["setup_type"],
             "signal_label": best["signal_label"],
-            "timeframe": "15m + 1H (GANAAS - HC)",
+            "timeframe": "15m + 1H + 4H (GANAAS - HC)",
             "entry_low": best["entry_low"],
             "entry_high": best["entry_high"],
             "entry_price": best["entry_price"],
