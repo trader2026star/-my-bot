@@ -972,7 +972,10 @@ def configure_webhook():
 
 def get_session_summary_text():
     s = engine.get_session_status()
-    return f"🕒 الجلسة الحالية (UTC): <b>{s.get('name')}</b> (<code>{s.get('code')}</code>)"
+    return (
+        f"🕒 الجلسة الحالية (UTC): <b>{s.get('name')}</b> (<code>{s.get('code')}</code>) | "
+        f"نقاط التوقيت: <code>{s.get('timing_pts', 'N/A')}</code>"
+    )
 
 
 def decimals_for(price):
@@ -1021,6 +1024,9 @@ def monitor_tracked_positions(chat_id=None):
                 pos["symbol_raw"], timeframe="15m", limit=20, use_cache=True
             )
             tps = [pos["tp1"], pos["tp2"], pos["tp3"]]
+            if float(pos.get("tp4") or 0.0) > 0:
+                tps.append(float(pos["tp4"]))
+
             res = engine.evaluate_open_position(
                 direction=side,
                 entry_price=entry_px,
@@ -1048,6 +1054,7 @@ def monitor_tracked_positions(chat_id=None):
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
                 f"🎯 <b>نقطة الدخول المرجعية:</b> <code>{format_num(entry_px, d)}</code>\n"
                 f"🛑 <b>وقف الخسارة المحدّث:</b> <code>{format_num(new_sl, d)}</code>\n"
+                f"📈 <b>العائد الحالي:</b> <code>{r_val:+.2f}R</code>\n"
                 f"🏆 <b>TP1:</b> <code>{format_num(pos['tp1'], d)}</code> | 🥇 <b>TP2:</b> <code>{format_num(pos['tp2'], d)}</code> | 🚀 <b>TP3:</b> <code>{format_num(pos['tp3'], d)}</code>\n\n"
                 f"{res.get('message', '')}"
             )
@@ -1164,6 +1171,25 @@ def analyze_symbol(
 
         display_price = live_price if live_price > 0 else eval_price
         details = (signal or {}).get("details") or {}
+        bd = details.get("score_breakdown") or {}
+        pts_line = (
+            f"Trend: {bd.get('Trend_Pts', 'N/A')} | "
+            f"Mom: {bd.get('Momentum_Pts', 'N/A')} | "
+            f"Timing: {bd.get('Timing_Pts', 'N/A')}"
+        )
+        liq_usd_val = float(bd.get("Liquidity_USD") or 0.0)
+        liq_line = f"{bd.get('Liquidity_Dir', 'N/A')} (${liq_usd_val:,.0f})"
+        ext_pct = float(bd.get("Extension_From_Close_Pct") or 0.0)
+        chase_warn = ""
+        if (chg_24h is not None and chg_24h >= 12.0) or abs(ext_pct) >= (
+            MAX_EXTENSION_FROM_CLOSE_PCT * 0.7
+        ):
+            chg_txt = f"{chg_24h:+.2f}%" if chg_24h is not None else "N/A"
+            chase_warn = (
+                f"\n⚠️ <b>تحذير تشبع/مطاردة:</b> 24h={chg_txt} | "
+                f"امتداد عن الإغلاق={ext_pct:+.2f}%"
+            )
+
         try:
             sig_score = int((signal or {}).get("score") or 0)
         except Exception:
@@ -1242,7 +1268,9 @@ def analyze_symbol(
                 f"⏱ <b>الفريمات:</b> <code>1D + 4H + 1H + 15m</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
                 f"🧭 <b>السوينج والسيولة:</b> <code>{mtf_sum}</code>\n"
                 f"🌐 <b>بيانات لحظية:</b> <code>{layer_intel}</code>\n"
-                f"⭐ <b>قوة القرار:</b> <code>{sig_score}%</code>\n"
+                f"📌 <b>النقاط:</b> <code>{pts_line}</code>\n"
+                f"💧 <b>السيولة اللحظية:</b> <code>{liq_line}</code>\n"
+                f"⭐ <b>قوة القرار:</b> <code>{sig_score}%</code>{chase_warn}\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"🎯 <b>نطاق الدخول:</b> <code>{format_num(entry_low, d)}</code> - <code>{format_num(entry_high, d)}</code>\n"
                 f"🏆 <b>الهدف الأول (TP1):</b> <code>{format_num(tps[0], d)}</code>\n"
@@ -1283,13 +1311,14 @@ def analyze_symbol(
             diag_text = (
                 f"• السعر اللحظي (Live): {format_num(display_price, d_live)} | تغير 24h: {f'{chg_24h:+.2f}%' if chg_24h is not None else 'N/A'}\n"
                 f"• قوة القرار: {sig_score}% | الحالة: {details.get('regime', 'N/A')}\n"
+                f"• النقاط: {pts_line} | السيولة: {liq_line}\n"
                 f"• ملخص الفريمات/السيولة: {details.get('mtf_summary', 'N/A')}\n"
                 f"• نطاق الدخول: {format_num((signal or {}).get('entry_low'), d_live)} - {format_num((signal or {}).get('entry_high'), d_live)}\n"
                 f"• TP1: {format_num(tps[0], d_live)} | TP2: {format_num(tps[1], d_live)} | TP3: {format_num(tps[2], d_live)}\n"
                 f"• وقف الخسارة (SL): {format_num((signal or {}).get('stop_loss'), d_live)} | R:R: {(signal or {}).get('rr_ratio', 'N/A')}"
             )
             tg_send(
-                f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>\n"
+                f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>{chase_warn}\n"
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"📌 GANAAS - HC SWING (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
