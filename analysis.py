@@ -221,7 +221,6 @@ class StrategyEngine:
             return 0.0
 
     def _htf_bias(self, df_htf: pd.DataFrame, min_bars: int = 15) -> str:
-        """Determines higher-timeframe trend ('BULL', 'BEAR', 'NEUTRAL') from closed candles."""
         closed = self._closed_df(df_htf)
         if len(closed) < min_bars:
             return "NEUTRAL"
@@ -238,7 +237,6 @@ class StrategyEngine:
     def _evaluate_daily_key_levels(
         self, df_1d: pd.DataFrame, direction: str, ref_price: float
     ) -> Dict[str, Any]:
-        """Evaluates daily support/resistance context from closed 1D candles."""
         is_long = direction == "LONG"
         closed_1d = self._closed_df(df_1d)
         px = max(float(ref_price or 0.0), 1e-12)
@@ -302,7 +300,6 @@ class StrategyEngine:
     def _evaluate_1h_zone_touches(
         self, df_1h: pd.DataFrame, direction: str, ref_price: float
     ) -> Dict[str, Any]:
-        """Evaluates 1H support/resistance zone touches and closed-candle breakout/rejection."""
         is_long = direction == "LONG"
         closed_1h = self._closed_df(df_1h)
         px = max(float(ref_price or 0.0), 1e-12)
@@ -761,7 +758,6 @@ class StrategyEngine:
             trend_score = max(0, trend_score - 4)
             rejects.append(f"ضعف قوة الاتجاه ADX ({adx_val:.1f} < {self.min_adx:.1f})")
 
-        # شرط الشمعة المغلقة ومنع المطاردة بعد حركة تتجاوز الحد المسموح (10% افتراضياً)
         ext_from_close_pct = ((px - closed_px) / max(closed_px, 1e-12)) * 100.0
         extended_late = False
         if is_long and ext_from_close_pct > self.max_extension_from_close_pct:
@@ -775,7 +771,6 @@ class StrategyEngine:
                 f"تأخر الدخول: السعر هبط {-ext_from_close_pct:+.2f}% عن الشمعة المغلقة (> {self.max_extension_from_close_pct:.1f}%)"
             )
 
-        # طبقة المستويات اليومية (Daily Key Levels)
         d1_levels = m15_metrics.get("d1_levels") or {}
         d1_bonus = int(d1_levels.get("key_level_bonus") or 0)
         d1_reject = d1_levels.get("key_level_reject")
@@ -785,7 +780,6 @@ class StrategyEngine:
         if d1_reject:
             rejects.append(str(d1_reject))
 
-        # طبقة مناطق ولمسات فريم الساعة (1H Zone Touches)
         h1_zones = m15_metrics.get("h1_zones") or {}
         h1_bonus = int(h1_zones.get("h1_bonus") or 0)
         h1_reason = h1_zones.get("h1_reason")
@@ -874,7 +868,6 @@ class StrategyEngine:
         else:
             liq_score = 3 if rvol >= self.min_rvol else 1
 
-        # فلتر الحد الأدنى للسيولة اللحظية
         if self.min_liquidity_usd > 0 and liq_usd < self.min_liquidity_usd:
             penalty_score += 14
             rejects.append(
@@ -921,7 +914,6 @@ class StrategyEngine:
         risk_pct = (risk_dist / max(entry, 1e-12)) * 100.0
         rr3 = abs(tp3 - entry) / max(risk_dist, 1e-12)
 
-        # عقوبة الوقف الواسع (> 6%)
         if risk_pct > 6.0:
             stop_pen = int(min(14, round((risk_pct - 6.0) * 3.5)))
             penalty_score += stop_pen
@@ -1054,6 +1046,13 @@ class StrategyEngine:
                 "H1_Zone_Touches": h1_zones,
                 "Impulse_Spike": impulse_spike,
                 "Penalty_Score": penalty_score,
+                "Trend_Pts": trend_pts,
+                "Momentum_Pts": mom_pts,
+                "Timing_Pts": timing_pts,
+                "Session_Name": session_info.get("name", ""),
+                "Liquidity_USD": round(liq_usd, 2),
+                "Liquidity_Dir": liq_dir_txt,
+                "Extension_From_Close_Pct": round(ext_from_close_pct, 2),
             },
         }
 
@@ -1169,6 +1168,18 @@ class StrategyEngine:
                         "r_result": round(r, 2),
                         "message": "⚠️ فتور زخم صاعد (3 شموع هابطة متتالية) — فكّر في تأمين الربح.",
                     }
+            if r >= 0.6 and len(df_m15) >= 4:
+                v_prev = float(df_m15["volume"].iloc[-4:-1].mean())
+                v_last = float(df_m15["volume"].iloc[-1])
+                c_last = float(df_m15["close"].iloc[-1])
+                o_last = float(df_m15["open"].iloc[-1])
+                if c_last < o_last and v_prev > 0 and v_last < v_prev * 0.55:
+                    return {
+                        "action": "LIQUIDITY_EXIT",
+                        "new_stop_loss": max(sl, entry),
+                        "r_result": round(r, 2),
+                        "message": "💧 خروج/فتور سيولة بعد ربح — يُنصح بتأمين الربح أو الخروج الجزئي.",
+                    }
         else:
             r = (entry - cur) / risk
             if sl > 0 and cur >= sl:
@@ -1216,6 +1227,18 @@ class StrategyEngine:
                         "new_stop_loss": min(sl, entry) if sl else entry,
                         "r_result": round(r, 2),
                         "message": "⚠️ فتور زخم هابط (3 شموع صاعدة متتالية) — فكّر في تأمين الربح.",
+                    }
+            if r >= 0.6 and len(df_m15) >= 4:
+                v_prev = float(df_m15["volume"].iloc[-4:-1].mean())
+                v_last = float(df_m15["volume"].iloc[-1])
+                c_last = float(df_m15["close"].iloc[-1])
+                o_last = float(df_m15["open"].iloc[-1])
+                if c_last > o_last and v_prev > 0 and v_last < v_prev * 0.55:
+                    return {
+                        "action": "LIQUIDITY_EXIT",
+                        "new_stop_loss": min(sl, entry) if sl else entry,
+                        "r_result": round(r, 2),
+                        "message": "💧 خروج/فتور سيولة بعد ربح — يُنصح بتأمين الربح أو الخروج الجزئي.",
                     }
         return hold
 
