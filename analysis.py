@@ -16,8 +16,8 @@ class StrategyEngine:
     - 1D: General market trend & daily key levels context.
     - 4H: Breakout/rejection confirmed by closed candle (avoids mid-candle wick traps).
     - 1H: Trend / shift confirmation, close breakout/rejection, and zone touch count.
-    - 15m: Entry refinement after BOS or CHoCH + retest, impulse guard, with stop-loss beyond liquidity sweep
-      and volatility-aware buffer.
+    - 15m: Entry refinement after BOS or CHoCH + retest, impulse guard, liquidity floor,
+      wide-stop penalty, and stop-loss beyond liquidity sweep with volatility-aware buffer.
     """
 
     def __init__(
@@ -35,6 +35,7 @@ class StrategyEngine:
         require_4h_close_confirm: bool = True,
         require_retest_and_structure: bool = True,
         max_extension_from_close_pct: float = 10.0,
+        min_liquidity_usd: float = 50000.0,
     ) -> None:
         self.capital = max(float(capital or 10000.0), 100.0)
         risk = float(risk_per_trade if risk_per_trade is not None else 0.015)
@@ -60,6 +61,7 @@ class StrategyEngine:
         self.max_extension_from_close_pct = max(
             float(max_extension_from_close_pct or 10.0), 1.0
         )
+        self.min_liquidity_usd = max(float(min_liquidity_usd or 50000.0), 0.0)
 
         self.min_funding_rate = -0.0015
         self.max_funding_rate = 0.0015
@@ -686,12 +688,14 @@ class StrategyEngine:
 
         reasons: List[str] = []
         rejects: List[str] = []
+        penalty_score = 0
 
         d1_aligned = (is_long and d1_bias == "BULL") or ((not is_long) and d1_bias == "BEAR")
         d1_opposed = (is_long and d1_bias == "BEAR") or ((not is_long) and d1_bias == "BULL")
 
         h4_aligned = (is_long and h4_bias == "BULL") or ((not is_long) and h4_bias == "BEAR")
         h4_opposed = (is_long and h4_bias == "BEAR") or ((not is_long) and h4_bias == "BULL")
+        h4_neutral = h4_bias == "NEUTRAL"
 
         h1_aligned = (is_long and h1_bias == "BULL") or ((not is_long) and h1_bias == "BEAR")
         h1_opposed = (is_long and h1_bias == "BEAR") or ((not is_long) and h1_bias == "BULL")
@@ -722,6 +726,9 @@ class StrategyEngine:
             trend_score = max(0, trend_score - 12)
             if not self.allow_counter_trend:
                 rejects.append(f"مخالفة إطار 4 ساعات (4H: {h4_bias})")
+        elif h4_neutral:
+            penalty_score += 10
+            reasons.append("تنبيه: إطار 4 ساعات محايد (4H: NEUTRAL) — خصم نقاط")
 
         if h1_aligned:
             trend_score += 5
@@ -867,54 +874,14 @@ class StrategyEngine:
         else:
             liq_score = 3 if rvol >= self.min_rvol else 1
 
+        # فلتر الحد الأدنى للسيولة اللحظية
+        if self.min_liquidity_usd > 0 and liq_usd < self.min_liquidity_usd:
+            penalty_score += 14
+            rejects.append(
+                f"سيولة لحظية ضعيفة (${liq_usd:,.0f} < ${self.min_liquidity_usd:,.0f})"
+            )
+
         struct_bonus = (8 if struct_ok else 0) + (7 if retest_ready else 0)
-        score = min(
-            100,
-            max(
-                0,
-                6
-                + trend_score
-                + mom_score
-                + timing_score
-                + liq_score
-                + struct_bonus
-                + d1_bonus
-                + h1_bonus,
-            ),
-        )
-
-        trend_pts = (
-            "3 / 3"
-            if (d1_aligned and h4_aligned and h1_aligned)
-            else ("3 / 2" if (h4_aligned and h1_aligned) else "3 / 1")
-        )
-
-        reasons.append(
-            f"حركة 15m المغلقة: {frame_move:+.2f}% | شموع متوافقة: {bull_4 if is_long else bear_4}/4"
-        )
-        if change_24h_pct is not None:
-            reasons.append(f"تغير 24h: {change_24h_pct:+.2f}%")
-            if is_long and change_24h_pct > self.max_24h_chase_pct:
-                rejects.append(
-                    f"ارتفاع 24h مرتفع ({change_24h_pct:+.2f}%) — تجنب مطاردة القمة"
-                )
-        reasons.append(
-            f"نقاط الترند: {trend_pts} | نقاط الزخم: {mom_pts} | نقاط التوقيت: {timing_pts}"
-        )
-        reasons.append(f"الجلسة: {session_info.get('name')} ({session_info.get('note')})")
-
-        if not liq_inflow:
-            rejects.append("السيولة ليست داخلة بوضوح في اتجاه الصفقة")
-
-        if funding_rate is not None:
-            fr = float(funding_rate)
-            if is_long and fr > self.max_funding_rate:
-                rejects.append("Funding مرتفع ضد صفقة LONG")
-            if (not is_long) and fr < self.min_funding_rate:
-                rejects.append("Funding سلبي بشدة ضد صفقة SHORT")
-
-        if oi_change_pct is not None:
-            reasons.append(f"تغير OI المرجعي: {float(oi_change_pct):+.2f}%")
 
         entry = closed_px
         vol_buffer_pct = min(max(atr_pct * 0.45, 0.45), 2.5)
@@ -953,6 +920,61 @@ class StrategyEngine:
 
         risk_pct = (risk_dist / max(entry, 1e-12)) * 100.0
         rr3 = abs(tp3 - entry) / max(risk_dist, 1e-12)
+
+        # عقوبة الوقف الواسع (> 6%)
+        if risk_pct > 6.0:
+            stop_pen = int(min(14, round((risk_pct - 6.0) * 3.5)))
+            penalty_score += stop_pen
+            reasons.append(f"تنبيه: وقف واسع ({risk_pct:.2f}%) — خصم {stop_pen} نقاط")
+
+        score = min(
+            100,
+            max(
+                0,
+                6
+                + trend_score
+                + mom_score
+                + timing_score
+                + liq_score
+                + struct_bonus
+                + d1_bonus
+                + h1_bonus
+                - penalty_score,
+            ),
+        )
+
+        trend_pts = (
+            "3 / 3"
+            if (d1_aligned and h4_aligned and h1_aligned)
+            else ("3 / 2" if (h4_aligned and h1_aligned) else "3 / 1")
+        )
+
+        reasons.append(
+            f"حركة 15m المغلقة: {frame_move:+.2f}% | شموع متوافقة: {bull_4 if is_long else bear_4}/4"
+        )
+        if change_24h_pct is not None:
+            reasons.append(f"تغير 24h: {change_24h_pct:+.2f}%")
+            if is_long and change_24h_pct > self.max_24h_chase_pct:
+                rejects.append(
+                    f"ارتفاع 24h مرتفع ({change_24h_pct:+.2f}%) — تجنب مطاردة القمة"
+                )
+        reasons.append(
+            f"نقاط الترند: {trend_pts} | نقاط الزخم: {mom_pts} | نقاط التوقيت: {timing_pts}"
+        )
+        reasons.append(f"الجلسة: {session_info.get('name')} ({session_info.get('note')})")
+
+        if not liq_inflow:
+            rejects.append("السيولة ليست داخلة بوضوح في اتجاه الصفقة")
+
+        if funding_rate is not None:
+            fr = float(funding_rate)
+            if is_long and fr > self.max_funding_rate:
+                rejects.append("Funding مرتفع ضد صفقة LONG")
+            if (not is_long) and fr < self.min_funding_rate:
+                rejects.append("Funding سلبي بشدة ضد صفقة SHORT")
+
+        if oi_change_pct is not None:
+            reasons.append(f"تغير OI المرجعي: {float(oi_change_pct):+.2f}%")
 
         if risk_pct > self.max_stop_pct:
             rejects.append(f"الوقف أعلى من الحد ({risk_pct:.2f}% > {self.max_stop_pct:.2f}%)")
@@ -1031,6 +1053,7 @@ class StrategyEngine:
                 "Daily_Key_Levels": d1_levels,
                 "H1_Zone_Touches": h1_zones,
                 "Impulse_Spike": impulse_spike,
+                "Penalty_Score": penalty_score,
             },
         }
 
