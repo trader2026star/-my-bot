@@ -12,11 +12,11 @@ logger = logging.getLogger("GanaasHcEngine")
 
 class StrategyEngine:
     """
-    GANAAS - HC Swing Engine (1D Trend + 4H Close Confirmation + 1H Shift + 15m Retest & BOS/CHoCH):
-    - 1D: General market trend.
+    GANAAS - HC Swing Engine (1D Trend + 4H Close Confirmation + 1H Shift & Zones + 15m Retest & BOS/CHoCH):
+    - 1D: General market trend & daily key levels context.
     - 4H: Breakout/rejection confirmed by closed candle (avoids mid-candle wick traps).
-    - 1H: Trend / shift confirmation and retest level context.
-    - 15m: Entry refinement after BOS or CHoCH + retest, with stop-loss beyond liquidity sweep
+    - 1H: Trend / shift confirmation, close breakout/rejection, and zone touch count.
+    - 15m: Entry refinement after BOS or CHoCH + retest, impulse guard, with stop-loss beyond liquidity sweep
       and volatility-aware buffer.
     """
 
@@ -232,6 +232,147 @@ class StrategyEngine:
         if px < ema20 and ema20 <= ema50:
             return "BEAR"
         return "NEUTRAL"
+
+    def _evaluate_daily_key_levels(
+        self, df_1d: pd.DataFrame, direction: str, ref_price: float
+    ) -> Dict[str, Any]:
+        """Evaluates daily support/resistance context from closed 1D candles."""
+        is_long = direction == "LONG"
+        closed_1d = self._closed_df(df_1d)
+        px = max(float(ref_price or 0.0), 1e-12)
+        if len(closed_1d) < 5:
+            return {
+                "daily_high": None,
+                "daily_low": None,
+                "key_level_bonus": 0,
+                "key_level_reject": None,
+                "key_level_reason": None,
+            }
+
+        h = closed_1d["high"].astype(float).to_numpy()
+        l = closed_1d["low"].astype(float).to_numpy()
+        c = closed_1d["close"].astype(float).to_numpy()
+
+        lookback = min(len(closed_1d) - 1, 20)
+        daily_high = (
+            float(np.max(h[-(lookback + 1) : -1])) if lookback >= 1 else float(h[-1])
+        )
+        daily_low = (
+            float(np.min(l[-(lookback + 1) : -1])) if lookback >= 1 else float(l[-1])
+        )
+        last_d_close = float(c[-1])
+
+        bonus = 0
+        reject = None
+        reason = None
+
+        if is_long:
+            dist_to_res_pct = ((daily_high - px) / max(px, 1e-12)) * 100.0
+            dist_to_sup_pct = ((px - daily_low) / max(daily_low, 1e-12)) * 100.0
+            if last_d_close > daily_high * 0.998:
+                bonus = 5
+                reason = f"اختراق/إغلاق يومي فوق مستوى {daily_high:.6f}"
+            elif 0.0 <= dist_to_res_pct <= 1.8:
+                reject = f"قرب مقاومة يومية ({daily_high:.6f}) بدون اختراق مؤكد"
+            elif dist_to_sup_pct <= 3.5:
+                bonus = 3
+                reason = f"قرب منطقة دعم/تجميع يومية ({daily_low:.6f})"
+        else:
+            dist_to_sup_pct = ((px - daily_low) / max(px, 1e-12)) * 100.0
+            dist_to_res_pct = ((daily_high - px) / max(daily_high, 1e-12)) * 100.0
+            if last_d_close < daily_low * 1.002:
+                bonus = 5
+                reason = f"كسر/إغلاق يومي أسفل مستوى {daily_low:.6f}"
+            elif 0.0 <= dist_to_sup_pct <= 1.8:
+                reject = f"قرب دعم يومي ({daily_low:.6f}) بدون كسر مؤكد"
+            elif dist_to_res_pct <= 3.5:
+                bonus = 3
+                reason = f"قرب منطقة مقاومة/توزيع يومية ({daily_high:.6f})"
+
+        return {
+            "daily_high": round(daily_high, 10),
+            "daily_low": round(daily_low, 10),
+            "key_level_bonus": bonus,
+            "key_level_reject": reject,
+            "key_level_reason": reason,
+        }
+
+    def _evaluate_1h_zone_touches(
+        self, df_1h: pd.DataFrame, direction: str, ref_price: float
+    ) -> Dict[str, Any]:
+        """Evaluates 1H support/resistance zone touches and closed-candle breakout/rejection."""
+        is_long = direction == "LONG"
+        closed_1h = self._closed_df(df_1h)
+        px = max(float(ref_price or 0.0), 1e-12)
+        if len(closed_1h) < 10:
+            return {
+                "h1_zone_state": "NONE",
+                "h1_touches": 0,
+                "h1_bonus": 0,
+                "h1_warning": None,
+                "h1_reason": None,
+            }
+
+        h = closed_1h["high"].astype(float).to_numpy()
+        l = closed_1h["low"].astype(float).to_numpy()
+        c = closed_1h["close"].astype(float).to_numpy()
+
+        win = min(len(closed_1h) - 1, 36)
+        zone_high = float(np.max(h[-(win + 1) : -1]))
+        zone_low = float(np.min(l[-(win + 1) : -1]))
+        last_close = float(c[-1])
+        tol = 0.008
+
+        if is_long:
+            res_touches = int(np.sum(h[-(win + 1) : -1] >= zone_high * (1.0 - tol)))
+            sup_touches = int(np.sum(l[-(win + 1) : -1] <= zone_low * (1.0 + tol)))
+            if last_close > zone_high:
+                state = "H1_BREAKOUT_CLOSE"
+                touches = res_touches
+                bonus = 4 if touches <= 5 else 1
+                reason = f"إغلاق 1H فوق مقاومة ({zone_high:.6f}) | لمسات: {touches}"
+                warn = "منطقة مقاومة 1H مستنزفة بكثرة لمسات" if touches >= 6 else None
+            elif px <= zone_low * (1.0 + tol * 1.5) and last_close >= zone_low * 0.996:
+                state = "H1_SUPPORT_ZONE"
+                touches = sup_touches
+                bonus = 3 if 2 <= touches <= 5 else 0
+                reason = f"وصول لدعم 1H ({zone_low:.6f}) | لمسات: {touches}"
+                warn = "كثرة لمسات دعم 1H ترفع خطر الكسر" if touches >= 6 else None
+            else:
+                state = "NONE"
+                touches = max(res_touches, sup_touches)
+                bonus = 0
+                reason = None
+                warn = None
+        else:
+            sup_touches = int(np.sum(l[-(win + 1) : -1] <= zone_low * (1.0 + tol)))
+            res_touches = int(np.sum(h[-(win + 1) : -1] >= zone_high * (1.0 - tol)))
+            if last_close < zone_low:
+                state = "H1_BREAKDOWN_CLOSE"
+                touches = sup_touches
+                bonus = 4 if touches <= 5 else 1
+                reason = f"إغلاق 1H أسفل دعم ({zone_low:.6f}) | لمسات: {touches}"
+                warn = "منطقة دعم 1H مستنزفة بكثرة لمسات" if touches >= 6 else None
+            elif px >= zone_high * (1.0 - tol * 1.5) and last_close <= zone_high * 1.004:
+                state = "H1_RESISTANCE_ZONE"
+                touches = res_touches
+                bonus = 3 if 2 <= touches <= 5 else 0
+                reason = f"وصول لمقاومة 1H ({zone_high:.6f}) | لمسات: {touches}"
+                warn = "كثرة لمسات مقاومة 1H ترفع خطر الاختراق" if touches >= 6 else None
+            else:
+                state = "NONE"
+                touches = max(res_touches, sup_touches)
+                bonus = 0
+                reason = None
+                warn = None
+
+        return {
+            "h1_zone_state": state,
+            "h1_touches": touches,
+            "h1_bonus": bonus,
+            "h1_warning": warn,
+            "h1_reason": reason,
+        }
 
     def _evaluate_4h_confirmation(
         self, df_4h: pd.DataFrame, direction: str, live_price: float = 0.0
@@ -472,6 +613,7 @@ class StrategyEngine:
         ema_dist_pct = ((closed_px - ema20_15m) / max(ema20_15m, 1e-12)) * 100.0
         adx_val = self.calculate_adx(df_m15, period=14)
         atr_pct = self.calculate_atr_pct(df_m15, period=14)
+        impulse_spike = bool(rvol >= 3.5 and abs(frame_move_pct) >= 2.5)
 
         return {
             "price": px,
@@ -489,6 +631,7 @@ class StrategyEngine:
             "ema_dist_pct": round(ema_dist_pct, 2),
             "adx": adx_val,
             "atr_pct": atr_pct,
+            "impulse_spike": impulse_spike,
         }
 
     def _signal_label(self, direction: str, score: int, accepted: bool = True) -> str:
@@ -513,6 +656,7 @@ class StrategyEngine:
         change_24h_pct: Optional[float] = None,
         obi_val: Optional[float] = None,
         funding_rate: Optional[float] = None,
+        oi_change_pct: Optional[float] = None,
     ) -> Dict[str, Any]:
         is_long = direction == "LONG"
         px = max(float(m15_metrics.get("price") or 0.0), 1e-12)
@@ -530,6 +674,7 @@ class StrategyEngine:
         ema_dist_pct = float(m15_metrics.get("ema_dist_pct") or 0.0)
         adx_val = float(m15_metrics.get("adx") or 0.0)
         atr_pct = float(m15_metrics.get("atr_pct") or 1.5)
+        impulse_spike = bool(m15_metrics.get("impulse_spike"))
 
         h4_bias = str(h4_info.get("h4_bias") or "NEUTRAL")
         h4_closed_ok = bool(h4_info.get("h4_closed_confirmed"))
@@ -623,6 +768,29 @@ class StrategyEngine:
                 f"تأخر الدخول: السعر هبط {-ext_from_close_pct:+.2f}% عن الشمعة المغلقة (> {self.max_extension_from_close_pct:.1f}%)"
             )
 
+        # طبقة المستويات اليومية (Daily Key Levels)
+        d1_levels = m15_metrics.get("d1_levels") or {}
+        d1_bonus = int(d1_levels.get("key_level_bonus") or 0)
+        d1_reject = d1_levels.get("key_level_reject")
+        d1_reason = d1_levels.get("key_level_reason")
+        if d1_reason:
+            reasons.append(str(d1_reason))
+        if d1_reject:
+            rejects.append(str(d1_reject))
+
+        # طبقة مناطق ولمسات فريم الساعة (1H Zone Touches)
+        h1_zones = m15_metrics.get("h1_zones") or {}
+        h1_bonus = int(h1_zones.get("h1_bonus") or 0)
+        h1_reason = h1_zones.get("h1_reason")
+        h1_warn = h1_zones.get("h1_warning")
+        if h1_reason:
+            reasons.append(str(h1_reason))
+        if h1_warn:
+            reasons.append(f"تنبيه: {h1_warn}")
+
+        if impulse_spike:
+            reasons.append(f"اندفاع/بامب مبكر (IMPULSE_SPIKE): RVOL {rvol:.2f}x")
+
         if btc_bullish is not None:
             if btc_aligned:
                 reasons.append("اتجاه BTC داعم للصفقة")
@@ -702,7 +870,17 @@ class StrategyEngine:
         struct_bonus = (8 if struct_ok else 0) + (7 if retest_ready else 0)
         score = min(
             100,
-            max(0, 6 + trend_score + mom_score + timing_score + liq_score + struct_bonus),
+            max(
+                0,
+                6
+                + trend_score
+                + mom_score
+                + timing_score
+                + liq_score
+                + struct_bonus
+                + d1_bonus
+                + h1_bonus,
+            ),
         )
 
         trend_pts = (
@@ -711,7 +889,9 @@ class StrategyEngine:
             else ("3 / 2" if (h4_aligned and h1_aligned) else "3 / 1")
         )
 
-        reasons.append(f"حركة 15m المغلقة: {frame_move:+.2f}% | شموع متوافقة: {bull_4 if is_long else bear_4}/4")
+        reasons.append(
+            f"حركة 15m المغلقة: {frame_move:+.2f}% | شموع متوافقة: {bull_4 if is_long else bear_4}/4"
+        )
         if change_24h_pct is not None:
             reasons.append(f"تغير 24h: {change_24h_pct:+.2f}%")
             if is_long and change_24h_pct > self.max_24h_chase_pct:
@@ -732,6 +912,9 @@ class StrategyEngine:
                 rejects.append("Funding مرتفع ضد صفقة LONG")
             if (not is_long) and fr < self.min_funding_rate:
                 rejects.append("Funding سلبي بشدة ضد صفقة SHORT")
+
+        if oi_change_pct is not None:
+            reasons.append(f"تغير OI المرجعي: {float(oi_change_pct):+.2f}%")
 
         entry = closed_px
         vol_buffer_pct = min(max(atr_pct * 0.45, 0.45), 2.5)
@@ -845,6 +1028,9 @@ class StrategyEngine:
                 "Liquidity_Flow": liq_pct,
                 "Session_Timing": 100 if session_info.get("active") else 40,
                 "Risk_Reward": int(min(100, rr3 * 40)),
+                "Daily_Key_Levels": d1_levels,
+                "H1_Zone_Touches": h1_zones,
+                "Impulse_Spike": impulse_spike,
             },
         }
 
@@ -1065,6 +1251,20 @@ class StrategyEngine:
         d1_bias = self._htf_bias(df_1d, min_bars=10)
         h1_bias = self._htf_bias(df_1h, min_bars=12)
 
+        long_d1_levels = self._evaluate_daily_key_levels(df_1d, "LONG", closed_px)
+        short_d1_levels = self._evaluate_daily_key_levels(df_1d, "SHORT", closed_px)
+
+        long_h1_zones = self._evaluate_1h_zone_touches(df_1h, "LONG", closed_px)
+        short_h1_zones = self._evaluate_1h_zone_touches(df_1h, "SHORT", closed_px)
+
+        m15_metrics_long = dict(m15_metrics)
+        m15_metrics_long["d1_levels"] = long_d1_levels
+        m15_metrics_long["h1_zones"] = long_h1_zones
+
+        m15_metrics_short = dict(m15_metrics)
+        m15_metrics_short["d1_levels"] = short_d1_levels
+        m15_metrics_short["h1_zones"] = short_h1_zones
+
         long_4h = self._evaluate_4h_confirmation(df_4h, "LONG", live_price=closed_px)
         short_4h = self._evaluate_4h_confirmation(df_4h, "SHORT", live_price=closed_px)
 
@@ -1077,7 +1277,7 @@ class StrategyEngine:
 
         long_res = self._evaluate_swing_direction(
             "LONG",
-            m15_metrics,
+            m15_metrics_long,
             long_15m,
             long_4h,
             session_info,
@@ -1087,10 +1287,11 @@ class StrategyEngine:
             change_24h_pct=change_24h_pct,
             obi_val=obi_val,
             funding_rate=funding_rate,
+            oi_change_pct=oi_change_pct,
         )
         short_res = self._evaluate_swing_direction(
             "SHORT",
-            m15_metrics,
+            m15_metrics_short,
             short_15m,
             short_4h,
             session_info,
@@ -1100,6 +1301,7 @@ class StrategyEngine:
             change_24h_pct=change_24h_pct,
             obi_val=obi_val,
             funding_rate=funding_rate,
+            oi_change_pct=oi_change_pct,
         )
 
         candidates = [long_res, short_res]
