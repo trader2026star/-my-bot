@@ -17,7 +17,7 @@ class StrategyEngine:
     - 4H: Breakout/rejection confirmed by closed candle (avoids mid-candle wick traps).
     - 1H: Trend / shift confirmation, close breakout/rejection, and zone touch count.
     - 15m: Entry refinement after BOS or CHoCH + retest, impulse guard, liquidity floor,
-      wide-stop penalty, and stop-loss beyond liquidity sweep with volatility-aware buffer.
+      wide-stop penalty, dynamic chase-liquidity gate, and stop-loss beyond liquidity sweep.
     """
 
     def __init__(
@@ -411,16 +411,16 @@ class StrategyEngine:
             closed_breakout = last_close > ref_high
             sweep_detected = bool(np.any(l[-4:] < ref_low) and last_close > ref_low)
             retest_level = ref_high if closed_breakout else (ref_low if sweep_detected else ref_high)
-            dist_to_retest_pct = abs(px - retest_level) / max(retest_level, 1e-12) * 100.0
+            dist_to_retest_pct = ((px - retest_level) / max(retest_level, 1e-12)) * 100.0
             retest_ready = bool(
                 (closed_breakout or sweep_detected)
                 and px >= retest_level * 0.992
-                and dist_to_retest_pct <= 4.5
+                and abs(dist_to_retest_pct) <= 4.5
             )
             confirmed = bool(closed_breakout or (sweep_detected and prev_close <= ref_low * 1.005))
             sweep_stop = min(sweep_low, ref_low) if sweep_detected else sweep_low
             note = (
-                f"إغلاق 4H مؤكد أعلى {ref_high:.6f} (إعادة اختبار حول {retest_level:.6f})"
+                f"إغلاق 4H مؤكد أعلى {ref_high:.6f} (يبعد {dist_to_retest_pct:+.2f}% عن الاختراق)"
                 if closed_breakout
                 else (
                     f"سحب سيولة سفلي على 4H وإغلاق أعلى {ref_low:.6f}"
@@ -432,16 +432,16 @@ class StrategyEngine:
             closed_breakdown = last_close < ref_low
             sweep_detected = bool(np.any(h[-4:] > ref_high) and last_close < ref_high)
             retest_level = ref_low if closed_breakdown else (ref_high if sweep_detected else ref_low)
-            dist_to_retest_pct = abs(px - retest_level) / max(retest_level, 1e-12) * 100.0
+            dist_to_retest_pct = ((px - retest_level) / max(retest_level, 1e-12)) * 100.0
             retest_ready = bool(
                 (closed_breakdown or sweep_detected)
                 and px <= retest_level * 1.008
-                and dist_to_retest_pct <= 4.5
+                and abs(dist_to_retest_pct) <= 4.5
             )
             confirmed = bool(closed_breakdown or (sweep_detected and prev_close >= ref_high * 0.995))
             sweep_stop = max(sweep_high, ref_high) if sweep_detected else sweep_high
             note = (
-                f"إغلاق 4H مؤكد أسفل {ref_low:.6f} (إعادة اختبار حول {retest_level:.6f})"
+                f"إغلاق 4H مؤكد أسفل {ref_low:.6f} (يبعد {dist_to_retest_pct:+.2f}% عن الكسر)"
                 if closed_breakdown
                 else (
                     f"سحب سيولة علوي على 4H وإغلاق أسفل {ref_high:.6f}"
@@ -715,6 +715,9 @@ class StrategyEngine:
             trend_score = max(0, trend_score - 8)
             if not self.allow_counter_trend:
                 rejects.append(f"مخالفة الاتجاه العام اليومي (1D: {d1_bias})")
+        else:
+            penalty_score += 4
+            reasons.append("تنبيه: الإطار اليومي محايد (1D: NEUTRAL)")
 
         if h4_aligned:
             trend_score += 8
@@ -874,6 +877,17 @@ class StrategyEngine:
                 f"سيولة لحظية ضعيفة (${liq_usd:,.0f} < ${self.min_liquidity_usd:,.0f})"
             )
 
+        if change_24h_pct is not None and is_long and change_24h_pct >= 12.0:
+            liq_floor_surge = max(self.min_liquidity_usd * 1.5, 75000.0)
+            if liq_usd < liq_floor_surge:
+                penalty_score += 8
+                rejects.append(
+                    f"سيولة محدودة مع قفزة 24h ({change_24h_pct:+.2f}%) — خطر انزلاق سعري"
+                )
+            if not d1_aligned:
+                penalty_score += 6
+                reasons.append("تنبيه: صعود 24h قوي بدون دعم الإطار اليومي 1D")
+
         struct_bonus = (8 if struct_ok else 0) + (7 if retest_ready else 0)
 
         entry = closed_px
@@ -914,10 +928,13 @@ class StrategyEngine:
         risk_pct = (risk_dist / max(entry, 1e-12)) * 100.0
         rr3 = abs(tp3 - entry) / max(risk_dist, 1e-12)
 
+        # تشديد عقوبة الوقف الواسع ورفض التلقائي الحرج (> 7.5%)
         if risk_pct > 6.0:
-            stop_pen = int(min(14, round((risk_pct - 6.0) * 3.5)))
+            stop_pen = int(min(18, round((risk_pct - 6.0) * 4.5)))
             penalty_score += stop_pen
             reasons.append(f"تنبيه: وقف واسع ({risk_pct:.2f}%) — خصم {stop_pen} نقاط")
+        if risk_pct > min(self.max_stop_pct * 0.8, 7.5):
+            rejects.append(f"الوقف قريب من الحد الأقصى الخطير ({risk_pct:.2f}%)")
 
         score = min(
             100,
@@ -1354,11 +1371,15 @@ class StrategyEngine:
         qualified = [
             x for x in candidates if x["score"] >= self.min_score and not x["chase_reasons"]
         ]
-        best = (
-            max(qualified, key=lambda x: x["score"])
-            if qualified
-            else max(candidates, key=lambda x: x["score"])
-        )
+        if qualified:
+            best = max(qualified, key=lambda x: x["score"])
+        else:
+            if h1_bias == "BULL" and not self.allow_counter_trend:
+                best = long_res
+            elif h1_bias == "BEAR" and not self.allow_counter_trend:
+                best = short_res
+            else:
+                best = max(candidates, key=lambda x: x["score"])
 
         chosen, score = best["direction"], int(best["score"])
         tier = self._quality_tier(score)
