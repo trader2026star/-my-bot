@@ -81,6 +81,7 @@ REQUIRE_RETEST_AND_STRUCTURE = os.environ.get(
 MAX_EXTENSION_FROM_CLOSE_PCT = float(
     os.environ.get("MAX_EXTENSION_FROM_CLOSE_PCT", "10.0")
 )
+MIN_LIQUIDITY_USD = float(os.environ.get("MIN_LIQUIDITY_USD", "50000.0"))
 
 DAILY_REPORT_SECONDS = int(os.environ.get("DAILY_REPORT_SECONDS", str(86400)))
 FIVE_DAY_REPORT_SECONDS = int(os.environ.get("FIVE_DAY_REPORT_SECONDS", str(86400 * 5)))
@@ -99,6 +100,7 @@ engine = StrategyEngine(
     require_4h_close_confirm=REQUIRE_4H_CLOSE_CONFIRM,
     require_retest_and_structure=REQUIRE_RETEST_AND_STRUCTURE,
     max_extension_from_close_pct=MAX_EXTENSION_FROM_CLOSE_PCT,
+    min_liquidity_usd=MIN_LIQUIDITY_USD,
 )
 
 db_lock = threading.RLock()
@@ -1141,7 +1143,7 @@ def analyze_symbol(
         if not manual and funding is not None and funding > MAX_FUNDING_RATE_8H:
             return False, None
 
-        ob_data = fetch_order_book_if_available(resolved) if manual else None
+        ob_data = fetch_order_book_if_available(resolved)
         sym_open_count = _count_symbol_positions(resolved)
 
         _inc_stat("scanned_pairs", 1)
@@ -1515,6 +1517,7 @@ def index():
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "max_stop_pct": MAX_STOP_PCT,
             "max_extension_from_close_pct": MAX_EXTENSION_FROM_CLOSE_PCT,
+            "min_liquidity_usd": MIN_LIQUIDITY_USD,
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
             "stats": stats_snap,
         }
