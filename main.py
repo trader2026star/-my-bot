@@ -1153,6 +1153,9 @@ def analyze_symbol(
             asset_type=asset_type,
             btc_bullish=btc_bullish,
             funding_rate=funding,
+            oi_change_pct=(
+                round(funding * 1000.0, 2) if funding is not None else None
+            ),
             order_book=ob_data,
             change_24h_pct=chg_24h,
         )
