@@ -34,6 +34,7 @@ class StrategyEngine:
         max_24h_chase_pct: float = 80.0,
         require_4h_close_confirm: bool = True,
         require_retest_and_structure: bool = True,
+        max_extension_from_close_pct: float = 10.0,
     ) -> None:
         self.capital = max(float(capital or 10000.0), 100.0)
         risk = float(risk_per_trade if risk_per_trade is not None else 0.015)
@@ -56,6 +57,9 @@ class StrategyEngine:
         self.max_24h_chase_pct = max(float(max_24h_chase_pct or 80.0), 15.0)
         self.require_4h_close_confirm = bool(require_4h_close_confirm)
         self.require_retest_and_structure = bool(require_retest_and_structure)
+        self.max_extension_from_close_pct = max(
+            float(max_extension_from_close_pct or 10.0), 1.0
+        )
 
         self.min_funding_rate = -0.0015
         self.max_funding_rate = 0.0015
@@ -329,8 +333,8 @@ class StrategyEngine:
         self, df_15m: pd.DataFrame, direction: str, retest_level: Optional[float] = None
     ) -> Dict[str, Any]:
         is_long = direction == "LONG"
-        closed = self._closed_df(df_15m)
-        if len(closed) < 8:
+        closed = self._closed_df(df_15m) if len(df_15m) >= 9 else df_15m
+        if closed is None or len(closed) < 8:
             return {
                 "structure_signal": "NONE",
                 "structure_confirmed": False,
@@ -432,11 +436,12 @@ class StrategyEngine:
             df_m15[x].astype(float).to_numpy()
             for x in ("high", "low", "close", "open", "volume")
         ]
-        px = float(live_price) if float(live_price or 0.0) > 0 else float(c[-1])
+        closed_px = float(c[-1])
+        px = float(live_price) if float(live_price or 0.0) > 0 else closed_px
 
         win_start = max(0, len(o) - 4)
         base_open = float(o[win_start]) if float(o[win_start]) > 0 else float(o[-1])
-        frame_move_pct = ((px - base_open) / max(base_open, 1e-12)) * 100.0
+        frame_move_pct = ((closed_px - base_open) / max(base_open, 1e-12)) * 100.0
 
         last_4_closes = c[max(0, len(c) - 4) :]
         last_4_opens = o[max(0, len(o) - 4) :]
@@ -446,14 +451,14 @@ class StrategyEngine:
         avg_v = float(np.mean(v[max(0, len(v) - 21) : -1])) if len(v) > 1 else 0.0
         rvol = float(v[-1] / avg_v) if avg_v > 0 else 1.0
 
-        cur_open = float(o[-1]) if float(o[-1]) > 0 else px
-        cur_high = max(float(h[-1]), px, cur_open)
-        cur_low = min(float(l[-1]), px, cur_open)
+        cur_open = float(o[-1]) if float(o[-1]) > 0 else closed_px
+        cur_high = max(float(h[-1]), closed_px, cur_open)
+        cur_low = min(float(l[-1]), closed_px, cur_open)
         rng = max(cur_high - cur_low, 1e-12)
-        delta_ratio = float((px - cur_open) / rng)
+        delta_ratio = float((closed_px - cur_open) / rng)
 
-        upper_wick_ratio = float((cur_high - max(px, cur_open)) / rng)
-        lower_wick_ratio = float((min(px, cur_open) - cur_low) / rng)
+        upper_wick_ratio = float((cur_high - max(closed_px, cur_open)) / rng)
+        lower_wick_ratio = float((min(closed_px, cur_open) - cur_low) / rng)
 
         start_i = max(0, len(c) - 4)
         candle_usd = v[start_i:] * c[start_i:]
@@ -464,12 +469,13 @@ class StrategyEngine:
         swing_high = float(np.max(h[sw_start:]))
 
         ema20_15m = float(self.calculate_ema(pd.Series(c), 20).iloc[-1])
-        ema_dist_pct = ((px - ema20_15m) / max(ema20_15m, 1e-12)) * 100.0
+        ema_dist_pct = ((closed_px - ema20_15m) / max(ema20_15m, 1e-12)) * 100.0
         adx_val = self.calculate_adx(df_m15, period=14)
         atr_pct = self.calculate_atr_pct(df_m15, period=14)
 
         return {
             "price": px,
+            "closed_price": closed_px,
             "frame_move_pct": round(frame_move_pct, 2),
             "bull_candles_4": bull_candles_4,
             "bear_candles_4": bear_candles_4,
@@ -485,7 +491,9 @@ class StrategyEngine:
             "atr_pct": atr_pct,
         }
 
-    def _signal_label(self, direction: str, score: int) -> str:
+    def _signal_label(self, direction: str, score: int, accepted: bool = True) -> str:
+        if not accepted:
+            return "انتظار - عدم اكتمال شروط الإغلاق/الدخول"
         if direction == "LONG":
             return "GANAAS سوينج شراء قوي 🚀" if score >= 85 else "GANAAS سوينج شراء 🟢"
         if direction == "SHORT":
@@ -508,6 +516,7 @@ class StrategyEngine:
     ) -> Dict[str, Any]:
         is_long = direction == "LONG"
         px = max(float(m15_metrics.get("price") or 0.0), 1e-12)
+        closed_px = max(float(m15_metrics.get("closed_price") or px), 1e-12)
         frame_move = float(m15_metrics.get("frame_move_pct") or 0.0)
         bull_4 = int(m15_metrics.get("bull_candles_4") or 0)
         bear_4 = int(m15_metrics.get("bear_candles_4") or 0)
@@ -516,8 +525,8 @@ class StrategyEngine:
         upper_wick = float(m15_metrics.get("upper_wick_ratio") or 0.0)
         lower_wick = float(m15_metrics.get("lower_wick_ratio") or 0.0)
         liq_usd = float(m15_metrics.get("instant_liquidity_usd") or 0.0)
-        swing_low = float(m15_metrics.get("swing_low") or px * 0.96)
-        swing_high = float(m15_metrics.get("swing_high") or px * 1.04)
+        swing_low = float(m15_metrics.get("swing_low") or closed_px * 0.96)
+        swing_high = float(m15_metrics.get("swing_high") or closed_px * 1.04)
         ema_dist_pct = float(m15_metrics.get("ema_dist_pct") or 0.0)
         adx_val = float(m15_metrics.get("adx") or 0.0)
         atr_pct = float(m15_metrics.get("atr_pct") or 1.5)
@@ -593,9 +602,26 @@ class StrategyEngine:
             else:
                 rejects.append("بانتظار ظهور BOS أو CHoCH على 15m")
 
-        if self.min_adx > 0 and adx_val > 0 and adx_val < self.min_adx:
+        if self.min_adx > 0 and adx_val <= 0:
+            trend_score = max(0, trend_score - 5)
+            rejects.append("تعذر تأكيد ADX على الشموع المغلقة")
+        elif self.min_adx > 0 and adx_val < self.min_adx:
             trend_score = max(0, trend_score - 4)
             rejects.append(f"ضعف قوة الاتجاه ADX ({adx_val:.1f} < {self.min_adx:.1f})")
+
+        # شرط الشمعة المغلقة ومنع المطاردة بعد حركة تتجاوز الحد المسموح (10% افتراضياً)
+        ext_from_close_pct = ((px - closed_px) / max(closed_px, 1e-12)) * 100.0
+        extended_late = False
+        if is_long and ext_from_close_pct > self.max_extension_from_close_pct:
+            extended_late = True
+            rejects.append(
+                f"تأخر الدخول: السعر صعد {ext_from_close_pct:+.2f}% عن الشمعة المغلقة (> {self.max_extension_from_close_pct:.1f}%)"
+            )
+        if (not is_long) and (-ext_from_close_pct) > self.max_extension_from_close_pct:
+            extended_late = True
+            rejects.append(
+                f"تأخر الدخول: السعر هبط {-ext_from_close_pct:+.2f}% عن الشمعة المغلقة (> {self.max_extension_from_close_pct:.1f}%)"
+            )
 
         if btc_bullish is not None:
             if btc_aligned:
@@ -685,7 +711,7 @@ class StrategyEngine:
             else ("3 / 2" if (h4_aligned and h1_aligned) else "3 / 1")
         )
 
-        reasons.append(f"حركة 15m: {frame_move:+.2f}% | شموع متوافقة: {bull_4 if is_long else bear_4}/4")
+        reasons.append(f"حركة 15m المغلقة: {frame_move:+.2f}% | شموع متوافقة: {bull_4 if is_long else bear_4}/4")
         if change_24h_pct is not None:
             reasons.append(f"تغير 24h: {change_24h_pct:+.2f}%")
             if is_long and change_24h_pct > self.max_24h_chase_pct:
@@ -707,7 +733,7 @@ class StrategyEngine:
             if (not is_long) and fr < self.min_funding_rate:
                 rejects.append("Funding سلبي بشدة ضد صفقة SHORT")
 
-        entry = px
+        entry = closed_px
         vol_buffer_pct = min(max(atr_pct * 0.45, 0.45), 2.5)
         buf_mult = vol_buffer_pct / 100.0
 
@@ -766,11 +792,21 @@ class StrategyEngine:
             + (1 if btc_aligned else 0)
         )
 
+        entry_status = (
+            "GANAAS_SWING_EXTENDED_WAIT"
+            if extended_late
+            else (
+                "GANAAS_SWING_CONFIRMED"
+                if (h4_closed_ok and struct_ok and retest_ready)
+                else "GANAAS_SWING_WATCH"
+            )
+        )
+
         return {
             "direction": direction,
             "score": score,
             "setup_type": "GANAAS-HC-SWING",
-            "signal_label": self._signal_label(direction, score),
+            "signal_label": self._signal_label(direction, score, accepted=not rejects),
             "entry_low": round(max(entry - band, 1e-12), 10),
             "entry_high": round(entry + band, 10),
             "entry_price": round(entry, 10),
@@ -780,7 +816,7 @@ class StrategyEngine:
                 f"1D:{d1_bias} | 4H:{h4_bias} | 1H:{h1_bias} | 15m:{frame_move:+.2f}% | "
                 f"24h:{chg_24h_str} | زخم:{mom_pct}% | سيولة:{liq_pct}% ({liq_dir_txt}) | {session_info.get('code')}"
             ),
-            "entry_status": "GANAAS_SWING_CONFIRMED" if (h4_closed_ok and struct_ok and retest_ready) else "GANAAS_SWING_WATCH",
+            "entry_status": entry_status,
             "alignment_status": "ALIGNED" if (d1_aligned and h4_aligned and h1_aligned) else ("PARTIAL" if (h4_aligned or h1_aligned) else "NEUTRAL"),
             "stop_loss": round(max(sl, 1e-12), 10),
             "tp1": round(max(tp1, 1e-12), 10),
@@ -895,7 +931,7 @@ class StrategyEngine:
             if tp3 > 0 and cur >= tp3:
                 return {
                     "action": "TP3_REACHED",
-                    "new_stop_loss": max(sl, tp1 or entry),
+                    "new_stop_loss": max(sl, tp2 or tp1 or entry),
                     "r_result": round(r, 2),
                     "message": "🚀 تحقق TP3.",
                 }
@@ -927,7 +963,7 @@ class StrategyEngine:
         else:
             r = (entry - cur) / risk
             if sl > 0 and cur >= sl:
-                moved_down = sl <= entry * 1.001
+                moved_down = sl <= entry * 0.999
                 adj_r = round(max((entry - sl) / risk, 0.0), 2) if moved_down else -1.0
                 msg = (
                     "🔒 تم إغلاق الصفقة عند وقف التعادل/التأمين (0.0R+)."
@@ -943,7 +979,7 @@ class StrategyEngine:
             if tp3 > 0 and cur <= tp3:
                 return {
                     "action": "TP3_REACHED",
-                    "new_stop_loss": min(sl, tp1 or entry),
+                    "new_stop_loss": min(sl, tp2 or tp1 or entry),
                     "r_result": round(r, 2),
                     "message": "🚀 تحقق TP3.",
                 }
@@ -982,7 +1018,7 @@ class StrategyEngine:
         ohlcv_15m: Optional[List[Any]] = None,
         ohlcv_5m: Optional[List[Any]] = None,
         asset_type: str = "crypto",
-        btc_bullish: Optional[bool] = True,
+        btc_bullish: Optional[bool] = None,
         btc_closes: Optional[List[float]] = None,
         funding_rate: Optional[float] = None,
         oi_change_pct: Optional[float] = None,
@@ -992,14 +1028,14 @@ class StrategyEngine:
         raw_15m = self.prepare_dataframe(ohlcv_15m)
         closed_15m = self._closed_df(raw_15m)
 
-        if len(closed_15m) < 6 and raw_15m.empty:
+        if len(closed_15m) < 8:
             return (
                 "WAIT",
                 0.0,
                 {
                     "direction": "WAIT",
                     "score": 0,
-                    "reason": "WAIT — NO TRADE (بيانات فريم 15m غير كافية حالياً)",
+                    "reason": "WAIT — NO TRADE (بانتظار إغلاق شموع 15m كافية)",
                     "details": {
                         "quality": "WEAK",
                         "regime": "GANAAS - HC SWING",
@@ -1009,15 +1045,18 @@ class StrategyEngine:
                 },
             )
 
-        base_df = closed_15m if len(closed_15m) >= 6 else raw_15m
         live_px = (
             float(raw_15m["close"].iloc[-1])
             if not raw_15m.empty
-            else float(base_df["close"].iloc[-1])
+            else float(closed_15m["close"].iloc[-1])
         )
+        closed_px = float(closed_15m["close"].iloc[-1])
         session_info = self.get_session_status()
         obi_val, obi_lbl = self._order_book_imbalance(order_book)
-        m15_metrics = self._m15_momentum_metrics(base_df, live_price=live_px)
+
+        m15_metrics = self._m15_momentum_metrics(closed_15m, live_price=closed_px)
+        m15_metrics["price"] = live_px
+        m15_metrics["closed_price"] = closed_px
 
         df_1d = self.prepare_dataframe(ohlcv_daily)
         df_4h = self.prepare_dataframe(ohlcv_4h)
@@ -1026,14 +1065,14 @@ class StrategyEngine:
         d1_bias = self._htf_bias(df_1d, min_bars=10)
         h1_bias = self._htf_bias(df_1h, min_bars=12)
 
-        long_4h = self._evaluate_4h_confirmation(df_4h, "LONG", live_price=live_px)
-        short_4h = self._evaluate_4h_confirmation(df_4h, "SHORT", live_price=live_px)
+        long_4h = self._evaluate_4h_confirmation(df_4h, "LONG", live_price=closed_px)
+        short_4h = self._evaluate_4h_confirmation(df_4h, "SHORT", live_price=closed_px)
 
         long_15m = self._evaluate_15m_structure_and_retest(
-            raw_15m, "LONG", retest_level=long_4h.get("retest_level")
+            closed_15m, "LONG", retest_level=long_4h.get("retest_level")
         )
         short_15m = self._evaluate_15m_structure_and_retest(
-            raw_15m, "SHORT", retest_level=short_4h.get("retest_level")
+            closed_15m, "SHORT", retest_level=short_4h.get("retest_level")
         )
 
         long_res = self._evaluate_swing_direction(
@@ -1095,7 +1134,7 @@ class StrategyEngine:
 
         details = {
             "quality": tier,
-            "signal_label": best["signal_label"],
+            "signal_label": best["signal_label"] if accepted else "انتظار - عدم اكتمال شروط الإغلاق/الدخول",
             "setup_type": best["setup_type"],
             "timeframe": "1D + 4H + 1H + 15m (GANAAS - HC SWING)",
             "entry_low": best["entry_low"],
@@ -1187,7 +1226,7 @@ class StrategyEngine:
             "direction": "WAIT",
             "score": score,
             "setup_type": best["setup_type"],
-            "signal_label": best["signal_label"],
+            "signal_label": "انتظار - عدم اكتمال شروط الإغلاق/الدخول",
             "timeframe": "1D + 4H + 1H + 15m (GANAAS - HC SWING)",
             "entry_low": best["entry_low"],
             "entry_high": best["entry_high"],
