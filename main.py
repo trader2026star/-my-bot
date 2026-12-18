@@ -78,6 +78,9 @@ REQUIRE_4H_CLOSE_CONFIRM = os.environ.get(
 REQUIRE_RETEST_AND_STRUCTURE = os.environ.get(
     "REQUIRE_RETEST_AND_STRUCTURE", "true"
 ).strip().lower() in ("1", "true", "yes")
+MAX_EXTENSION_FROM_CLOSE_PCT = float(
+    os.environ.get("MAX_EXTENSION_FROM_CLOSE_PCT", "10.0")
+)
 
 DAILY_REPORT_SECONDS = int(os.environ.get("DAILY_REPORT_SECONDS", str(86400)))
 FIVE_DAY_REPORT_SECONDS = int(os.environ.get("FIVE_DAY_REPORT_SECONDS", str(86400 * 5)))
@@ -95,6 +98,7 @@ engine = StrategyEngine(
     max_24h_chase_pct=MAX_24H_CHASE_PCT,
     require_4h_close_confirm=REQUIRE_4H_CLOSE_CONFIRM,
     require_retest_and_structure=REQUIRE_RETEST_AND_STRUCTURE,
+    max_extension_from_close_pct=MAX_EXTENSION_FROM_CLOSE_PCT,
 )
 
 db_lock = threading.RLock()
@@ -220,6 +224,8 @@ def _is_signal_stale_by_live_price(direction, live_price, signal):
         tp3 = tps[2] if len(tps) >= 3 else 0.0
         entry_high = float(signal.get("entry_high") or 0.0)
         entry_low = float(signal.get("entry_low") or 0.0)
+        ext_mult = 1.0 + (MAX_EXTENSION_FROM_CLOSE_PCT / 100.0)
+        drop_mult = max(0.1, 1.0 - (MAX_EXTENSION_FROM_CLOSE_PCT / 100.0))
 
         if direction == "LONG":
             if sl > 0 and lp <= sl:
@@ -228,7 +234,7 @@ def _is_signal_stale_by_live_price(direction, live_price, signal):
                 return True
             if tp3 > 0 and lp >= tp3:
                 return True
-            if entry_high > 0 and lp > entry_high * 1.035:
+            if entry_high > 0 and lp > entry_high * ext_mult:
                 return True
         elif direction == "SHORT":
             if sl > 0 and lp >= sl:
@@ -237,7 +243,7 @@ def _is_signal_stale_by_live_price(direction, live_price, signal):
                 return True
             if tp3 > 0 and lp <= tp3:
                 return True
-            if entry_low > 0 and lp < entry_low * 0.965:
+            if entry_low > 0 and lp < entry_low * drop_mult:
                 return True
         return False
     except Exception:
@@ -538,6 +544,20 @@ def save_tracked_position(signal, symbol_raw, resolved):
         if len(same_sym_rows) >= MAX_POSITIONS_PER_SYMBOL:
             excess = len(same_sym_rows) - MAX_POSITIONS_PER_SYMBOL + 1
             for r in same_sym_rows[:excess]:
+                old_row = db_query(
+                    "SELECT * FROM tracked_positions WHERE signal_id = ?",
+                    (r["signal_id"],),
+                    one=True,
+                )
+                if old_row:
+                    record_trade_outcome(
+                        old_row["signal_id"],
+                        old_row["resolved"],
+                        old_row["direction"],
+                        old_row["filter_path"] or "GANAAS_HC_SWING",
+                        float(old_row["r_result"] or 0.0),
+                        "REPLACED",
+                    )
                 db_query(
                     "DELETE FROM tracked_positions WHERE signal_id = ?",
                     (r["signal_id"],),
@@ -1104,13 +1124,13 @@ def analyze_symbol(
             return False, None
 
         _, h1_bars, _ = fetch_ohlcv(
-            symbol_raw, timeframe="1h", limit=60, use_cache=use_cache
+            symbol_raw, timeframe="1h", limit=60, use_cache=True
         )
         _, h4_bars, _ = fetch_ohlcv(
-            symbol_raw, timeframe="4h", limit=60, use_cache=use_cache
+            symbol_raw, timeframe="4h", limit=60, use_cache=True
         )
         _, d1_bars, _ = fetch_ohlcv(
-            symbol_raw, timeframe="1d", limit=60, use_cache=use_cache
+            symbol_raw, timeframe="1d", limit=60, use_cache=True
         )
 
         ticker_snap = fetch_ticker_snapshot(resolved, use_cache=use_cache)
@@ -1491,6 +1511,7 @@ def index():
             "min_score": AUTO_MIN_SCORE,
             "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
             "max_stop_pct": MAX_STOP_PCT,
+            "max_extension_from_close_pct": MAX_EXTENSION_FROM_CLOSE_PCT,
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
             "stats": stats_snap,
         }
