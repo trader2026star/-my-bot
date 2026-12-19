@@ -14,7 +14,7 @@ class StrategyEngine:
     """
     GANAAS - HC Expert Engine:
     - Combines 15m momentum/candle structure/volume with 1h higher-timeframe directional context.
-    - Enforces consistent liquidity inflow/outflow scoring and session awareness.
+    - Enforces consistent liquidity inflow/outflow scoring, minimum liquidity floor, and session awareness.
     - Guards against chasing overextended 15m/24h moves and computes SL + 3 TPs (~1:2.5 R:R).
     """
 
@@ -24,13 +24,16 @@ class StrategyEngine:
         risk_per_trade: float = 0.015,
         min_score: int = 75,
         max_stop_pct: float = 9.5,
-        auto_min_score: int = 75,
+        auto_min_score: int = 80,
         max_auto_risk_pct: float = 2.0,
         allow_counter_trend: bool = False,
         min_adx: float = 18.0,
-        min_rvol: float = 1.15,
+        min_rvol: float = 1.25,
         max_24h_chase_pct: float = 80.0,
         max_15m_chase_pct: float = 7.5,
+        min_liquidity_usd: float = 150000.0,
+        min_momentum_pct: int = 45,
+        require_trend_alignment: bool = True,
     ) -> None:
         self.capital = max(float(capital or 10000.0), 100.0)
         risk = float(risk_per_trade if risk_per_trade is not None else 0.015)
@@ -45,13 +48,16 @@ class StrategyEngine:
         self.risk_per_trade = self.default_risk_pct
 
         self.min_score = min(max(int(min_score or 75), 50), 95)
-        self.auto_min_score = min(max(int(auto_min_score or 75), 50), 95)
+        self.auto_min_score = min(max(int(auto_min_score or 80), 50), 95)
         self.max_stop_pct = min(max(float(max_stop_pct or 9.5), 0.5), 35.0)
         self.allow_counter_trend = bool(allow_counter_trend)
         self.min_adx = max(float(min_adx or 18.0), 0.0)
-        self.min_rvol = max(float(min_rvol or 1.15), 0.3)
+        self.min_rvol = max(float(min_rvol or 1.25), 0.3)
         self.max_24h_chase_pct = max(float(max_24h_chase_pct or 80.0), 15.0)
         self.max_15m_chase_pct = max(float(max_15m_chase_pct or 7.5), 2.0)
+        self.min_liquidity_usd = max(float(min_liquidity_usd or 0.0), 0.0)
+        self.min_momentum_pct = min(max(int(min_momentum_pct or 0), 0), 95)
+        self.require_trend_alignment = bool(require_trend_alignment)
 
         self.min_funding_rate = -0.0015
         self.max_funding_rate = 0.0015
@@ -293,6 +299,8 @@ class StrategyEngine:
         elif aligned_move or consistent_candles:
             trend_pts = "5 / 3"
             trend_score = 15
+            if self.require_trend_alignment:
+                rejects.append("عدم اكتمال تناسق الشموع والحركة على 15m")
         else:
             trend_pts = "5 / 1"
             trend_score = 5
@@ -314,6 +322,8 @@ class StrategyEngine:
                     rejects.append("الفريم الأكبر (1h) يعاكس اتجاه الصفقة")
             else:
                 reasons.append(f"الفريم الأكبر (1h): محايد ({htf_move:+.2f}%)")
+                if self.require_trend_alignment:
+                    rejects.append("الفريم الأكبر (1h) محايد وليس داعماً")
 
         mom_pct = min(
             100,
@@ -332,6 +342,9 @@ class StrategyEngine:
         else:
             mom_pts = "5 / 1"
             mom_score = 6
+
+        if self.min_momentum_pct > 0 and mom_pct < self.min_momentum_pct:
+            rejects.append(f"الزخم أضعف من الحد المطلوب ({mom_pct}% < {self.min_momentum_pct}%)")
 
         timing_pts = session_info.get("timing_pts", "3 / 1")
         timing_score = 14 if session_info.get("active") else 4
@@ -358,9 +371,25 @@ class StrategyEngine:
             liq_score = 4
             rejects.append("السيولة ليست داخلة بوضوح في اتجاه الصفقة")
 
+        liq_penalty = 0
+        if self.min_liquidity_usd > 0 and liq_usd < self.min_liquidity_usd:
+            liq_penalty = 15
+            rejects.append(
+                f"السيولة اللحظية أقل من الحد (${liq_usd:,.0f} < ${self.min_liquidity_usd:,.0f})"
+            )
+
         score = min(
             100,
-            max(0, 8 + trend_score + htf_bonus + mom_score + timing_score + liq_score),
+            max(
+                0,
+                8
+                + trend_score
+                + htf_bonus
+                + mom_score
+                + timing_score
+                + liq_score
+                - liq_penalty,
+            ),
         )
 
         overextended_15m = (is_long and frame_move > self.max_15m_chase_pct) or (
@@ -386,6 +415,7 @@ class StrategyEngine:
 
         if rvol < self.min_rvol:
             reasons.append("ملاحظة: حجم التداول/السيولة أقل من المتوسط المعتاد")
+            rejects.append(f"RVOL أقل من الحد ({rvol:.2f} < {self.min_rvol:.2f})")
 
         if funding_rate is not None:
             fr = float(funding_rate)
@@ -466,6 +496,7 @@ class StrategyEngine:
             "breakdown": {
                 "Momentum_15m_24h": mom_pct,
                 "Liquidity_Flow": liq_pct,
+                "Liquidity_USD": round(liq_usd, 2),
                 "Session_Timing": 100 if session_info.get("active") else 40,
                 "Risk_Reward": int(min(100, rr3 * 40)),
             },
@@ -538,16 +569,17 @@ class StrategyEngine:
         if side == "LONG":
             r = (cur - entry) / risk
             if sl > 0 and cur <= sl:
+                is_be = sl >= entry * 0.999
                 return {
                     "action": "STOP_HIT",
                     "new_stop_loss": sl,
-                    "r_result": -1.0,
-                    "message": "❌ تم ضرب وقف الخسارة وإغلاق الصفقة.",
+                    "r_result": round(max((sl - entry) / risk, 0.0), 2) if is_be else -1.0,
+                    "message": "🔒 تم إغلاق الصفقة عند وقف التعادل (0.0R+)." if is_be else "❌ تم ضرب وقف الخسارة وإغلاق الصفقة.",
                 }
             if tp3 > 0 and cur >= tp3:
                 return {
                     "action": "TP3_REACHED",
-                    "new_stop_loss": max(sl, tp1 or entry),
+                    "new_stop_loss": max(sl, tp2 or tp1 or entry),
                     "r_result": round(r, 2),
                     "message": "🚀 تحقق TP3.",
                 }
@@ -568,16 +600,17 @@ class StrategyEngine:
         else:
             r = (entry - cur) / risk
             if sl > 0 and cur >= sl:
+                is_be = sl <= entry * 1.001
                 return {
                     "action": "STOP_HIT",
                     "new_stop_loss": sl,
-                    "r_result": -1.0,
-                    "message": "❌ تم ضرب وقف الخسارة وإغلاق الصفقة.",
+                    "r_result": round(max((entry - sl) / risk, 0.0), 2) if is_be else -1.0,
+                    "message": "🔒 تم إغلاق الصفقة عند وقف التعادل (0.0R+)." if is_be else "❌ تم ضرب وقف الخسارة وإغلاق الصفقة.",
                 }
             if tp3 > 0 and cur <= tp3:
                 return {
                     "action": "TP3_REACHED",
-                    "new_stop_loss": min(sl, tp1 or entry),
+                    "new_stop_loss": min(sl, tp2 or tp1 or entry),
                     "r_result": round(r, 2),
                     "message": "🚀 تحقق TP3.",
                 }
