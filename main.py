@@ -611,7 +611,7 @@ def fetch_ticker_snapshot(symbol_raw, use_cache=True):
     try:
         base = _extract_base_symbol(symbol_raw)
         if not base:
-            return {"last": 0.0, "chg_24h": None}
+            return {"last": 0.0, "chg_24h": None, "quote_vol_24h": 0.0}
         now_ts = time.time()
         if use_cache:
             with cache_lock:
@@ -619,7 +619,7 @@ def fetch_ticker_snapshot(symbol_raw, use_cache=True):
                 if cached and (now_ts - cached["ts"]) < 25:
                     return dict(cached["data"])
 
-        out = {"last": 0.0, "chg_24h": None}
+        out = {"last": 0.0, "chg_24h": None, "quote_vol_24h": 0.0}
         for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
             try:
                 t = ex_call(bingx.fetch_ticker, c_sym)
@@ -631,10 +631,20 @@ def fetch_ticker_snapshot(symbol_raw, use_cache=True):
                         if pct is not None and math.isfinite(float(pct))
                         else None
                     )
-                    if px > 0 or chg is not None:
+                    q_vol = t.get("quoteVolume")
+                    if q_vol is None or not math.isfinite(float(q_vol)):
+                        b_vol = t.get("baseVolume")
+                        q_vol = (
+                            float(b_vol) * px
+                            if b_vol is not None and math.isfinite(float(b_vol)) and px > 0
+                            else 0.0
+                        )
+                    q_vol_f = max(float(q_vol or 0.0), 0.0)
+                    if px > 0 or chg is not None or q_vol_f > 0:
                         out = {
                             "last": px if px > 0 else 0.0,
                             "chg_24h": round(chg, 2) if chg is not None else None,
+                            "quote_vol_24h": round(q_vol_f, 2),
                         }
                         break
             except Exception:
@@ -644,7 +654,7 @@ def fetch_ticker_snapshot(symbol_raw, use_cache=True):
             _ticker_cache[base] = {"data": out, "ts": now_ts}
         return dict(out)
     except Exception:
-        return {"last": 0.0, "chg_24h": None}
+        return {"last": 0.0, "chg_24h": None, "quote_vol_24h": 0.0}
 
 
 def fetch_live_price(symbol_raw, fallback_price=0.0):
@@ -676,20 +686,22 @@ def fetch_funding_only(symbol_raw):
         return None
 
 
-def fetch_order_book_if_available(symbol_raw):
+def fetch_order_book_if_available(symbol_raw, depth=50):
     try:
         base = _extract_base_symbol(symbol_raw)
         if not base or not hasattr(bingx, "fetch_order_book"):
             return None
+        req_depth = max(int(depth or 50), 15)
+        cache_key = f"{base}:{req_depth}"
         c_sym = f"{base}/USDT:USDT"
         now_ts = time.time()
         with cache_lock:
-            cached = _ob_cache.get(c_sym)
+            cached = _ob_cache.get(cache_key)
             if cached and (now_ts - cached["ts"]) < 60:
                 return cached["ob"]
-        ob = ex_call(bingx.fetch_order_book, c_sym, 15)
+        ob = ex_call(bingx.fetch_order_book, c_sym, req_depth)
         with cache_lock:
-            _ob_cache[c_sym] = {
+            _ob_cache[cache_key] = {
                 "ob": ob if isinstance(ob, dict) else None,
                 "ts": now_ts,
             }
@@ -1077,13 +1089,15 @@ def analyze_symbol(
 
         ticker_snap = fetch_ticker_snapshot(resolved, use_cache=use_cache)
         chg_24h = ticker_snap.get("chg_24h")
+        vol_24h_usd = float(ticker_snap.get("quote_vol_24h") or 0.0)
         live_price = float(ticker_snap.get("last") or 0.0)
 
         funding = fetch_funding_only(resolved)
         if not manual and funding is not None and funding > MAX_FUNDING_RATE_8H:
             return False, None
 
-        ob_data = fetch_order_book_if_available(resolved)
+        ob_depth = 50 if manual else 20
+        ob_data = fetch_order_book_if_available(resolved, depth=ob_depth)
         sym_open_count = _count_symbol_positions(resolved)
 
         _inc_stat("scanned_pairs", 1)
@@ -1094,6 +1108,7 @@ def analyze_symbol(
             funding_rate=funding,
             order_book=ob_data,
             change_24h_pct=chg_24h,
+            volume_24h_usd=vol_24h_usd,
         )
 
         display_price = live_price if live_price > 0 else eval_price
@@ -1279,7 +1294,7 @@ def run_full_scan(chat_id=None):
                 ok, _ = analyze_symbol(
                     sym,
                     chat_id=chat_id,
-                    manual=is_manual_scan,
+                    manual=False,
                     direction_counts=direction_counts,
                     send_wait_report=False,
                 )
