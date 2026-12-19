@@ -1187,7 +1187,7 @@ def analyze_symbol(
                 f"⏳ <b>المدة / الخروج:</b> <code>{window_txt}</code>\n"
                 f"⚙️ <b>الرافعة المقترحة:</b> <code>{lev_txt}</code>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📊 <b>عناصر التأكيد المكتشفة:</b>\n<code>{reasons_block}</code>"
+                f"📊 <b>عناصر التأكيد المكتشفة:</b>\n{reasons_block}"
             )
             sent = tg_send(msg, chat_id)
             if sent:
@@ -1227,8 +1227,8 @@ def analyze_symbol(
                 f"<code>{reason}</code>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"📌 GANAAS - HC ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
-                f"📋 <b>خطة الصفقة المحتملة:</b>\n<code>{diag_text}</code>\n\n"
-                f"📊 <b>عناصر التأكيد:</b>\n<code>{reasons_block}</code>",
+                f"📋 <b>خطة الصفقة المحتملة:</b>\n{diag_text}\n\n"
+                f"📊 <b>عناصر التأكيد:</b>\n{reasons_block}",
                 chat_id,
             )
         return False, signal
