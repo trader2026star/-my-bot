@@ -14,7 +14,9 @@ class StrategyEngine:
     """
     GANAAS - HC Expert Engine:
     - Combines 15m momentum/candle structure/volume with 1h higher-timeframe directional context.
-    - Enforces consistent liquidity inflow/outflow scoring, minimum liquidity floor, and session awareness.
+    - Reads volume (RVOL + instant/24h quote volume), order book (OBI, spread, walls),
+      and cumulative depth chart skew (±1% and ±2%).
+    - Enforces minimum liquidity floor, momentum threshold, and session awareness.
     - Guards against chasing overextended 15m/24h moves and computes SL + 3 TPs (~1:2.5 R:R).
     """
 
@@ -34,6 +36,7 @@ class StrategyEngine:
         min_liquidity_usd: float = 150000.0,
         min_momentum_pct: int = 45,
         require_trend_alignment: bool = True,
+        max_spread_pct: float = 0.25,
     ) -> None:
         self.capital = max(float(capital or 10000.0), 100.0)
         risk = float(risk_per_trade if risk_per_trade is not None else 0.015)
@@ -58,6 +61,7 @@ class StrategyEngine:
         self.min_liquidity_usd = max(float(min_liquidity_usd or 0.0), 0.0)
         self.min_momentum_pct = min(max(int(min_momentum_pct or 0), 0), 95)
         self.require_trend_alignment = bool(require_trend_alignment)
+        self.max_spread_pct = max(float(max_spread_pct or 0.25), 0.05)
 
         self.min_funding_rate = -0.0015
         self.max_funding_rate = 0.0015
@@ -144,29 +148,121 @@ class StrategyEngine:
             return pd.DataFrame(columns=cols)
         return df.iloc[:-1].copy().reset_index(drop=True) if len(df) >= 2 else df.copy()
 
+    def _analyze_order_book_and_depth(
+        self,
+        order_book: Optional[Dict[str, Any]],
+        mid_price: float,
+    ) -> Dict[str, Any]:
+        empty = {
+            "available": False,
+            "obi": None,
+            "spread_pct": None,
+            "depth_skew_1pct": None,
+            "depth_skew_2pct": None,
+            "bid_wall_price": None,
+            "ask_wall_price": None,
+            "bid_wall_usd": 0.0,
+            "ask_wall_usd": 0.0,
+            "summary": "OB:UNAVAILABLE",
+        }
+        if not isinstance(order_book, dict) or mid_price <= 0:
+            return empty
+
+        raw_bids = order_book.get("bids") or []
+        raw_asks = order_book.get("asks") or []
+
+        bids: List[Tuple[float, float]] = []
+        asks: List[Tuple[float, float]] = []
+        for x in raw_bids[:50]:
+            if isinstance(x, (list, tuple)) and len(x) >= 2:
+                try:
+                    p, q = float(x[0] or 0.0), float(x[1] or 0.0)
+                    if math.isfinite(p) and math.isfinite(q) and p > 0 and q > 0:
+                        bids.append((p, q))
+                except (TypeError, ValueError):
+                    continue
+        for x in raw_asks[:50]:
+            if isinstance(x, (list, tuple)) and len(x) >= 2:
+                try:
+                    p, q = float(x[0] or 0.0), float(x[1] or 0.0)
+                    if math.isfinite(p) and math.isfinite(q) and p > 0 and q > 0:
+                        asks.append((p, q))
+                except (TypeError, ValueError):
+                    continue
+
+        if not bids or not asks:
+            return empty
+
+        best_bid = bids[0][0]
+        best_ask = asks[0][0]
+        spread_pct = ((best_ask - best_bid) / max(mid_price, 1e-12)) * 100.0
+
+        bid_top_usd = sum(p * q for p, q in bids[:15])
+        ask_top_usd = sum(p * q for p, q in asks[:15])
+        tot_top = bid_top_usd + ask_top_usd
+        obi = ((bid_top_usd - ask_top_usd) / tot_top) if tot_top > 0 else 0.0
+
+        def _cum_usd(
+            levels: List[Tuple[float, float]], pct_band: float, is_bid: bool
+        ) -> float:
+            limit_px = (
+                mid_price * (1.0 - pct_band) if is_bid else mid_price * (1.0 + pct_band)
+            )
+            total = 0.0
+            for p, q in levels:
+                if (is_bid and p >= limit_px) or ((not is_bid) and p <= limit_px):
+                    total += p * q
+            return total
+
+        bid_1, ask_1 = _cum_usd(bids, 0.01, True), _cum_usd(asks, 0.01, False)
+        bid_2, ask_2 = _cum_usd(bids, 0.02, True), _cum_usd(asks, 0.02, False)
+
+        skew_1 = ((bid_1 - ask_1) / (bid_1 + ask_1)) if (bid_1 + ask_1) > 0 else 0.0
+        skew_2 = ((bid_2 - ask_2) / (bid_2 + ask_2)) if (bid_2 + ask_2) > 0 else 0.0
+
+        bid_walls = [(p, p * q) for p, q in bids]
+        ask_walls = [(p, p * q) for p, q in asks]
+        bid_wall_px, bid_wall_usd = max(bid_walls, key=lambda t: t[1])
+        ask_wall_px, ask_wall_usd = max(ask_walls, key=lambda t: t[1])
+
+        avg_bid_usd = sum(usd for _, usd in bid_walls) / max(len(bid_walls), 1)
+        avg_ask_usd = sum(usd for _, usd in ask_walls) / max(len(ask_walls), 1)
+
+        bid_wall_hit = bid_wall_usd >= avg_bid_usd * 3.0
+        ask_wall_hit = ask_wall_usd >= avg_ask_usd * 3.0
+
+        summary = (
+            f"OBI:{obi:+.2f} | Depth1%:{skew_1:+.2f} | Depth2%:{skew_2:+.2f} | "
+            f"Spr:{spread_pct:.3f}%"
+        )
+
+        return {
+            "available": True,
+            "obi": round(obi, 3),
+            "spread_pct": round(spread_pct, 4),
+            "depth_skew_1pct": round(skew_1, 3),
+            "depth_skew_2pct": round(skew_2, 3),
+            "bid_wall_price": bid_wall_px if bid_wall_hit else None,
+            "ask_wall_price": ask_wall_px if ask_wall_hit else None,
+            "bid_wall_usd": round(bid_wall_usd, 0),
+            "ask_wall_usd": round(ask_wall_usd, 0),
+            "summary": summary,
+        }
+
     def _order_book_imbalance(
-        self, order_book: Optional[Dict[str, Any]]
+        self, order_book: Optional[Dict[str, Any]], mid_price: float = 0.0
     ) -> Tuple[Optional[float], str]:
         try:
-            if not isinstance(order_book, dict):
+            px = float(mid_price or 0.0)
+            if px <= 0 and isinstance(order_book, dict):
+                bids = order_book.get("bids") or []
+                asks = order_book.get("asks") or []
+                if bids and asks:
+                    px = (float(bids[0][0]) + float(asks[0][0])) / 2.0
+            info = self._analyze_order_book_and_depth(order_book, px)
+            if not info["available"] or info["obi"] is None:
                 return None, "UNAVAILABLE"
-            bids = order_book.get("bids") or []
-            asks = order_book.get("asks") or []
-            bid_vol = sum(
-                float(x[1] or 0.0)
-                for x in bids[:15]
-                if isinstance(x, (list, tuple)) and len(x) >= 2
-            )
-            ask_vol = sum(
-                float(x[1] or 0.0)
-                for x in asks[:15]
-                if isinstance(x, (list, tuple)) and len(x) >= 2
-            )
-            tot = bid_vol + ask_vol
-            if tot <= 0:
-                return None, "UNAVAILABLE"
-            imb = (bid_vol - ask_vol) / tot
-            return round(imb, 2), f"OBI:{imb:+.2f}"
+            return float(info["obi"]), info["summary"]
         except Exception:
             return None, "UNAVAILABLE"
 
@@ -260,6 +356,8 @@ class StrategyEngine:
         htf_info: Optional[Dict[str, Any]] = None,
         change_24h_pct: Optional[float] = None,
         obi_val: Optional[float] = None,
+        depth_info: Optional[Dict[str, Any]] = None,
+        volume_24h_usd: Optional[float] = None,
         funding_rate: Optional[float] = None,
     ) -> Dict[str, Any]:
         is_long = direction == "LONG"
@@ -271,6 +369,14 @@ class StrategyEngine:
         rvol = float(m15_metrics.get("rvol") or 0.0)
         delta_ratio = float(m15_metrics.get("delta_ratio") or 0.0)
         liq_usd = float(m15_metrics.get("instant_liquidity_usd") or 0.0)
+
+        depth = depth_info or {}
+        depth_available = bool(depth.get("available"))
+        spread_pct = depth.get("spread_pct")
+        skew_1 = depth.get("depth_skew_1pct")
+        skew_2 = depth.get("depth_skew_2pct")
+        bid_wall_px = depth.get("bid_wall_price")
+        ask_wall_px = depth.get("ask_wall_price")
 
         htf = htf_info or {
             "available": False,
@@ -344,7 +450,9 @@ class StrategyEngine:
             mom_score = 6
 
         if self.min_momentum_pct > 0 and mom_pct < self.min_momentum_pct:
-            rejects.append(f"الزخم أضعف من الحد المطلوب ({mom_pct}% < {self.min_momentum_pct}%)")
+            rejects.append(
+                f"الزخم أضعف من الحد المطلوب ({mom_pct}% < {self.min_momentum_pct}%)"
+            )
 
         timing_pts = session_info.get("timing_pts", "3 / 1")
         timing_score = 14 if session_info.get("active") else 4
@@ -371,6 +479,38 @@ class StrategyEngine:
             liq_score = 4
             rejects.append("السيولة ليست داخلة بوضوح في اتجاه الصفقة")
 
+        depth_bonus = 0
+        if depth_available:
+            if spread_pct is not None and float(spread_pct) > self.max_spread_pct:
+                depth_bonus -= 10
+                rejects.append(
+                    f"فرق السعر (Spread) واسع ({float(spread_pct):.3f}% > {self.max_spread_pct:.2f}%)"
+                )
+            if skew_1 is not None and skew_2 is not None:
+                s1, s2 = float(skew_1), float(skew_2)
+                if is_long:
+                    if s1 > 0.05 and s2 > 0.0:
+                        depth_bonus += 5
+                        reasons.append(f"مخطط العمق داعم للشراء (Depth1%:{s1:+.2f} | Depth2%:{s2:+.2f})")
+                    elif s1 < -0.15 and s2 < -0.10:
+                        depth_bonus -= 8
+                        rejects.append(f"مخطط العمق يعاكس الشراء (Depth1%:{s1:+.2f})")
+                else:
+                    if s1 < -0.05 and s2 < 0.0:
+                        depth_bonus += 5
+                        reasons.append(f"مخطط العمق داعم للبيع (Depth1%:{s1:+.2f} | Depth2%:{s2:+.2f})")
+                    elif s1 > 0.15 and s2 > 0.10:
+                        depth_bonus -= 8
+                        rejects.append(f"مخطط العمق يعاكس البيع (Depth1%:{s1:+.2f})")
+            if is_long and ask_wall_px is not None:
+                dist_wall = ((float(ask_wall_px) - px) / px) * 100.0
+                if 0.0 <= dist_wall <= 1.2:
+                    reasons.append(f"تنبيه: جدار بيع قريب على مخطط الطلبات ({dist_wall:+.2f}%)")
+            if (not is_long) and bid_wall_px is not None:
+                dist_wall = ((px - float(bid_wall_px)) / px) * 100.0
+                if 0.0 <= dist_wall <= 1.2:
+                    reasons.append(f"تنبيه: جدار شراء قريب على مخطط الطلبات ({dist_wall:+.2f}%)")
+
         liq_penalty = 0
         if self.min_liquidity_usd > 0 and liq_usd < self.min_liquidity_usd:
             liq_penalty = 15
@@ -388,6 +528,7 @@ class StrategyEngine:
                 + mom_score
                 + timing_score
                 + liq_score
+                + depth_bonus
                 - liq_penalty,
             ),
         )
@@ -401,7 +542,11 @@ class StrategyEngine:
                 f"حركة 15m ممتدة بقوة ({frame_move:+.2f}%) — خطر انعكاس/تصحيح بعد القفزة"
             )
 
-        reasons.append(f"صعود/زخم الفريم (15m): {frame_move:+.2f}%")
+        reasons.append(f"صعود/زخم الفريم (15m): {frame_move:+.2f}% | RVOL: {rvol:.2f}x")
+        if volume_24h_usd is not None and float(volume_24h_usd) > 0:
+            v24 = float(volume_24h_usd)
+            v24_str = f"${v24 / 1_000_000:.2f}M" if v24 >= 1_000_000 else f"${v24:,.0f}"
+            reasons.append(f"حجم تداول 24h: {v24_str}")
         if change_24h_pct is not None:
             reasons.append(f"تغير 24h: {change_24h_pct:+.2f}%")
             if is_long and change_24h_pct > self.max_24h_chase_pct:
@@ -497,6 +642,8 @@ class StrategyEngine:
                 "Momentum_15m_24h": mom_pct,
                 "Liquidity_Flow": liq_pct,
                 "Liquidity_USD": round(liq_usd, 2),
+                "Volume_24h_USD": round(float(volume_24h_usd or 0.0), 2),
+                "OrderBook_Depth": depth,
                 "Session_Timing": 100 if session_info.get("active") else 40,
                 "Risk_Reward": int(min(100, rr3 * 40)),
             },
@@ -644,6 +791,7 @@ class StrategyEngine:
         oi_change_pct: Optional[float] = None,
         order_book: Optional[Dict[str, Any]] = None,
         change_24h_pct: Optional[float] = None,
+        volume_24h_usd: Optional[float] = None,
     ) -> Tuple[str, float, Dict[str, Any]]:
         raw_15m = self.prepare_dataframe(ohlcv_15m)
         closed_15m = self._closed_df(raw_15m)
@@ -672,7 +820,9 @@ class StrategyEngine:
             else float(base_df["close"].iloc[-1])
         )
         session_info = self.get_session_status()
-        obi_val, obi_lbl = self._order_book_imbalance(order_book)
+        depth_info = self._analyze_order_book_and_depth(order_book, live_px)
+        obi_val = depth_info.get("obi")
+        obi_lbl = depth_info.get("summary") or "OB:UNAVAILABLE"
         m15_metrics = self._m15_momentum_metrics(base_df, live_price=live_px)
         df_1h = self.prepare_dataframe(ohlcv_1h)
         htf_info = self._htf_bias_metrics(df_1h, live_price=live_px)
@@ -684,6 +834,8 @@ class StrategyEngine:
             htf_info=htf_info,
             change_24h_pct=change_24h_pct,
             obi_val=obi_val,
+            depth_info=depth_info,
+            volume_24h_usd=volume_24h_usd,
             funding_rate=funding_rate,
         )
         short_res = self._evaluate_momentum_direction(
@@ -693,6 +845,8 @@ class StrategyEngine:
             htf_info=htf_info,
             change_24h_pct=change_24h_pct,
             obi_val=obi_val,
+            depth_info=depth_info,
+            volume_24h_usd=volume_24h_usd,
             funding_rate=funding_rate,
         )
 
