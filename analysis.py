@@ -7,17 +7,16 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("GanaasHcEngine")
+logger = logging.getLogger("GanaasSweepEngine")
 
 
 class StrategyEngine:
     """
-    GANAAS - HC Expert Engine:
-    - Combines 15m momentum/candle structure/volume with 1h higher-timeframe directional context.
-    - Reads volume (RVOL + instant/24h quote volume), order book (OBI, spread, walls),
-      and cumulative depth chart skew (±1% and ±2%).
-    - Enforces minimum liquidity floor, momentum threshold, and session awareness.
-    - Guards against chasing overextended 15m/24h moves and computes SL + 3 TPs (~1:2.5 R:R).
+    GANAAS - Liquidity Sweep & Depth Engine (SMC/ICT + Order Book + Volume):
+    - Detects 15m liquidity sweeps (20-candle low/high grab + reclaim with wick rejection).
+    - Confirms with volume spike (RVOL), Order Book Imbalance (OBI), and Depth Chart skew (±1% / ±2%).
+    - Places tight structural SL just beyond the sweep wick and targets 1:2.5 R:R across TP1/TP2/TP3.
+    - Fully compatible with existing main.py interface.
     """
 
     def __init__(
@@ -30,12 +29,12 @@ class StrategyEngine:
         max_auto_risk_pct: float = 2.0,
         allow_counter_trend: bool = False,
         min_adx: float = 18.0,
-        min_rvol: float = 1.25,
+        min_rvol: float = 1.35,
         max_24h_chase_pct: float = 80.0,
         max_15m_chase_pct: float = 7.5,
         min_liquidity_usd: float = 150000.0,
         min_momentum_pct: int = 45,
-        require_trend_alignment: bool = True,
+        require_trend_alignment: bool = False,
         max_spread_pct: float = 0.25,
     ) -> None:
         self.capital = max(float(capital or 10000.0), 100.0)
@@ -55,7 +54,7 @@ class StrategyEngine:
         self.max_stop_pct = min(max(float(max_stop_pct or 9.5), 0.5), 35.0)
         self.allow_counter_trend = bool(allow_counter_trend)
         self.min_adx = max(float(min_adx or 18.0), 0.0)
-        self.min_rvol = max(float(min_rvol or 1.25), 0.3)
+        self.min_rvol = max(float(min_rvol or 1.35), 0.3)
         self.max_24h_chase_pct = max(float(max_24h_chase_pct or 80.0), 15.0)
         self.max_15m_chase_pct = max(float(max_15m_chase_pct or 7.5), 2.0)
         self.min_liquidity_usd = max(float(min_liquidity_usd or 0.0), 0.0)
@@ -109,7 +108,7 @@ class StrategyEngine:
                 "code": "POST_NY",
                 "active": False,
                 "timing_pts": "3 / 0",
-                "note": "بعد نيويورك — سيولة أضعف خارج نافذة الافتتاح الرئيسية",
+                "note": "سيولة أضعف خارج نافذة الافتتاح الرئيسية",
             }
         return {
             "name": "جلسة آسيا",
@@ -249,23 +248,6 @@ class StrategyEngine:
             "summary": summary,
         }
 
-    def _order_book_imbalance(
-        self, order_book: Optional[Dict[str, Any]], mid_price: float = 0.0
-    ) -> Tuple[Optional[float], str]:
-        try:
-            px = float(mid_price or 0.0)
-            if px <= 0 and isinstance(order_book, dict):
-                bids = order_book.get("bids") or []
-                asks = order_book.get("asks") or []
-                if bids and asks:
-                    px = (float(bids[0][0]) + float(asks[0][0])) / 2.0
-            info = self._analyze_order_book_and_depth(order_book, px)
-            if not info["available"] or info["obi"] is None:
-                return None, "UNAVAILABLE"
-            return float(info["obi"]), info["summary"]
-        except Exception:
-            return None, "UNAVAILABLE"
-
     def _htf_bias_metrics(
         self, df_htf: Optional[pd.DataFrame], live_price: float = 0.0
     ) -> Dict[str, Any]:
@@ -302,56 +284,74 @@ class StrategyEngine:
             "above_ref": above_ref,
         }
 
-    def _m15_momentum_metrics(
-        self, df_m15: pd.DataFrame, live_price: float = 0.0
-    ) -> Dict[str, Any]:
-        h, l, c, o, v = [
-            df_m15[x].astype(float).to_numpy()
-            for x in ("high", "low", "close", "open", "volume")
-        ]
-        px = float(live_price) if float(live_price or 0.0) > 0 else float(c[-1])
+    def _detect_liquidity_sweep(self, df_m15: pd.DataFrame, lookback: int = 20) -> Dict[str, Any]:
+        if df_m15 is None or len(df_m15) < lookback + 2:
+            return {
+                "long_sweep": False,
+                "short_sweep": False,
+                "sweep_low": 0.0,
+                "sweep_high": 0.0,
+                "lower_wick_ratio": 0.0,
+                "upper_wick_ratio": 0.0,
+                "rvol": 0.0,
+                "instant_liquidity_usd": 0.0,
+            }
 
-        win_start = max(0, len(o) - 4)
-        base_open = float(o[win_start]) if float(o[win_start]) > 0 else float(o[-1])
-        frame_move_pct = ((px - base_open) / max(base_open, 1e-12)) * 100.0
+        h = df_m15["high"].astype(float).to_numpy()
+        l = df_m15["low"].astype(float).to_numpy()
+        o = df_m15["open"].astype(float).to_numpy()
+        c = df_m15["close"].astype(float).to_numpy()
+        v = df_m15["volume"].astype(float).to_numpy()
 
-        last_4_closes = c[max(0, len(c) - 4) :]
-        last_4_opens = o[max(0, len(o) - 4) :]
-        bull_candles_4 = int(np.sum(last_4_closes > last_4_opens))
-        bear_candles_4 = int(np.sum(last_4_closes < last_4_opens))
+        # Range of previous `lookback` closed candles (excluding last signal candle)
+        prev_high = float(np.max(h[-(lookback + 1) : -1]))
+        prev_low = float(np.min(l[-(lookback + 1) : -1]))
+
+        cur_h = float(h[-1])
+        cur_l = float(l[-1])
+        cur_o = float(o[-1])
+        cur_c = float(c[-1])
+        rng = max(cur_h - cur_l, 1e-12)
+
+        lower_wick = max(min(cur_o, cur_c) - cur_l, 0.0)
+        upper_wick = max(cur_h - max(cur_o, cur_c), 0.0)
+        lower_wick_ratio = lower_wick / rng
+        upper_wick_ratio = upper_wick / rng
+
+        # Liquidity Sweep + Reclaim
+        long_sweep = (cur_l < prev_low) and (cur_c > prev_low) and (lower_wick_ratio >= 0.38)
+        short_sweep = (cur_h > prev_high) and (cur_c < prev_high) and (upper_wick_ratio >= 0.38)
 
         avg_v = float(np.mean(v[max(0, len(v) - 21) : -1])) if len(v) > 1 else 0.0
         rvol = float(v[-1] / avg_v) if avg_v > 0 else 1.0
-
-        cur_open = float(o[-1]) if float(o[-1]) > 0 else px
-        rng = max(float(h[-1] - l[-1]), 1e-12)
-        delta_ratio = float((px - cur_open) / rng)
-        candle_push = float((px - cur_open) / max(cur_open, 1e-12)) * 100.0
-
-        recent_quote_vol = float(np.sum(v[max(0, len(v) - 4) :]) * px)
+        recent_quote_vol = float(np.sum(v[max(0, len(v) - 4) :]) * cur_c)
 
         return {
-            "price": px,
-            "frame_move_pct": round(frame_move_pct, 2),
-            "candle_push_pct": round(candle_push, 2),
-            "bull_candles_4": bull_candles_4,
-            "bear_candles_4": bear_candles_4,
+            "long_sweep": bool(long_sweep),
+            "short_sweep": bool(short_sweep),
+            "sweep_low": cur_l,
+            "sweep_high": cur_h,
+            "prev_low": prev_low,
+            "prev_high": prev_high,
+            "lower_wick_ratio": round(lower_wick_ratio, 2),
+            "upper_wick_ratio": round(upper_wick_ratio, 2),
             "rvol": round(rvol, 2),
-            "delta_ratio": round(delta_ratio, 2),
             "instant_liquidity_usd": round(recent_quote_vol, 2),
+            "close": cur_c,
         }
 
     def _signal_label(self, direction: str, score: int) -> str:
         if direction == "LONG":
-            return "GANAAS شراء قوي 🚀" if score >= 85 else "GANAAS شراء 🟢"
+            return "SWEEP شراء انعكاسي قوي 🚀" if score >= 85 else "SWEEP شراء انعكاسي 🟢"
         if direction == "SHORT":
-            return "GANAAS بيع قوي 🔻" if score >= 85 else "GANAAS بيع 🔴"
-        return "انتظار - عدم اكتمال شروط الزخم والسيولة"
+            return "SWEEP بيع انعكاسي قوي 🔻" if score >= 85 else "SWEEP بيع انعكاسي 🔴"
+        return "انتظار - لا يوجد سحب سيولة مؤكد حالياً"
 
-    def _evaluate_momentum_direction(
+    def _evaluate_sweep_direction(
         self,
         direction: str,
-        m15_metrics: Dict[str, Any],
+        sweep_info: Dict[str, Any],
+        live_px: float,
         session_info: Dict[str, Any],
         htf_info: Optional[Dict[str, Any]] = None,
         change_24h_pct: Optional[float] = None,
@@ -361,262 +361,144 @@ class StrategyEngine:
         funding_rate: Optional[float] = None,
     ) -> Dict[str, Any]:
         is_long = direction == "LONG"
-        px = max(float(m15_metrics.get("price") or 0.0), 1e-12)
-        frame_move = float(m15_metrics.get("frame_move_pct") or 0.0)
-        candle_push = float(m15_metrics.get("candle_push_pct") or 0.0)
-        bull_4 = int(m15_metrics.get("bull_candles_4") or 0)
-        bear_4 = int(m15_metrics.get("bear_candles_4") or 0)
-        rvol = float(m15_metrics.get("rvol") or 0.0)
-        delta_ratio = float(m15_metrics.get("delta_ratio") or 0.0)
-        liq_usd = float(m15_metrics.get("instant_liquidity_usd") or 0.0)
+        px = max(float(live_px or sweep_info.get("close") or 0.0), 1e-12)
+        rvol = float(sweep_info.get("rvol") or 0.0)
+        liq_usd = float(sweep_info.get("instant_liquidity_usd") or 0.0)
+        has_sweep = bool(sweep_info.get("long_sweep")) if is_long else bool(sweep_info.get("short_sweep"))
+        wick_ratio = (
+            float(sweep_info.get("lower_wick_ratio") or 0.0)
+            if is_long
+            else float(sweep_info.get("upper_wick_ratio") or 0.0)
+        )
 
         depth = depth_info or {}
         depth_available = bool(depth.get("available"))
         spread_pct = depth.get("spread_pct")
         skew_1 = depth.get("depth_skew_1pct")
         skew_2 = depth.get("depth_skew_2pct")
-        bid_wall_px = depth.get("bid_wall_price")
-        ask_wall_px = depth.get("ask_wall_price")
 
-        htf = htf_info or {
-            "available": False,
-            "bias": "NEUTRAL",
-            "htf_move_pct": 0.0,
-            "above_ref": None,
-        }
+        htf = htf_info or {"available": False, "bias": "NEUTRAL", "htf_move_pct": 0.0}
         htf_bias = htf.get("bias", "NEUTRAL")
         htf_move = float(htf.get("htf_move_pct") or 0.0)
-        htf_aligned = (is_long and htf_bias == "BULLISH") or (
-            (not is_long) and htf_bias == "BEARISH"
-        )
-        htf_opposed = (is_long and htf_bias == "BEARISH") or (
-            (not is_long) and htf_bias == "BULLISH"
-        )
 
         reasons: List[str] = []
         rejects: List[str] = []
+        score = 0
 
-        aligned_move = (frame_move > 0.6) if is_long else (frame_move < -0.6)
-        consistent_candles = (bull_4 >= 3) if is_long else (bear_4 >= 3)
-
-        if aligned_move and consistent_candles:
-            trend_pts = "5 / 5"
-            trend_score = 24
-        elif aligned_move or consistent_candles:
-            trend_pts = "5 / 3"
-            trend_score = 15
-            if self.require_trend_alignment:
-                rejects.append("عدم اكتمال تناسق الشموع والحركة على 15m")
-        else:
-            trend_pts = "5 / 1"
-            trend_score = 5
-            rejects.append("اتجاه/زخم الفريم 15m غير مكتمل أو غير مستقر")
-
-        htf_bonus = 0
-        if htf.get("available"):
-            if htf_aligned:
-                htf_bonus = 6
-                reasons.append(
-                    f"توافق الفريم الأكبر (1h): {htf_bias} ({htf_move:+.2f}%)"
-                )
-            elif htf_opposed:
-                htf_bonus = -10
-                reasons.append(
-                    f"مخالفة الفريم الأكبر (1h): {htf_bias} ({htf_move:+.2f}%)"
-                )
-                if not self.allow_counter_trend:
-                    rejects.append("الفريم الأكبر (1h) يعاكس اتجاه الصفقة")
-            else:
-                reasons.append(f"الفريم الأكبر (1h): محايد ({htf_move:+.2f}%)")
-                if self.require_trend_alignment:
-                    rejects.append("الفريم الأكبر (1h) محايد وليس داعماً")
-
-        mom_pct = min(
-            100,
-            int(
-                round(
-                    min(abs(frame_move) * 8.0 + max(rvol, 0.3) * 28.0, 100.0)
-                )
-            ),
-        )
-        if mom_pct >= 75:
-            mom_pts = "5 / 5"
-            mom_score = 22
-        elif mom_pct >= 45:
-            mom_pts = "5 / 3"
-            mom_score = 14
-        else:
-            mom_pts = "5 / 1"
-            mom_score = 6
-
-        if self.min_momentum_pct > 0 and mom_pct < self.min_momentum_pct:
-            rejects.append(
-                f"الزخم أضعف من الحد المطلوب ({mom_pct}% < {self.min_momentum_pct}%)"
-            )
-
-        timing_pts = session_info.get("timing_pts", "3 / 1")
-        timing_score = 14 if session_info.get("active") else 4
-
-        if obi_val is not None:
-            liq_inflow = (obi_val > 0.03) if is_long else (obi_val < -0.03)
-        else:
+        # 1. Liquidity Sweep core (40 pts)
+        if has_sweep:
+            score += 40
             if is_long:
-                liq_inflow = (frame_move > 0.4) and (
-                    candle_push >= -0.15 or delta_ratio >= -0.05
-                )
+                reasons.append(f"سحب سيولة صاعد (Sweep Low + Reclaim) | ذيل سفلي: {int(wick_ratio * 100)}%")
             else:
-                liq_inflow = (frame_move < -0.4) and (
-                    candle_push <= 0.15 or delta_ratio <= 0.05
-                )
-
-        if liq_inflow:
-            liq_dir_txt = "داخلة"
-            liq_pct = min(100, max(25, int(round(max(rvol, 0.5) * 58))))
-            liq_score = 22 if rvol >= self.min_rvol else 15
+                reasons.append(f"سحب سيولة هابط (Sweep High + Reclaim) | ذيل علوي: {int(wick_ratio * 100)}%")
         else:
-            liq_dir_txt = "خارجة / غير مؤكدة"
-            liq_pct = min(45, max(10, int(round(max(rvol, 0.2) * 25))))
-            liq_score = 4
-            rejects.append("السيولة ليست داخلة بوضوح في اتجاه الصفقة")
+            rejects.append("لم يحدث سحب سيولة (Liquidity Sweep) مكتمل على آخر شمعة 15m")
 
-        depth_bonus = 0
+        # 2. Volume confirmation (20 pts)
+        if rvol >= self.min_rvol:
+            score += 20
+            reasons.append(f"انفجار حجم تداول مؤكد للسحب (RVOL: {rvol:.2f}x)")
+        elif rvol >= 1.0:
+            score += 10
+            rejects.append(f"حجم التداول متوسط (RVOL: {rvol:.2f}x < {self.min_rvol:.2f}x)")
+        else:
+            rejects.append(f"حجم التداول ضعيف ({rvol:.2f}x)")
+
+        # 3. Order Book & Depth Chart confirmation (25 pts)
         if depth_available:
             if spread_pct is not None and float(spread_pct) > self.max_spread_pct:
-                depth_bonus -= 10
-                rejects.append(
-                    f"فرق السعر (Spread) واسع ({float(spread_pct):.3f}% > {self.max_spread_pct:.2f}%)"
-                )
-            if skew_1 is not None and skew_2 is not None:
-                s1, s2 = float(skew_1), float(skew_2)
-                if is_long:
-                    if s1 > 0.05 and s2 > 0.0:
-                        depth_bonus += 5
-                        reasons.append(f"مخطط العمق داعم للشراء (Depth1%:{s1:+.2f} | Depth2%:{s2:+.2f})")
-                    elif s1 < -0.15 and s2 < -0.10:
-                        depth_bonus -= 8
-                        rejects.append(f"مخطط العمق يعاكس الشراء (Depth1%:{s1:+.2f})")
-                else:
-                    if s1 < -0.05 and s2 < 0.0:
-                        depth_bonus += 5
-                        reasons.append(f"مخطط العمق داعم للبيع (Depth1%:{s1:+.2f} | Depth2%:{s2:+.2f})")
-                    elif s1 > 0.15 and s2 > 0.10:
-                        depth_bonus -= 8
-                        rejects.append(f"مخطط العمق يعاكس البيع (Depth1%:{s1:+.2f})")
-            if is_long and ask_wall_px is not None:
-                dist_wall = ((float(ask_wall_px) - px) / px) * 100.0
-                if 0.0 <= dist_wall <= 1.2:
-                    reasons.append(f"تنبيه: جدار بيع قريب على مخطط الطلبات ({dist_wall:+.2f}%)")
-            if (not is_long) and bid_wall_px is not None:
-                dist_wall = ((px - float(bid_wall_px)) / px) * 100.0
-                if 0.0 <= dist_wall <= 1.2:
-                    reasons.append(f"تنبيه: جدار شراء قريب على مخطط الطلبات ({dist_wall:+.2f}%)")
+                rejects.append(f"فرق السعر (Spread) واسع ({float(spread_pct):.3f}% > {self.max_spread_pct:.2f}%)")
 
-        liq_penalty = 0
-        if self.min_liquidity_usd > 0 and liq_usd < self.min_liquidity_usd:
-            liq_penalty = 15
-            rejects.append(
-                f"السيولة اللحظية أقل من الحد (${liq_usd:,.0f} < ${self.min_liquidity_usd:,.0f})"
-            )
+            ob_ok = (obi_val is not None and obi_val > 0.0) if is_long else (obi_val is not None and obi_val < 0.0)
+            s1 = float(skew_1) if skew_1 is not None else 0.0
+            s2 = float(skew_2) if skew_2 is not None else 0.0
+            depth_ok = (s1 > 0.0) if is_long else (s1 < 0.0)
 
-        score = min(
-            100,
-            max(
-                0,
-                8
-                + trend_score
-                + htf_bonus
-                + mom_score
-                + timing_score
-                + liq_score
-                + depth_bonus
-                - liq_penalty,
-            ),
-        )
+            if ob_ok and depth_ok:
+                score += 25
+                reasons.append(f"تأكيد قائمة الطلبات ومخطط العمق (OBI:{obi_val:+.2f} | Depth1%:{s1:+.2f} | Depth2%:{s2:+.2f})")
+            elif ob_ok or depth_ok:
+                score += 14
+                reasons.append(f"تأكيد جزئي من العمق (OBI:{obi_val if obi_val is not None else 0:+.2f} | Depth1%:{s1:+.2f})")
+            else:
+                rejects.append("دفتر الطلبات ومخطط العمق يعاكسان اتجاه الانعكاس")
+        else:
+            score += 10
 
-        overextended_15m = (is_long and frame_move > self.max_15m_chase_pct) or (
-            (not is_long) and frame_move < -self.max_15m_chase_pct
-        )
-        if overextended_15m:
-            score = max(0, score - 12)
-            rejects.append(
-                f"حركة 15m ممتدة بقوة ({frame_move:+.2f}%) — خطر انعكاس/تصحيح بعد القفزة"
-            )
+        # 4. Session & Liquidity floor (15 pts)
+        if session_info.get("active"):
+            score += 10
+        else:
+            rejects.append("خارج جلسات السيولة الرئيسية")
 
-        reasons.append(f"صعود/زخم الفريم (15m): {frame_move:+.2f}% | RVOL: {rvol:.2f}x")
+        if self.min_liquidity_usd > 0 and liq_usd >= self.min_liquidity_usd:
+            score += 5
+        elif self.min_liquidity_usd > 0:
+            rejects.append(f"السيولة اللحظية أقل من الحد (${liq_usd:,.0f} < ${self.min_liquidity_usd:,.0f})")
+
+        # Funding check
+        if funding_rate is not None:
+            fr = float(funding_rate)
+            if is_long and fr > self.max_funding_rate:
+                rejects.append("Funding مرتفع ضد LONG")
+            if (not is_long) and fr < self.min_funding_rate:
+                rejects.append("Funding سلبي بشدة ضد SHORT")
+
         if volume_24h_usd is not None and float(volume_24h_usd) > 0:
             v24 = float(volume_24h_usd)
             v24_str = f"${v24 / 1_000_000:.2f}M" if v24 >= 1_000_000 else f"${v24:,.0f}"
             reasons.append(f"حجم تداول 24h: {v24_str}")
+        if htf.get("available"):
+            reasons.append(f"سياق الفريم الأكبر (1h): {htf_bias} ({htf_move:+.2f}%)")
         if change_24h_pct is not None:
             reasons.append(f"تغير 24h: {change_24h_pct:+.2f}%")
-            if is_long and change_24h_pct > self.max_24h_chase_pct:
-                rejects.append(
-                    f"ارتفاع 24h مرتفع ({change_24h_pct:+.2f}%) — قد تكون الحركة الكبيرة حدثت بالفعل"
-                )
-        reasons.append(
-            f"نقاط الترند: {trend_pts} | نقاط الزخم: {mom_pts} | نقاط التوقيت: {timing_pts}"
-        )
-        reasons.append(f"الجلسة: {session_info.get('name')} ({session_info.get('note')})")
 
-        if rvol < self.min_rvol:
-            reasons.append("ملاحظة: حجم التداول/السيولة أقل من المتوسط المعتاد")
-            rejects.append(f"RVOL أقل من الحد ({rvol:.2f} < {self.min_rvol:.2f})")
-
-        if funding_rate is not None:
-            fr = float(funding_rate)
-            if is_long and fr > self.max_funding_rate:
-                rejects.append("Funding مرتفع ضد صفقة LONG")
-            if (not is_long) and fr < self.min_funding_rate:
-                rejects.append("Funding سلبي بشدة ضد صفقة SHORT")
-
-        entry = px
-        sl_pct = min(max(abs(frame_move) * 0.45 + 3.0, 2.5), self.max_stop_pct)
+        # Structural SL behind sweep wick
+        buffer = 0.003  # 0.3% buffer past wick
         if is_long:
-            sl = entry * (1.0 - sl_pct / 100.0)
-            risk_dist = max(entry - sl, entry * 0.004)
-            tp1 = entry + risk_dist * 1.0
-            tp2 = entry + risk_dist * 1.75
-            tp3 = entry + risk_dist * 2.5
+            raw_sl = float(sweep_info.get("sweep_low") or px * 0.97) * (1.0 - buffer)
+            sl = min(raw_sl, px * 0.988)
+            risk_dist = max(px - sl, px * 0.008)
+            tp1 = px + risk_dist * 1.0
+            tp2 = px + risk_dist * 1.75
+            tp3 = px + risk_dist * 2.5
         else:
-            sl = entry * (1.0 + sl_pct / 100.0)
-            risk_dist = max(sl - entry, entry * 0.004)
-            tp1 = entry - risk_dist * 1.0
-            tp2 = entry - risk_dist * 1.75
-            tp3 = entry - risk_dist * 2.5
+            raw_sl = float(sweep_info.get("sweep_high") or px * 1.03) * (1.0 + buffer)
+            sl = max(raw_sl, px * 1.012)
+            risk_dist = max(sl - px, px * 0.008)
+            tp1 = px - risk_dist * 1.0
+            tp2 = px - risk_dist * 1.75
+            tp3 = px - risk_dist * 2.5
 
-        risk_pct = (risk_dist / max(entry, 1e-12)) * 100.0
-        rr3 = abs(tp3 - entry) / max(risk_dist, 1e-12)
+        risk_pct = (risk_dist / max(px, 1e-12)) * 100.0
+        rr3 = abs(tp3 - px) / max(risk_dist, 1e-12)
 
         if risk_pct > self.max_stop_pct:
             rejects.append(f"الوقف أعلى من الحد ({risk_pct:.2f}% > {self.max_stop_pct:.2f}%)")
         if score < self.min_score:
             rejects.append(f"النتيجة أقل من الحد الأدنى ({score}/{self.min_score})")
 
-        band = entry * 0.002
+        band = px * 0.002
         chg_24h_str = f"{change_24h_pct:+.2f}%" if change_24h_pct is not None else "N/A"
-        liq_m_str = (
-            f"${liq_usd / 1_000_000:.2f}M"
-            if liq_usd >= 1_000_000
-            else f"${liq_usd:,.0f}"
-        )
-        aligned_cnt = (1 if aligned_move else 0) + (1 if htf_aligned else 0)
+        liq_m_str = f"${liq_usd / 1_000_000:.2f}M" if liq_usd >= 1_000_000 else f"${liq_usd:,.0f}"
 
         return {
             "direction": direction,
-            "score": score,
-            "setup_type": "GANAAS-HC",
-            "signal_label": self._signal_label(direction, score),
-            "entry_low": round(max(entry - band, 1e-12), 10),
-            "entry_high": round(entry + band, 10),
-            "entry_price": round(entry, 10),
-            "poc_price": round(entry, 10),
-            "mtf_aligned_count": max(1, aligned_cnt),
+            "score": min(100, max(0, int(score))),
+            "setup_type": "GANAAS-SWEEP",
+            "signal_label": self._signal_label(direction, int(score)),
+            "entry_low": round(max(px - band, 1e-12), 10),
+            "entry_high": round(px + band, 10),
+            "entry_price": round(px, 10),
+            "poc_price": round(px, 10),
+            "mtf_aligned_count": 2 if has_sweep else 0,
             "mtf_summary": (
-                f"15m:{frame_move:+.2f}% | 1h:{htf_bias}({htf_move:+.2f}%) | "
-                f"24h:{chg_24h_str} | زخم:{mom_pct}% | سيولة:{liq_pct}% ({liq_dir_txt}) | {session_info.get('code')}"
+                f"SWEEP:{'YES' if has_sweep else 'NO'} | RVOL:{rvol:.2f}x | "
+                f"1h:{htf_bias}({htf_move:+.2f}%) | 24h:{chg_24h_str} | {session_info.get('code')}"
             ),
-            "entry_status": "GANAAS_HC_LIVE",
-            "alignment_status": "ALIGNED" if (aligned_move and htf_aligned) else "PARTIAL",
+            "entry_status": "SWEEP_RECLAIM_LIVE",
+            "alignment_status": "ALIGNED" if has_sweep else "PARTIAL",
             "stop_loss": round(max(sl, 1e-12), 10),
             "tp1": round(max(tp1, 1e-12), 10),
             "tp2": round(max(tp2, 1e-12), 10),
@@ -629,18 +511,14 @@ class StrategyEngine:
             "window_candles": 96,
             "window_hours": 24.0,
             "leverage_range": "3x - 5x",
-            "zone_source": "GANAAS_HC_15M_1H",
-            "trend_counter": htf_opposed,
-            "filter_path": f"GANAAS_HC[{direction}|1h:{htf_bias}|Score:{score}|Liq:{liq_m_str}]",
+            "zone_source": "LIQUIDITY_SWEEP_15M",
+            "trend_counter": False,
+            "filter_path": f"SWEEP[{direction}|RVOL:{rvol:.2f}|Score:{int(score)}|Liq:{liq_m_str}]",
             "chase_reasons": rejects,
-            "reasons": reasons
-            + [
-                f"السيولة اللحظية: {liq_m_str} ({liq_dir_txt})",
-                "مدة الصفقة: 24 ساعة كحد أقصى، أو تنتهي عند فتور الزخم وخروج السيولة، أيهما أولاً",
-            ],
+            "reasons": reasons + [f"السيولة اللحظية: {liq_m_str}"],
             "breakdown": {
-                "Momentum_15m_24h": mom_pct,
-                "Liquidity_Flow": liq_pct,
+                "Sweep_Detected": 100 if has_sweep else 0,
+                "RVOL": rvol,
                 "Liquidity_USD": round(liq_usd, 2),
                 "Volume_24h_USD": round(float(volume_24h_usd or 0.0), 2),
                 "OrderBook_Depth": depth,
@@ -663,7 +541,7 @@ class StrategyEngine:
         entry_price,
         stop_loss,
         risk_pct=None,
-        regime="GANAAS - HC",
+        regime="GANAAS - SWEEP",
         halve_size=False,
     ) -> Dict[str, Any]:
         entry = max(float(entry_price or 0), 1e-12)
@@ -796,40 +674,40 @@ class StrategyEngine:
         raw_15m = self.prepare_dataframe(ohlcv_15m)
         closed_15m = self._closed_df(raw_15m)
 
-        if len(closed_15m) < 6 and raw_15m.empty:
+        if len(closed_15m) < 22:
             return (
                 "WAIT",
                 0.0,
                 {
                     "direction": "WAIT",
                     "score": 0,
-                    "reason": "WAIT — NO TRADE (بيانات فريم 15m غير كافية حالياً)",
+                    "reason": "WAIT — NO TRADE (بيانات فريم 15m غير كافية لاكتشاف سحب السيولة)",
                     "details": {
                         "quality": "WEAK",
-                        "regime": "GANAAS - HC",
-                        "best_candidate": "GANAAS-WAIT",
+                        "regime": "GANAAS - SWEEP",
+                        "best_candidate": "SWEEP-WAIT",
                         "diagnostics": {},
                     },
                 },
             )
 
-        base_df = closed_15m if len(closed_15m) >= 6 else raw_15m
         live_px = (
             float(raw_15m["close"].iloc[-1])
             if not raw_15m.empty
-            else float(base_df["close"].iloc[-1])
+            else float(closed_15m["close"].iloc[-1])
         )
         session_info = self.get_session_status()
         depth_info = self._analyze_order_book_and_depth(order_book, live_px)
         obi_val = depth_info.get("obi")
         obi_lbl = depth_info.get("summary") or "OB:UNAVAILABLE"
-        m15_metrics = self._m15_momentum_metrics(base_df, live_price=live_px)
+        sweep_info = self._detect_liquidity_sweep(closed_15m, lookback=20)
         df_1h = self.prepare_dataframe(ohlcv_1h)
         htf_info = self._htf_bias_metrics(df_1h, live_price=live_px)
 
-        long_res = self._evaluate_momentum_direction(
+        long_res = self._evaluate_sweep_direction(
             "LONG",
-            m15_metrics,
+            sweep_info,
+            live_px,
             session_info,
             htf_info=htf_info,
             change_24h_pct=change_24h_pct,
@@ -838,9 +716,10 @@ class StrategyEngine:
             volume_24h_usd=volume_24h_usd,
             funding_rate=funding_rate,
         )
-        short_res = self._evaluate_momentum_direction(
+        short_res = self._evaluate_sweep_direction(
             "SHORT",
-            m15_metrics,
+            sweep_info,
+            live_px,
             session_info,
             htf_info=htf_info,
             change_24h_pct=change_24h_pct,
@@ -869,21 +748,21 @@ class StrategyEngine:
             best["entry_price"],
             best["stop_loss"],
             self.default_risk_pct,
-            "GANAAS - HC",
+            "GANAAS - SWEEP",
             False,
         )
 
         regime_str = f"{session_info.get('name')} | {best['mtf_summary']}"
         layer_intel_summary = (
             f"{obi_lbl} | 24h:{f'{change_24h_pct:+.2f}%' if change_24h_pct is not None else 'N/A'} | "
-            f"Liq:${m15_metrics.get('instant_liquidity_usd', 0.0):,.0f}"
+            f"Liq:${sweep_info.get('instant_liquidity_usd', 0.0):,.0f}"
         )
 
         details = {
             "quality": tier,
             "signal_label": best["signal_label"],
             "setup_type": best["setup_type"],
-            "timeframe": "15m + 1h (GANAAS - HC)",
+            "timeframe": "15m + 1h (GANAAS - SWEEP)",
             "entry_low": best["entry_low"],
             "entry_high": best["entry_high"],
             "entry_status": best["entry_status"],
@@ -891,8 +770,8 @@ class StrategyEngine:
             "tf_alignment": best["mtf_summary"],
             "regime": regime_str,
             "layer_intel": layer_intel_summary,
-            "volume_label": f"15m RVOL {m15_metrics.get('rvol', 0.0):.2f}x",
-            "liquidity_zone_desc": f"15m Move {m15_metrics.get('frame_move_pct', 0.0):+.2f}%",
+            "volume_label": f"15m RVOL {sweep_info.get('rvol', 0.0):.2f}x",
+            "liquidity_zone_desc": "20-Candle Sweep & Reclaim",
             "poc_price": best["poc_price"],
             "mtf_aligned_count": best["mtf_aligned_count"],
             "mtf_summary": best["mtf_summary"],
@@ -900,11 +779,11 @@ class StrategyEngine:
             "effective_risk_budget_pct": risk["effective_risk_budget_pct"],
             "position_size_units": risk["position_size_units"],
             "risk_pct": best["risk_pct"],
-            "rvol": m15_metrics.get("rvol", 0.0),
+            "rvol": sweep_info.get("rvol", 0.0),
             "adx": 0.0,
             "reasons": best["reasons"],
             "confirmation_evidence": " | ".join(best["reasons"][:5]),
-            "best_candidate": f"GANAAS-{chosen} ({score}%)",
+            "best_candidate": f"SWEEP-{chosen} ({score}%)",
             "filter_path": best["filter_path"],
             "tp4": best["tp4"],
             "final_target": best["final_target"],
@@ -912,7 +791,7 @@ class StrategyEngine:
             "invalidation_level": best["stop_loss"],
             "window_candles": best["window_candles"],
             "window_hours": best["window_hours"],
-            "time_window": "24 ساعة كحد أقصى، أو تنتهي عند فتور الزخم وخروج السيولة، أيهما أولاً",
+            "time_window": "24h max / خروج عند فتور الزخم وخروج السيولة",
             "score_breakdown": best["breakdown"],
             "market_cap_status": self.market_cap_status,
             "oi_status": self.oi_status,
@@ -937,7 +816,7 @@ class StrategyEngine:
                 "score": score,
                 "setup_type": best["setup_type"],
                 "signal_label": best["signal_label"],
-                "timeframe": "15m + 1h (GANAAS - HC)",
+                "timeframe": "15m + 1h (GANAAS - SWEEP)",
                 "entry_low": best["entry_low"],
                 "entry_high": best["entry_high"],
                 "entry_price": best["entry_price"],
@@ -974,7 +853,7 @@ class StrategyEngine:
             "score": score,
             "setup_type": best["setup_type"],
             "signal_label": best["signal_label"],
-            "timeframe": "15m + 1h (GANAAS - HC)",
+            "timeframe": "15m + 1h (GANAAS - SWEEP)",
             "entry_low": best["entry_low"],
             "entry_high": best["entry_high"],
             "entry_price": best["entry_price"],
