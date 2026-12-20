@@ -191,7 +191,7 @@ def _passes_strategy_filters(direction, signal, details, manual=False):
     if score < req_score:
         return False
     try:
-        stop_pct = float(details.get("risk_pct") or 0.0)
+        stop_pct = float(details.get("risk_pct") or signal.get("risk_pct") or 0.0)
     except Exception:
         stop_pct = 999.0
     if stop_pct <= 0 or stop_pct > MAX_STOP_PCT:
@@ -1065,6 +1065,7 @@ def analyze_symbol(
     direction_counts=None,
     btc_bullish=None,
     send_wait_report=True,
+    top_candidates=None,
 ):
     sym_label = str(symbol_raw or "").strip() or "UNKNOWN"
     try:
@@ -1112,11 +1113,22 @@ def analyze_symbol(
         )
 
         display_price = live_price if live_price > 0 else eval_price
-        details = (signal or {}).get("details") or {}
+        details = dict((signal or {}).get("details") or {})
         try:
             sig_score = int((signal or {}).get("score") or 0)
         except Exception:
             sig_score = 0
+
+        if "risk_pct" not in details and signal and signal.get("stop_loss") and display_price > 0:
+            try:
+                details["risk_pct"] = abs(float(signal["stop_loss"]) - float(display_price)) / float(display_price) * 100.0
+            except Exception:
+                pass
+
+        if top_candidates is not None:
+            top_candidates.append(
+                (sig_score, direction, resolved or sym_label)
+            )
 
         if direction in ("LONG", "SHORT") and _passes_strategy_filters(
             direction, signal, details, manual=manual
@@ -1289,6 +1301,7 @@ def run_full_scan(chat_id=None):
         )
         found = 0
         direction_counts = {"TOTAL": 0, "LONG": 0, "SHORT": 0}
+        top_candidates = []
         for sym in symbols:
             try:
                 ok, _ = analyze_symbol(
@@ -1297,6 +1310,7 @@ def run_full_scan(chat_id=None):
                     manual=False,
                     direction_counts=direction_counts,
                     send_wait_report=False,
+                    top_candidates=top_candidates,
                 )
                 if ok:
                     found += 1
@@ -1304,6 +1318,9 @@ def run_full_scan(chat_id=None):
                 _inc_stat("errors", 1)
                 logger.debug("Scan skip %s: %s", sym, exc)
             time.sleep(0.015)
+
+        top_3 = sorted(top_candidates, key=lambda x: x[0], reverse=True)[:3]
+        top_3_str = ", ".join(f"{sym}:{dir_}({sc}%)" for sc, dir_, sym in top_3)
 
         journal = get_journal_summary(limit=30)
         if journal["review_needed"]:
@@ -1318,9 +1335,10 @@ def run_full_scan(chat_id=None):
         with stats_lock:
             stats_snap = dict(scan_stats)
         logger.info(
-            "GANAAS-HC scan complete: total=%s, found=%s, stats=%s",
+            "GANAAS-HC scan complete: total=%s, found=%s, top3=[%s], stats=%s",
             len(symbols),
             found,
+            top_3_str,
             stats_snap,
         )
         if is_manual_scan:
