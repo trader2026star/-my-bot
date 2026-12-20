@@ -14,8 +14,8 @@ class StrategyEngine:
     """
     GANAAS - SMA Crossover Engine (15 SMA & 20 SMA Momentum Setup):
     - Trend bias: Strict price alignment with 15 SMA & 20 SMA.
-    - Entry signal: Bullish/Bearish crossover on closed 1h candles (15 SMA x 20 SMA).
-    - Confirmation: Wick rejection + directional candle body + RVOL.
+    - Entry signal: Bullish/Bearish crossover within last 6 closed 1h candles (15 SMA x 20 SMA).
+    - Confirmation: Wick rejection + directional candle body + soft RVOL scoring.
     - Risk controls: ATR-based dynamic SL + multi-target TP1/TP2/TP3.
     """
 
@@ -207,16 +207,17 @@ class StrategyEngine:
         bull_cross_now = (s15_prev <= s20_prev) and (s15_cur > s20_cur)
         bear_cross_now = (s15_prev >= s20_prev) and (s15_cur < s20_cur)
 
+        # نافذة آخر 6 شموع مغلقة للتقاطع لتجنب تفويت بداية الموجات
         s15_arr = sma15.to_numpy()
         s20_arr = sma20.to_numpy()
         bull_cross_recent = bull_cross_now or any(
             (s15_arr[i - 1] <= s20_arr[i - 1]) and (s15_arr[i] > s20_arr[i])
-            for i in range(max(1, len(s15_arr) - 3), len(s15_arr))
+            for i in range(max(1, len(s15_arr) - 6), len(s15_arr))
             if math.isfinite(s15_arr[i - 1]) and math.isfinite(s15_arr[i])
         )
         bear_cross_recent = bear_cross_now or any(
             (s15_arr[i - 1] >= s20_arr[i - 1]) and (s15_arr[i] < s20_arr[i])
-            for i in range(max(1, len(s15_arr) - 3), len(s15_arr))
+            for i in range(max(1, len(s15_arr) - 6), len(s15_arr))
             if math.isfinite(s15_arr[i - 1]) and math.isfinite(s15_arr[i])
         )
 
@@ -289,7 +290,6 @@ class StrategyEngine:
         sma20 = sma_info["sma20"]
         rvol = sma_info["rvol"]
 
-        # تحديد الاتجاه المنطقي أولاً حسب موقع السعر الحالي مقارنة بـ SMA15 و SMA20
         if live_px > sma15 and live_px > sma20:
             preferred_dir = "LONG"
         elif live_px < sma15 and live_px < sma20:
@@ -314,7 +314,7 @@ class StrategyEngine:
             cross_ok = sma_info["bull_cross"] if is_long else sma_info["bear_cross"]
             if cross_ok:
                 score += 35
-                reasons.append("تقاطع SMA (15 x 20) داعم")
+                reasons.append("تقاطع SMA (15 x 20) خلال آخر 6 شموع")
             else:
                 rejects.append("لا يوجد تقاطع SMA (15 x 20) حديث")
 
@@ -323,13 +323,18 @@ class StrategyEngine:
                 score += 15
                 reasons.append("تأكيد شمعة/ذيل رفض")
             else:
-                rejects.append("لا يوجد تأكيد شمعة/ذيل")
+                score += 5
+                reasons.append("تأكيد جزئي")
 
+            # RVOL عامل ترجيح وليس رفضاً قاطعاً
             if rvol >= self.min_rvol:
-                score += 10
+                score += 12
                 reasons.append(f"RVOL: {rvol:.2f}x")
+            elif rvol >= 0.75:
+                score += 6
+                reasons.append(f"RVOL متوسط: {rvol:.2f}x")
             else:
-                rejects.append(f"RVOL ضعيف ({rvol:.2f}x)")
+                reasons.append(f"RVOL منخفض: {rvol:.2f}x")
 
             if depth.get("available"):
                 obi = float(depth.get("obi") or 0.0)
@@ -338,7 +343,7 @@ class StrategyEngine:
                     reasons.append(depth["summary"])
 
             if session.get("active"):
-                score += 5
+                score += 3
 
             if funding_rate is not None:
                 fr = float(funding_rate)
