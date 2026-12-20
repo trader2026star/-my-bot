@@ -7,28 +7,29 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("GanaasH1Engine")
+logger = logging.getLogger("GanaasSmaCrossoverEngine")
 
 
 class StrategyEngine:
     """
-    GANAAS - H1 Anchor Engine (1h Bias + 1h Sweep/Retest + ATR Stop):
-    - Uses 1h EMA20/EMA50 + slope as trend bias (no 4h dependency).
-    - Detects 1h liquidity sweeps (adaptive lookback up to 20 candles + reclaim).
-    - Places SL using ATR buffer to reduce quick stop-outs.
+    GANAAS - SMA Crossover Engine (15 SMA & 20 SMA Momentum Setup):
+    - Trend bias: Price relative to 15 SMA & 20 SMA.
+    - Entry signal: Bullish/Bearish crossover on closed candles (15 SMA x 20 SMA).
+    - Confirmation: Wick rejection + directional candle body.
+    - Risk controls: ATR-based dynamic SL + multi-target TP1/TP2/TP3.
     """
 
     def __init__(
         self,
         capital: float = 10000.0,
         risk_per_trade: float = 0.015,
-        min_score: int = 75,
+        min_score: int = 70,
         max_stop_pct: float = 9.5,
-        auto_min_score: int = 80,
+        auto_min_score: int = 78,
         max_auto_risk_pct: float = 2.0,
         allow_counter_trend: bool = False,
         min_adx: float = 18.0,
-        min_rvol: float = 1.25,
+        min_rvol: float = 1.0,
         max_24h_chase_pct: float = 80.0,
         max_15m_chase_pct: float = 7.5,
         min_liquidity_usd: float = 150000.0,
@@ -48,12 +49,12 @@ class StrategyEngine:
         self.max_risk_cap_pct = min(max(cap, 0.001), 0.02)
         self.risk_per_trade = self.default_risk_pct
 
-        self.min_score = min(max(int(min_score or 75), 50), 95)
-        self.auto_min_score = min(max(int(auto_min_score or 80), 50), 95)
+        self.min_score = min(max(int(min_score or 70), 50), 95)
+        self.auto_min_score = min(max(int(auto_min_score or 78), 50), 95)
         self.max_stop_pct = min(max(float(max_stop_pct or 9.5), 0.5), 35.0)
         self.allow_counter_trend = bool(allow_counter_trend)
         self.min_adx = max(float(min_adx or 18.0), 0.0)
-        self.min_rvol = max(float(min_rvol or 1.25), 0.3)
+        self.min_rvol = max(float(min_rvol or 1.0), 0.3)
         self.max_24h_chase_pct = max(float(max_24h_chase_pct or 80.0), 15.0)
         self.max_15m_chase_pct = max(float(max_15m_chase_pct or 7.5), 2.0)
         self.min_liquidity_usd = max(float(min_liquidity_usd or 0.0), 0.0)
@@ -130,7 +131,7 @@ class StrategyEngine:
         eff_period = min(period, len(tr))
         atr = float(np.mean(tr[-eff_period:]))
         px = max(float(c[-1]), 1e-12)
-        return max((atr / px) * 100.0, 0.4)
+        return max((atr / px) * 100.0, 0.5)
 
     def _analyze_order_book_and_depth(
         self, order_book: Optional[Dict[str, Any]], mid_price: float
@@ -178,58 +179,72 @@ class StrategyEngine:
             "summary": f"OBI:{obi:+.2f} | Depth1%:{skew_1:+.2f} | Spr:{spread_pct:.3f}%",
         }
 
-    def _bias_1h(self, df_1h: pd.DataFrame, live_px: float) -> Dict[str, Any]:
-        if df_1h is None or len(df_1h) < 8:
-            return {"available": False, "bias": "NEUTRAL", "move_pct": 0.0}
-        c = df_1h["close"].astype(float).to_numpy()
-        ema_fast = float(pd.Series(c).ewm(span=min(12, len(c)), adjust=False).mean().iloc[-1])
-        ema_slow = float(pd.Series(c).ewm(span=min(34, len(c)), adjust=False).mean().iloc[-1])
-        base = float(c[-min(6, len(c))])
-        move_pct = ((live_px - base) / max(base, 1e-12)) * 100.0
-        if live_px > ema_fast and ema_fast >= ema_slow and move_pct > -3.0:
-            bias = "BULLISH"
-        elif live_px < ema_fast and ema_fast <= ema_slow and move_pct < 3.0:
-            bias = "BEARISH"
-        else:
-            bias = "NEUTRAL"
-        return {"available": True, "bias": bias, "move_pct": round(move_pct, 2)}
+    def _sma_crossover_signals(self, df: pd.DataFrame) -> Dict[str, Any]:
+        if df is None or len(df) < 22:
+            return {
+                "valid": False,
+                "bull_cross": False,
+                "bear_cross": False,
+                "sma15": 0.0,
+                "sma20": 0.0,
+                "bull_confirm": False,
+                "bear_confirm": False,
+                "rvol": 0.0,
+            }
 
-    def _sweep_1h(self, df_1h: pd.DataFrame, lookback: int = 20) -> Dict[str, Any]:
-        if df_1h is None or len(df_1h) < 4:
-            return {"long_sweep": False, "short_sweep": False, "rvol": 0.0, "liq_usd": 0.0}
-        eff_lookback = max(min(lookback, len(df_1h) - 1), 2)
+        c = df["close"].astype(float)
+        o = df["open"].astype(float)
+        h = df["high"].astype(float)
+        l = df["low"].astype(float)
+        v = df["volume"].astype(float)
 
-        h = df_1h["high"].astype(float).to_numpy()
-        l = df_1h["low"].astype(float).to_numpy()
-        o = df_1h["open"].astype(float).to_numpy()
-        c = df_1h["close"].astype(float).to_numpy()
-        v = df_1h["volume"].astype(float).to_numpy()
+        sma15 = c.rolling(15).mean()
+        sma20 = c.rolling(20).mean()
 
-        prev_high = float(np.max(h[-(eff_lookback + 1) : -1]))
-        prev_low = float(np.min(l[-(eff_lookback + 1) : -1]))
-        cur_h, cur_l, cur_o, cur_c = float(h[-1]), float(l[-1]), float(o[-1]), float(c[-1])
+        s15_prev, s15_cur = float(sma15.iloc[-2]), float(sma15.iloc[-1])
+        s20_prev, s20_cur = float(sma20.iloc[-2]), float(sma20.iloc[-1])
+
+        bull_cross_now = (s15_prev <= s20_prev) and (s15_cur > s20_cur)
+        bear_cross_now = (s15_prev >= s20_prev) and (s15_cur < s20_cur)
+
+        # سماح بنافذة آخر 3 شموع مغلقة للتقاطع عشان ما يفوتش الإشارة فوراً
+        s15_arr = sma15.to_numpy()
+        s20_arr = sma20.to_numpy()
+        bull_cross_recent = bull_cross_now or any(
+            (s15_arr[i - 1] <= s20_arr[i - 1]) and (s15_arr[i] > s20_arr[i])
+            for i in range(max(1, len(s15_arr) - 3), len(s15_arr))
+            if math.isfinite(s15_arr[i - 1]) and math.isfinite(s15_arr[i])
+        )
+        bear_cross_recent = bear_cross_now or any(
+            (s15_arr[i - 1] >= s20_arr[i - 1]) and (s15_arr[i] < s20_arr[i])
+            for i in range(max(1, len(s15_arr) - 3), len(s15_arr))
+            if math.isfinite(s15_arr[i - 1]) and math.isfinite(s15_arr[i])
+        )
+
+        cur_o, cur_c, cur_h, cur_l = float(o.iloc[-1]), float(c.iloc[-1]), float(h.iloc[-1]), float(l.iloc[-1])
         rng = max(cur_h - cur_l, 1e-12)
-        lw = max(min(cur_o, cur_c) - cur_l, 0.0) / rng
-        uw = max(cur_h - max(cur_o, cur_c), 0.0) / rng
+        lower_wick = max(min(cur_o, cur_c) - cur_l, 0.0)
+        upper_wick = max(cur_h - max(cur_o, cur_c), 0.0)
 
-        long_sweep = (cur_l < prev_low) and (cur_c > prev_low) and (lw >= 0.30)
-        short_sweep = (cur_h > prev_high) and (cur_c < prev_high) and (uw >= 0.30)
+        bull_candle = cur_c > cur_o
+        bear_candle = cur_c < cur_o
+        bull_wick = (lower_wick / rng) >= 0.25
+        bear_wick = (upper_wick / rng) >= 0.25
 
-        vol_win = min(20, len(v) - 1)
-        avg_v = float(np.mean(v[-(vol_win + 1) : -1])) if vol_win > 0 else 0.0
-        rvol = float(v[-1] / avg_v) if avg_v > 0 else 1.0
-        liq_usd = float(np.sum(v[max(0, len(v) - 4) :]) * cur_c)
+        avg_v = float(v.iloc[-21:-1].mean()) if len(v) > 21 else float(v.iloc[:-1].mean())
+        rvol = float(v.iloc[-1] / avg_v) if avg_v > 0 else 1.0
 
         return {
-            "long_sweep": bool(long_sweep),
-            "short_sweep": bool(short_sweep),
-            "sweep_low": cur_l,
-            "sweep_high": cur_h,
-            "prev_low": prev_low,
-            "prev_high": prev_high,
+            "valid": True,
+            "bull_cross": bool(bull_cross_recent),
+            "bear_cross": bool(bear_cross_recent),
+            "bull_cross_now": bool(bull_cross_now),
+            "bear_cross_now": bool(bear_cross_now),
+            "sma15": s15_cur,
+            "sma20": s20_cur,
+            "bull_confirm": bool(bull_candle or bull_wick),
+            "bear_confirm": bool(bear_candle or bear_wick),
             "rvol": round(rvol, 2),
-            "liq_usd": round(liq_usd, 2),
-            "close": cur_c,
         }
 
     def analyze_multi_timeframe(
@@ -252,83 +267,68 @@ class StrategyEngine:
         raw_15m = self.prepare_dataframe(ohlcv_15m)
         df_1h = self._closed_df(raw_1h)
 
-        if len(df_1h) < 10:
+        if len(df_1h) < 22:
             return (
                 "WAIT",
                 0.0,
                 {
                     "direction": "WAIT",
                     "score": 0,
-                    "reason": "WAIT — بيانات 1h غير كافية",
-                    "details": {
-                        "quality": "WEAK",
-                        "regime": "1h data shortage",
-                        "reasons": [f"1h={len(df_1h)}"],
-                    },
+                    "reason": "WAIT — بيانات 1h غير كافية لحساب 15/20 SMA",
+                    "details": {"quality": "WEAK", "reasons": [f"1h={len(df_1h)}"]},
                 },
             )
 
-        live_px = (
-            float(raw_15m["close"].iloc[-1])
-            if not raw_15m.empty
-            else float(raw_1h["close"].iloc[-1])
-        )
-        bias_1h = self._bias_1h(df_1h, live_px)
-        sweep = self._sweep_1h(df_1h, lookback=20)
+        live_px = float(raw_15m["close"].iloc[-1]) if not raw_15m.empty else float(raw_1h["close"].iloc[-1])
+        sma_info = self._sma_crossover_signals(df_1h)
         depth = self._analyze_order_book_and_depth(order_book, live_px)
         session = self.get_session_status()
         atr_pct = self._atr_pct(df_1h, period=14)
-        stop_buf_pct = min(max(atr_pct * 1.15, 1.3), self.max_stop_pct)
+        stop_pct = min(max(atr_pct * 1.15, 1.3), self.max_stop_pct)
+
+        sma15 = sma_info["sma15"]
+        sma20 = sma_info["sma20"]
+        rvol = sma_info["rvol"]
 
         results = []
         for direction in ("LONG", "SHORT"):
             is_long = direction == "LONG"
-            rejects = []
-            reasons = []
             score = 0
+            reasons = []
+            rejects = []
 
-            htf_ok = (
-                (bias_1h["bias"] == "BULLISH")
-                if is_long
-                else (bias_1h["bias"] == "BEARISH")
-            )
-            if htf_ok:
-                score += 35
-                reasons.append(f"1h داعم ({bias_1h['bias']})")
+            trend_ok = (live_px > sma15 and live_px > sma20) if is_long else (live_px < sma15 and live_px < sma20)
+            if trend_ok:
+                score += 30
+                reasons.append("السعر متوافق مع اتجاه 15/20 SMA")
             else:
-                rejects.append(f"1h غير متوافق ({bias_1h['bias']})")
+                rejects.append("السعر غير متوافق مع 15/20 SMA")
 
-            has_sweep = (
-                bool(sweep.get("long_sweep"))
-                if is_long
-                else bool(sweep.get("short_sweep"))
-            )
-            if has_sweep:
+            cross_ok = sma_info["bull_cross"] if is_long else sma_info["bear_cross"]
+            if cross_ok:
                 score += 35
-                reasons.append("سحب سيولة مكتمل على 1h")
+                reasons.append("تقاطع SMA (15 x 20) داعم")
             else:
-                rejects.append("لا يوجد سحب سيولة على 1h")
+                rejects.append("لا يوجد تقاطع SMA (15 x 20) حديث")
 
-            rvol = float(sweep.get("rvol") or 0.0)
-            if rvol >= self.min_rvol:
+            confirm_ok = sma_info["bull_confirm"] if is_long else sma_info["bear_confirm"]
+            if confirm_ok:
                 score += 15
+                reasons.append("تأكيد شمعة/ذيل رفض")
+            else:
+                rejects.append("لا يوجد تأكيد شمعة/ذيل")
+
+            if rvol >= self.min_rvol:
+                score += 10
                 reasons.append(f"RVOL: {rvol:.2f}x")
             else:
                 rejects.append(f"RVOL ضعيف ({rvol:.2f}x)")
 
             if depth.get("available"):
                 obi = float(depth.get("obi") or 0.0)
-                s1 = float(depth.get("depth_skew_1pct") or 0.0)
-                ob_ok = (
-                    (obi > 0.0 and s1 >= 0.0)
-                    if is_long
-                    else (obi < 0.0 and s1 <= 0.0)
-                )
-                if ob_ok:
-                    score += 10
+                if (is_long and obi >= 0.0) or ((not is_long) and obi <= 0.0):
+                    score += 5
                     reasons.append(depth["summary"])
-                else:
-                    rejects.append("العمق يعاكس الاتجاه")
 
             if session.get("active"):
                 score += 5
@@ -341,35 +341,26 @@ class StrategyEngine:
                     rejects.append("Funding سلبي")
 
             if is_long:
-                sl = live_px * (1.0 - stop_buf_pct / 100.0)
+                sl = live_px * (1.0 - stop_pct / 100.0)
                 dist = max(live_px - sl, live_px * 0.01)
-                tp1, tp2, tp3 = (
-                    live_px + dist,
-                    live_px + dist * 1.8,
-                    live_px + dist * 2.6,
-                )
+                tp1, tp2, tp3 = live_px + dist, live_px + dist * 1.75, live_px + dist * 2.5
             else:
-                sl = live_px * (1.0 + stop_buf_pct / 100.0)
+                sl = live_px * (1.0 + stop_pct / 100.0)
                 dist = max(sl - live_px, live_px * 0.01)
-                tp1, tp2, tp3 = (
-                    live_px - dist,
-                    live_px - dist * 1.8,
-                    live_px - dist * 2.6,
-                )
+                tp1, tp2, tp3 = live_px - dist, live_px - dist * 1.75, live_px - dist * 2.5
 
             rr3 = abs(tp3 - live_px) / max(dist, 1e-12)
             results.append(
                 {
                     "direction": direction,
                     "score": score,
-                    "rejects": rejects,
                     "reasons": reasons,
+                    "rejects": rejects,
                     "sl": sl,
                     "tp1": tp1,
                     "tp2": tp2,
                     "tp3": tp3,
                     "rr3": rr3,
-                    "risk_pct": stop_buf_pct,
                 }
             )
 
@@ -379,7 +370,7 @@ class StrategyEngine:
             and best["score"] >= self.min_score
             and not best["rejects"]
         )
-        band = live_px * 0.003
+        band = live_px * 0.0025
 
         if qualified:
             chosen = best["direction"]
@@ -387,8 +378,8 @@ class StrategyEngine:
                 "signal_id": uuid.uuid4().hex[:16],
                 "direction": chosen,
                 "score": best["score"],
-                "setup_type": "GANAAS-H1-ANCHOR",
-                "signal_label": f"1H {chosen} 🎯",
+                "setup_type": "GANAAS-SMA-15-20",
+                "signal_label": f"SMA 15/20 {chosen} 📈",
                 "timeframe": "1h",
                 "entry_low": round(live_px - band, 10),
                 "entry_high": round(live_px + band, 10),
@@ -402,40 +393,32 @@ class StrategyEngine:
                 ],
                 "rr_ratio": f"1 : {best['rr3']:.2f}",
                 "reasons": best["reasons"],
-                "reason": f"1H {chosen} ({best['score']}%) | SL:{best['risk_pct']:.2f}%",
+                "reason": f"SMA 15/20 {chosen} ({best['score']}%) | RR:1:{best['rr3']:.2f}",
                 "details": {
-                    "quality": "STRONG",
-                    "regime": f"1h:{bias_1h['bias']}",
+                    "quality": "STRONG" if best["score"] >= 80 else "GOOD",
+                    "regime": f"SMA15:{sma15:.4f} | SMA20:{sma20:.4f}",
                     "reasons": best["reasons"],
                 },
             }
             return chosen, live_px, payload
 
-        block = (
-            " | ".join(best["rejects"])
-            if best["rejects"]
-            else f"Score {best['score']}/{self.min_score}"
-        )
+        block = " | ".join(best["rejects"]) if best["rejects"] else f"Score {best['score']}/{self.min_score}"
         return (
             "WAIT",
             live_px,
             {
                 "direction": "WAIT",
                 "score": best["score"],
-                "setup_type": "GANAAS-H1-ANCHOR",
+                "setup_type": "GANAAS-SMA-15-20",
                 "timeframe": "1h",
                 "entry_price": round(live_px, 10),
                 "stop_loss": round(best["sl"], 10),
-                "take_profits": [
-                    round(best["tp1"], 10),
-                    round(best["tp2"], 10),
-                    round(best["tp3"], 10),
-                ],
+                "take_profits": [round(best["tp1"], 10), round(best["tp2"], 10), round(best["tp3"], 10)],
                 "reasons": best["reasons"],
                 "reason": f"WAIT — NO TRADE ({block})",
                 "details": {
                     "quality": "WEAK",
-                    "regime": f"1h:{bias_1h['bias']}",
+                    "regime": f"SMA15:{sma15:.4f} | SMA20:{sma20:.4f}",
                     "reasons": best["reasons"],
                 },
             },
