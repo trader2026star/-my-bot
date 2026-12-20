@@ -13,9 +13,9 @@ logger = logging.getLogger("GanaasSmaCrossoverEngine")
 class StrategyEngine:
     """
     GANAAS - SMA Crossover Engine (15 SMA & 20 SMA Momentum Setup):
-    - Trend bias: Price relative to 15 SMA & 20 SMA.
-    - Entry signal: Bullish/Bearish crossover on closed candles (15 SMA x 20 SMA).
-    - Confirmation: Wick rejection + directional candle body.
+    - Trend bias: Strict price alignment with 15 SMA & 20 SMA.
+    - Entry signal: Bullish/Bearish crossover on closed 1h candles (15 SMA x 20 SMA).
+    - Confirmation: Wick rejection + directional candle body + RVOL.
     - Risk controls: ATR-based dynamic SL + multi-target TP1/TP2/TP3.
     """
 
@@ -207,7 +207,6 @@ class StrategyEngine:
         bull_cross_now = (s15_prev <= s20_prev) and (s15_cur > s20_cur)
         bear_cross_now = (s15_prev >= s20_prev) and (s15_cur < s20_cur)
 
-        # سماح بنافذة آخر 3 شموع مغلقة للتقاطع عشان ما يفوتش الإشارة فوراً
         s15_arr = sma15.to_numpy()
         s20_arr = sma20.to_numpy()
         bull_cross_recent = bull_cross_now or any(
@@ -290,6 +289,14 @@ class StrategyEngine:
         sma20 = sma_info["sma20"]
         rvol = sma_info["rvol"]
 
+        # تحديد الاتجاه المنطقي أولاً حسب موقع السعر الحالي مقارنة بـ SMA15 و SMA20
+        if live_px > sma15 and live_px > sma20:
+            preferred_dir = "LONG"
+        elif live_px < sma15 and live_px < sma20:
+            preferred_dir = "SHORT"
+        else:
+            preferred_dir = "LONG" if sma15 >= sma20 else "SHORT"
+
         results = []
         for direction in ("LONG", "SHORT"):
             is_long = direction == "LONG"
@@ -300,9 +307,9 @@ class StrategyEngine:
             trend_ok = (live_px > sma15 and live_px > sma20) if is_long else (live_px < sma15 and live_px < sma20)
             if trend_ok:
                 score += 30
-                reasons.append("السعر متوافق مع اتجاه 15/20 SMA")
+                reasons.append(f"السعر متوافق مع اتجاه {direction} فوق/تحت 15/20 SMA")
             else:
-                rejects.append("السعر غير متوافق مع 15/20 SMA")
+                rejects.append(f"السعر غير متوافق مع اتجاه {direction} (15/20 SMA)")
 
             cross_ok = sma_info["bull_cross"] if is_long else sma_info["bear_cross"]
             if cross_ok:
@@ -364,16 +371,18 @@ class StrategyEngine:
                 }
             )
 
-        best = max(results, key=lambda x: x["score"])
-        qualified = (
-            str(asset_type or "crypto").lower() == "crypto"
-            and best["score"] >= self.min_score
-            and not best["rejects"]
-        )
-        band = live_px * 0.0025
+        qualified = [
+            x
+            for x in results
+            if str(asset_type or "crypto").lower() == "crypto"
+            and x["score"] >= self.min_score
+            and not x["rejects"]
+        ]
 
         if qualified:
+            best = max(qualified, key=lambda x: x["score"])
             chosen = best["direction"]
+            band = live_px * 0.0025
             payload = {
                 "signal_id": uuid.uuid4().hex[:16],
                 "direction": chosen,
@@ -402,6 +411,7 @@ class StrategyEngine:
             }
             return chosen, live_px, payload
 
+        best = next((x for x in results if x["direction"] == preferred_dir), results[0])
         block = " | ".join(best["rejects"]) if best["rejects"] else f"Score {best['score']}/{self.min_score}"
         return (
             "WAIT",
