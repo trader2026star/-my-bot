@@ -7,13 +7,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("GanaasHtfEngine")
+logger = logging.getLogger("GanaasH1Engine")
 
 
 class StrategyEngine:
     """
-    GANAAS - HTF Anchor Engine (4h Bias + 1h Sweep/Retest + ATR Stop):
-    - Uses 4h EMA/slope to block counter-trend trades.
+    GANAAS - H1 Anchor Engine (1h Bias + 1h Sweep/Retest + ATR Stop):
+    - Uses 1h EMA20/EMA50 + slope as trend bias (no 4h dependency).
     - Detects 1h liquidity sweeps (adaptive lookback up to 20 candles + reclaim).
     - Places SL using ATR buffer to reduce quick stop-outs.
     """
@@ -22,9 +22,9 @@ class StrategyEngine:
         self,
         capital: float = 10000.0,
         risk_per_trade: float = 0.015,
-        min_score: int = 78,
+        min_score: int = 75,
         max_stop_pct: float = 9.5,
-        auto_min_score: int = 82,
+        auto_min_score: int = 80,
         max_auto_risk_pct: float = 2.0,
         allow_counter_trend: bool = False,
         min_adx: float = 18.0,
@@ -48,8 +48,8 @@ class StrategyEngine:
         self.max_risk_cap_pct = min(max(cap, 0.001), 0.02)
         self.risk_per_trade = self.default_risk_pct
 
-        self.min_score = min(max(int(min_score or 78), 50), 95)
-        self.auto_min_score = min(max(int(auto_min_score or 82), 50), 95)
+        self.min_score = min(max(int(min_score or 75), 50), 95)
+        self.auto_min_score = min(max(int(auto_min_score or 80), 50), 95)
         self.max_stop_pct = min(max(float(max_stop_pct or 9.5), 0.5), 35.0)
         self.allow_counter_trend = bool(allow_counter_trend)
         self.min_adx = max(float(min_adx or 18.0), 0.0)
@@ -178,17 +178,17 @@ class StrategyEngine:
             "summary": f"OBI:{obi:+.2f} | Depth1%:{skew_1:+.2f} | Spr:{spread_pct:.3f}%",
         }
 
-    def _bias_4h(self, df_4h: pd.DataFrame, live_px: float) -> Dict[str, Any]:
-        if df_4h is None or len(df_4h) < 5:
+    def _bias_1h(self, df_1h: pd.DataFrame, live_px: float) -> Dict[str, Any]:
+        if df_1h is None or len(df_1h) < 8:
             return {"available": False, "bias": "NEUTRAL", "move_pct": 0.0}
-        c = df_4h["close"].astype(float).to_numpy()
-        ema_span = min(20, len(c))
-        ema_ref = float(pd.Series(c).ewm(span=ema_span, adjust=False).mean().iloc[-1])
-        base = float(c[-min(4, len(c))])
+        c = df_1h["close"].astype(float).to_numpy()
+        ema_fast = float(pd.Series(c).ewm(span=min(12, len(c)), adjust=False).mean().iloc[-1])
+        ema_slow = float(pd.Series(c).ewm(span=min(34, len(c)), adjust=False).mean().iloc[-1])
+        base = float(c[-min(6, len(c))])
         move_pct = ((live_px - base) / max(base, 1e-12)) * 100.0
-        if live_px > ema_ref and move_pct > -1.5:
+        if live_px > ema_fast and ema_fast >= ema_slow and move_pct > -3.0:
             bias = "BULLISH"
-        elif live_px < ema_ref and move_pct < 1.5:
+        elif live_px < ema_fast and ema_fast <= ema_slow and move_pct < 3.0:
             bias = "BEARISH"
         else:
             bias = "NEUTRAL"
@@ -197,8 +197,7 @@ class StrategyEngine:
     def _sweep_1h(self, df_1h: pd.DataFrame, lookback: int = 20) -> Dict[str, Any]:
         if df_1h is None or len(df_1h) < 4:
             return {"long_sweep": False, "short_sweep": False, "rvol": 0.0, "liq_usd": 0.0}
-        eff_lookback = min(lookback, len(df_1h) - 1)
-        eff_lookback = max(eff_lookback, 2)
+        eff_lookback = max(min(lookback, len(df_1h) - 1), 2)
 
         h = df_1h["high"].astype(float).to_numpy()
         l = df_1h["low"].astype(float).to_numpy()
@@ -250,24 +249,21 @@ class StrategyEngine:
         volume_24h_usd: Optional[float] = None,
     ) -> Tuple[str, float, Dict[str, Any]]:
         raw_1h = self.prepare_dataframe(ohlcv_1h)
-        raw_4h = self.prepare_dataframe(ohlcv_4h)
         raw_15m = self.prepare_dataframe(ohlcv_15m)
-
         df_1h = self._closed_df(raw_1h)
-        df_4h = self._closed_df(raw_4h)
 
-        if len(df_1h) < 10 or len(df_4h) < 5:
+        if len(df_1h) < 10:
             return (
                 "WAIT",
                 0.0,
                 {
                     "direction": "WAIT",
                     "score": 0,
-                    "reason": "WAIT — بيانات 4h/1h غير كافية",
+                    "reason": "WAIT — بيانات 1h غير كافية",
                     "details": {
                         "quality": "WEAK",
-                        "regime": "4h/1h data shortage",
-                        "reasons": [f"1h={len(df_1h)} | 4h={len(df_4h)}"],
+                        "regime": "1h data shortage",
+                        "reasons": [f"1h={len(df_1h)}"],
                     },
                 },
             )
@@ -277,12 +273,12 @@ class StrategyEngine:
             if not raw_15m.empty
             else float(raw_1h["close"].iloc[-1])
         )
-        bias_4h = self._bias_4h(df_4h, live_px)
+        bias_1h = self._bias_1h(df_1h, live_px)
         sweep = self._sweep_1h(df_1h, lookback=20)
         depth = self._analyze_order_book_and_depth(order_book, live_px)
         session = self.get_session_status()
         atr_pct = self._atr_pct(df_1h, period=14)
-        stop_buf_pct = min(max(atr_pct * 1.1, 1.2), self.max_stop_pct)
+        stop_buf_pct = min(max(atr_pct * 1.15, 1.3), self.max_stop_pct)
 
         results = []
         for direction in ("LONG", "SHORT"):
@@ -292,15 +288,15 @@ class StrategyEngine:
             score = 0
 
             htf_ok = (
-                (bias_4h["bias"] == "BULLISH")
+                (bias_1h["bias"] == "BULLISH")
                 if is_long
-                else (bias_4h["bias"] == "BEARISH")
+                else (bias_1h["bias"] == "BEARISH")
             )
             if htf_ok:
                 score += 35
-                reasons.append(f"4h داعم ({bias_4h['bias']})")
+                reasons.append(f"1h داعم ({bias_1h['bias']})")
             else:
-                rejects.append(f"4h غير متوافق ({bias_4h['bias']})")
+                rejects.append(f"1h غير متوافق ({bias_1h['bias']})")
 
             has_sweep = (
                 bool(sweep.get("long_sweep"))
@@ -391,9 +387,9 @@ class StrategyEngine:
                 "signal_id": uuid.uuid4().hex[:16],
                 "direction": chosen,
                 "score": best["score"],
-                "setup_type": "GANAAS-HTF-4H-1H",
-                "signal_label": f"4H+1H {chosen} 🎯",
-                "timeframe": "4h + 1h",
+                "setup_type": "GANAAS-H1-ANCHOR",
+                "signal_label": f"1H {chosen} 🎯",
+                "timeframe": "1h",
                 "entry_low": round(live_px - band, 10),
                 "entry_high": round(live_px + band, 10),
                 "entry_price": round(live_px, 10),
@@ -406,10 +402,10 @@ class StrategyEngine:
                 ],
                 "rr_ratio": f"1 : {best['rr3']:.2f}",
                 "reasons": best["reasons"],
-                "reason": f"4H+1H {chosen} ({best['score']}%) | SL:{best['risk_pct']:.2f}%",
+                "reason": f"1H {chosen} ({best['score']}%) | SL:{best['risk_pct']:.2f}%",
                 "details": {
                     "quality": "STRONG",
-                    "regime": f"4h:{bias_4h['bias']}",
+                    "regime": f"1h:{bias_1h['bias']}",
                     "reasons": best["reasons"],
                 },
             }
@@ -426,8 +422,8 @@ class StrategyEngine:
             {
                 "direction": "WAIT",
                 "score": best["score"],
-                "setup_type": "GANAAS-HTF-4H-1H",
-                "timeframe": "4h + 1h",
+                "setup_type": "GANAAS-H1-ANCHOR",
+                "timeframe": "1h",
                 "entry_price": round(live_px, 10),
                 "stop_loss": round(best["sl"], 10),
                 "take_profits": [
@@ -439,7 +435,7 @@ class StrategyEngine:
                 "reason": f"WAIT — NO TRADE ({block})",
                 "details": {
                     "quality": "WEAK",
-                    "regime": f"4h:{bias_4h['bias']}",
+                    "regime": f"1h:{bias_1h['bias']}",
                     "reasons": best["reasons"],
                 },
             },
