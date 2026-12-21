@@ -494,4 +494,233 @@ def monitor_open_positions() -> None:
                 trade["result"] = "WIN"
                 trade["exit_price"] = tp2
                 trade["pnl_pct"] = round(pnl, 2)
-                trade["closed_at"] =
+                trade["closed_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                data["closed"].append(trade)
+                changed = True
+                send_telegram(f"✅ <b>إغلاق على ربح (TP2)</b>\n{html.escape(sym)} | {trade['direction']} | {pnl:+.2f}%")
+                continue
+
+            if (is_long and px <= sl) or ((not is_long) and px >= sl):
+                if tp1_hit:
+                    trade["result"] = "BE"
+                    trade["pnl_pct"] = 0.0
+                    send_telegram(f"⚖️ <b>إغلاق على الدخول (Break-Even)</b>\n{html.escape(sym)} | {trade['direction']}")
+                else:
+                    pnl = ((sl - entry) / entry * 100.0) if is_long else ((entry - sl) / entry * 100.0)
+                    trade["result"] = "LOSS"
+                    trade["pnl_pct"] = round(pnl, 2)
+                    send_telegram(f"❌ <b>ضرب وقف الخسارة (SL)</b>\n{html.escape(sym)} | {trade['direction']} | {pnl:+.2f}%")
+                trade["exit_price"] = sl
+                trade["closed_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                data["closed"].append(trade)
+                changed = True
+                continue
+
+            still_open.append(trade)
+
+        if changed:
+            data["open"] = still_open
+            _save_journal(data)
+            check_and_send_10_trade_alert(data)
+
+
+# ====== فلترة الأزواج القياسية واستبعاد العقود المرمّزة ======
+def is_valid_crypto_swap_symbol(symbol: str) -> bool:
+    sym = (symbol or "").upper().strip()
+    if not sym.endswith("/USDT:USDT"):
+        return False
+    base = sym.split("/")[0]
+    if not base or not re.fullmatch(r"[A-Z0-9]{2,12}", base):
+        return False
+    blocked_prefixes = ("NCSK", "STOCK", "ETF", "2USD", "3L", "3S", "5L", "5S")
+    if base.startswith(blocked_prefixes) or "USD" in base:
+        return False
+    return True
+
+
+def _extract_quote_volume_usd(ticker: Dict[str, Any]) -> float:
+    for k in ("quoteVolume",):
+        v = ticker.get(k)
+        if v is not None:
+            try:
+                fv = float(v)
+                if fv > 0:
+                    return fv
+            except (TypeError, ValueError):
+                pass
+    return 0.0
+
+
+def get_liquid_usdt_pairs() -> List[Dict[str, Any]]:
+    tickers = _fetch_tickers_cached(ttl=180.0)
+    if not tickers:
+        return []
+
+    pairs = []
+    for sym, t in tickers.items():
+        if not is_valid_crypto_swap_symbol(sym):
+            continue
+        qvol = _extract_quote_volume_usd(t)
+        if qvol >= MIN_24H_VOLUME_USD:
+            pairs.append({"symbol": sym, "vol": qvol})
+    pairs.sort(key=lambda x: x["vol"], reverse=True)
+    limit_n = min(max(MAX_PAIRS_PER_SCAN, 1), 25)
+    return pairs[:limit_n]
+
+
+# ====== فحص زوج واحد ======
+def scan_symbol_with_diag(
+    symbol: str, vol_24h_usd: Optional[float] = None
+) -> tuple[Optional[Dict[str, Any]], List[str]]:
+    try:
+        ohlcv_1h = _fetch_ohlcv_cached(symbol, "1h", limit=230, ttl=300.0)
+        time.sleep(0.15)
+        ohlcv_4h = _fetch_ohlcv_cached(symbol, "4h", limit=230, ttl=480.0)
+    except Exception as e:
+        logger.warning("OHLCV error %s: %s", symbol, e)
+        return None, [f"OHLCV error: {e}"]
+
+    try:
+        direction, _, payload = engine.analyze_multi_timeframe(
+            ohlcv_4h=ohlcv_4h,
+            ohlcv_1h=ohlcv_1h,
+            asset_type="crypto",
+            volume_24h_usd=vol_24h_usd,
+        )
+    except Exception as e:
+        logger.error("Engine error %s: %s", symbol, e)
+        return None, [f"Engine error: {e}"]
+
+    reasons = payload.get("reasons") or payload.get("details", {}).get("reasons") or []
+    if direction in ("LONG", "SHORT"):
+        return payload, [str(r) for r in reasons]
+    return None, [str(r) for r in reasons]
+
+
+# ====== حلقة الفحص التلقائي ======
+def scanner_loop() -> None:
+    global _last_cycle_info
+    logger.info("Scanner loop started (interval=%ss, bingx_ohlcv=%s)", SCAN_INTERVAL_SEC, USE_BINGX_OHLCV)
+    time.sleep(4)
+    while True:
+        try:
+            monitor_open_positions()
+            pairs = get_liquid_usdt_pairs()
+            logger.info("Scanner cycle: %d liquid pairs (source=%s)", len(pairs), _active_source)
+            with journal_lock:
+                open_syms = {t["symbol"] for t in _load_journal().get("open", [])}
+
+            reject_counts: Dict[str, int] = {}
+            signals_sent = 0
+            for item in pairs:
+                sym = item["symbol"]
+                if sym in open_syms:
+                    continue
+                payload, reasons = scan_symbol_with_diag(sym, vol_24h_usd=item["vol"])
+                if payload:
+                    send_telegram(format_signal_message(sym, payload))
+                    signals_sent += 1
+                    with journal_lock:
+                        data = _load_journal()
+                        data["open"].append(
+                            {
+                                "id": payload.get("signal_id"),
+                                "symbol": sym,
+                                "direction": payload["direction"],
+                                "entry": payload["entry_price"],
+                                "sl": payload["stop_loss"],
+                                "tp1": payload["take_profits"][0],
+                                "tp2": payload["take_profits"][1],
+                                "tp1_hit": False,
+                                "opened_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            }
+                        )
+                        _save_journal(data)
+                        open_syms.add(sym)
+                else:
+                    key = reasons[0] if reasons else "WAIT"
+                    reject_counts[key] = reject_counts.get(key, 0) + 1
+                time.sleep(0.2)
+
+            top_rejects = sorted(reject_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+            _last_cycle_info = (
+                f"{datetime.datetime.now(datetime.timezone.utc).strftime('%H:%M:%S')} UTC "
+                f"| pairs={len(pairs)} | signals={signals_sent}"
+            )
+            logger.info("Top rejects: %s", top_rejects)
+        except Exception as e:
+            logger.error("Scanner loop error: %s", e)
+        time.sleep(SCAN_INTERVAL_SEC)
+
+
+def _run_manual_scan(chat_id: str) -> None:
+    global _scan_running
+    with _scan_lock:
+        if _scan_running:
+            send_telegram("⏳ الفحص اليدوي شغال بالفعل، انتظر ثواني...", chat_id, plain=True)
+            return
+        _scan_running = True
+
+    try:
+        pairs = get_liquid_usdt_pairs()[:8]
+        found = 0
+        diag_lines = []
+        for item in pairs:
+            payload, reasons = scan_symbol_with_diag(item["symbol"], vol_24h_usd=item["vol"])
+            if payload:
+                send_telegram(format_signal_message(item["symbol"], payload), chat_id)
+                found += 1
+            elif len(diag_lines) < 5:
+                diag_lines.append(f"{item['symbol']}: {', '.join(reasons[:2]) or 'WAIT'}")
+            time.sleep(0.2)
+        if found == 0:
+            diag_txt = "\n".join(diag_lines) if diag_lines else "لا توجد أزواج مطابقة"
+            send_telegram(
+                "لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه\n" + diag_txt,
+                chat_id,
+                plain=True,
+            )
+    finally:
+        with _scan_lock:
+            _scan_running = False
+
+
+# ====== معالجة أوامر تليجرام ======
+def handle_command(text: str, chat_id: str) -> None:
+    clean = re.sub(r"[:\s]+$", "", text.strip())
+    cmd = clean.split()[0].lower() if clean else ""
+
+    if cmd in ("/start", "/help"):
+        send_telegram(
+            "<b>أوامر البوت:</b>\n"
+            "• <code>/ping</code> — فحص سرعة استجابة البوت\n"
+            "• <code>/status</code> — حالة آخر دورة فحص\n"
+            "• <code>/scan</code> — فحص فوري لأعلى 8 أزواج سيولة\n"
+            "• <code>/journal</code> — ملخص الصفقات المغلقة\n"
+            "• <code>/open</code> — الصفقات المفتوحة\n"
+            "• أو اكتب اسم أي عملة مثل <code>BTC</code> أو <code>SOL</code>.",
+            chat_id,
+        )
+        return
+
+    if cmd == "/ping":
+        send_telegram("🏓 شغال وجاهز.", chat_id, plain=True)
+        return
+
+    if cmd == "/status":
+        send_telegram(f"📡 {_last_cycle_info} | source={_active_source}", chat_id, plain=True)
+        return
+
+    with journal_lock:
+        data = _load_journal()
+
+    if cmd == "/journal":
+        send_telegram(build_summary_report(data["closed"], "سجل الصفقات (Journal)"), chat_id)
+        return
+
+    if cmd == "/report5":
+        send_telegram(build_summary_report(data["closed"][-5:], "تقرير آخر 5 صفقات"), chat_id)
+        return
+
+    if cmd == "/report10":
+        send_
