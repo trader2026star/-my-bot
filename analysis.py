@@ -12,11 +12,12 @@ logger = logging.getLogger("GanaasSmcSweepEngine")
 
 class StrategyEngine:
     """
-    GANAAS - ICT/SMC Liquidity Sweep + Displacement + MSS + FVG + OB/BOS Engine:
+    GANAAS - ICT/SMC Liquidity Sweep + Displacement + MSS + FVG + OB/Engulfing/EQ Engine:
     - HTF/LTF bias (1h / 15m)
     - BSL/SSL sweeps (including EQH/EQL)
     - CHoCH / BOS / MSS body-close confirmation
     - Order Block (OB) & Fair Value Gap (FVG / IMB) retrace entries
+    - Engulfing / Rejection candle confirmation + Equilibrium (50% Discount/Premium) scoring
     """
 
     def __init__(
@@ -160,6 +161,38 @@ class StrategyEngine:
             "summary": f"OBI:{obi:+.2f} | Depth1%:{skew_1:+.2f} | Spr:{spread_pct:.3f}%",
         }
 
+    def _candle_confirmation(self, df: pd.DataFrame, direction: str) -> Tuple[bool, str]:
+        """رصد شمعة ابتلاعية (Engulfing) أو ذيل رفض (Hammer / Shooting Star) على آخر شمعة مغلقة."""
+        if df is None or len(df) < 2:
+            return False, ""
+        o = df["open"].astype(float).to_numpy()
+        h = df["high"].astype(float).to_numpy()
+        l = df["low"].astype(float).to_numpy()
+        c = df["close"].astype(float).to_numpy()
+
+        po, pc = o[-2], c[-2]
+        co, ch, cl, cc = o[-1], h[-1], l[-1], c[-1]
+        rng = max(ch - cl, 1e-12)
+        body = abs(cc - co)
+
+        if direction == "LONG":
+            engulf = (cc > co) and (pc < po) and (cc >= po) and (co <= pc)
+            lower_wick = max(min(co, cc) - cl, 0.0)
+            hammer = (cc > co) and (lower_wick >= body * 1.8) and (lower_wick / rng >= 0.45)
+            if engulf:
+                return True, "Bullish Engulfing"
+            if hammer:
+                return True, "Hammer Rejection"
+        else:
+            engulf = (cc < co) and (pc > po) and (cc <= po) and (co >= pc)
+            upper_wick = max(ch - max(co, cc), 0.0)
+            shooting_star = (cc < co) and (upper_wick >= body * 1.8) and (upper_wick / rng >= 0.45)
+            if engulf:
+                return True, "Bearish Engulfing"
+            if shooting_star:
+                return True, "Shooting Star Rejection"
+        return False, ""
+
     def _detect_smc_setup(self, df: pd.DataFrame, live_px: float, direction: str) -> Dict[str, Any]:
         out = {
             "sweep_ok": False,
@@ -171,6 +204,10 @@ class StrategyEngine:
             "ob_ok": False,
             "fvg_ok": False,
             "retrace_ok": False,
+            "candle_ok": False,
+            "candle_tag": "",
+            "eq_zone_ok": False,
+            "eq_tag": "",
             "fvg_low": 0.0,
             "fvg_high": 0.0,
             "ob_low": 0.0,
@@ -206,7 +243,19 @@ class StrategyEngine:
         act_start = len(df) - 6
         is_long = direction == "LONG"
 
+        # منطقة التوازن 50% (Discount / Premium) من نطاق آخر 32 شمعة
+        range_high = float(np.max(h[ref_start:]))
+        range_low = float(np.min(l[ref_start:]))
+        eq_mid = (range_high + range_low) * 0.5
+
+        candle_ok, candle_tag = self._candle_confirmation(df, direction)
+        out["candle_ok"] = candle_ok
+        out["candle_tag"] = candle_tag
+
         if is_long:
+            out["eq_zone_ok"] = live_px <= eq_mid
+            out["eq_tag"] = "Discount (<=50%)" if out["eq_zone_ok"] else "Premium (>50%)"
+
             sorted_lows = np.sort(ref_lows)
             low1, low2 = float(sorted_lows[0]), float(sorted_lows[1])
             equal_lows = abs(low2 - low1) <= (atr * 0.35)
@@ -270,6 +319,9 @@ class StrategyEngine:
                     out["retrace_ok"] = True
 
         else:
+            out["eq_zone_ok"] = live_px >= eq_mid
+            out["eq_tag"] = "Premium (>=50%)" if out["eq_zone_ok"] else "Discount (<50%)"
+
             sorted_highs = np.sort(ref_highs)[::-1]
             high1, high2 = float(sorted_highs[0]), float(sorted_highs[1])
             equal_highs = abs(high1 - high2) <= (atr * 0.35)
@@ -388,24 +440,24 @@ class StrategyEngine:
             rejects = []
 
             if smc["sweep_ok"]:
-                score += 22
+                score += 20
                 liq_tag = "SSL (EQL Sweep)" if (is_long and smc["equal_levels"]) else (
                     "BSL (EQH Sweep)" if ((not is_long) and smc["equal_levels"]) else ("SSL Sweep" if is_long else "BSL Sweep")
                 )
                 reasons.append(f"مسح سيولة {liq_tag}")
                 if smc["equal_levels"]:
-                    score += 4
+                    score += 3
             else:
                 rejects.append("لم يحدث مسح للسيولة (SSL/BSL)")
 
             if smc["displacement_ok"]:
-                score += 16
+                score += 14
                 reasons.append("Displacement (إزاحة قوية)")
             else:
                 rejects.append("غياب Displacement")
 
             if smc["mss_ok"]:
-                score += 20
+                score += 18
                 reasons.append("MSS + CHoCH (إغلاق جسم)")
             else:
                 rejects.append("غياب MSS")
@@ -421,12 +473,22 @@ class StrategyEngine:
             if smc["fvg_ok"]:
                 reasons.append("FVG / IMB (فجوة بين 3 شموع)")
                 if smc["retrace_ok"]:
-                    score += 20
+                    score += 18
                     reasons.append("رجوع السعر لـ POI (FVG/OB)")
                 else:
                     rejects.append("في انتظار رجوع السعر لـ POI (FVG/OB)")
             else:
                 rejects.append("لا توجد فجوة FVG واضحة")
+
+            if smc["candle_ok"]:
+                score += 6
+                reasons.append(f"تأكيد شمعة: {smc['candle_tag']}")
+
+            if smc["eq_zone_ok"]:
+                score += 5
+                reasons.append(smc["eq_tag"])
+            else:
+                reasons.append(smc["eq_tag"])
 
             rvol = smc["rvol"]
             if rvol >= self.min_rvol:
@@ -513,8 +575,8 @@ class StrategyEngine:
                 "signal_id": uuid.uuid4().hex[:16],
                 "direction": chosen,
                 "score": best["score"],
-                "setup_type": "GANAAS-SMC-SWEEP-FVG",
-                "signal_label": f"SSL/BSL+MSS+FVG {chosen} 🎯",
+                "setup_type": "GANAAS-SMC-SWEEP-FVG-EQ",
+                "signal_label": f"SMC+EQ {chosen} 🎯",
                 "timeframe": "15m",
                 "entry_low": round(entry_lo, 10),
                 "entry_high": round(entry_hi, 10),
@@ -528,10 +590,10 @@ class StrategyEngine:
                 ],
                 "rr_ratio": f"1 : {best['rr3']:.2f}",
                 "reasons": best["reasons"],
-                "reason": f"SSL/BSL+MSS+FVG {chosen} ({best['score']}%) | RR:1:{best['rr3']:.2f}",
+                "reason": f"SMC+EQ {chosen} ({best['score']}%) | RR:1:{best['rr3']:.2f}",
                 "details": {
                     "quality": "STRONG" if best["score"] >= 85 else "GOOD",
-                    "regime": f"HTF(1h):{h1_bias} | LTF(15m):SMC",
+                    "regime": f"HTF(1h):{h1_bias} | LTF(15m):SMC+EQ",
                     "risk_pct": round(best["stop_pct"], 2),
                     "reasons": best["reasons"],
                 },
@@ -546,7 +608,7 @@ class StrategyEngine:
             {
                 "direction": "WAIT",
                 "score": best["score"],
-                "setup_type": "GANAAS-SMC-SWEEP-FVG",
+                "setup_type": "GANAAS-SMC-SWEEP-FVG-EQ",
                 "timeframe": "15m",
                 "entry_price": round(live_px, 10),
                 "stop_loss": round(best["sl"], 10),
@@ -555,7 +617,7 @@ class StrategyEngine:
                 "reason": f"WAIT — NO TRADE ({block})",
                 "details": {
                     "quality": "WEAK",
-                    "regime": f"HTF(1h):{h1_bias} | LTF(15m):SMC",
+                    "regime": f"HTF(1h):{h1_bias} | LTF(15m):SMC+EQ",
                     "risk_pct": round(best["stop_pct"], 2),
                     "reasons": best["reasons"],
                 },
