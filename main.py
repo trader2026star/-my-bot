@@ -51,7 +51,7 @@ exchange = ccxt.bingx(
     }
 )
 
-# ====== كاش + حماية سريعة من 100410 ======
+# ====== كاش + حماية سريعة ======
 cache_lock = threading.Lock()
 _tickers_cache: Dict[str, Any] = {"ts": 0.0, "data": {}}
 _ohlcv_cache: Dict[tuple, tuple] = {}
@@ -59,6 +59,7 @@ _rate_limit_until: float = 0.0
 _scan_running = False
 _scan_lock = threading.Lock()
 _last_cycle_info: str = "لم تبدأ بعد"
+_active_source: str = "Bybit-V5"
 
 
 def _is_rate_limit_err(err: Exception) -> bool:
@@ -76,6 +77,118 @@ def _trip_rate_limit(seconds: float = 15.0) -> None:
 def _rate_limit_remaining() -> float:
     with cache_lock:
         return max(0.0, _rate_limit_until - time.time())
+
+
+# ====== مصادر عامة للبيانات (Bybit -> OKX -> Binance -> BingX) ======
+def _fetch_bybit_tickers() -> Dict[str, Any]:
+    r = requests.get(
+        "https://api.bybit.com/v5/market/tickers",
+        params={"category": "linear"},
+        timeout=12,
+    )
+    r.raise_for_status()
+    rows = ((r.json().get("result") or {}).get("list")) or []
+    out: Dict[str, Any] = {}
+    for row in rows:
+        sym_raw = str(row.get("symbol") or "")
+        if not sym_raw.endswith("USDT"):
+            continue
+        base = sym_raw[:-4]
+        if not base or not re.fullmatch(r"[A-Z0-9]{2,12}", base):
+            continue
+        sym = f"{base}/USDT:USDT"
+        out[sym] = {
+            "last": float(row.get("lastPrice") or 0.0),
+            "quoteVolume": float(row.get("turnover24h") or 0.0),
+            "baseVolume": float(row.get("volume24h") or 0.0),
+        }
+    return out
+
+
+def _fetch_bybit_ohlcv(symbol: str, timeframe: str, limit: int = 230) -> List[Any]:
+    base = symbol.split("/")[0].upper()
+    pair = f"{base}USDT"
+    interval = "240" if timeframe == "4h" else "60"
+    r = requests.get(
+        "https://api.bybit.com/v5/market/kline",
+        params={
+            "category": "linear",
+            "symbol": pair,
+            "interval": interval,
+            "limit": min(max(limit, 50), 500),
+        },
+        timeout=12,
+    )
+    r.raise_for_status()
+    rows = ((r.json().get("result") or {}).get("list")) or []
+    # Bybit يرجع الأحدث أولاً؛ نعكس الترتيب ليصبح تصاعدياً
+    rows = list(reversed(rows))
+    out: List[Any] = []
+    for row in rows:
+        if len(row) < 6:
+            continue
+        out.append([
+            int(row[0]),
+            float(row[1]),
+            float(row[2]),
+            float(row[3]),
+            float(row[4]),
+            float(row[5]),
+        ])
+    return out
+
+
+def _fetch_okx_tickers() -> Dict[str, Any]:
+    r = requests.get(
+        "https://www.okx.com/api/v5/market/tickers",
+        params={"instType": "SWAP"},
+        timeout=12,
+    )
+    r.raise_for_status()
+    rows = r.json().get("data") or []
+    out: Dict[str, Any] = {}
+    for row in rows:
+        inst = str(row.get("instId") or "")
+        if not inst.endswith("-USDT-SWAP"):
+            continue
+        base = inst.split("-")[0].upper()
+        if not base or not re.fullmatch(r"[A-Z0-9]{2,12}", base):
+            continue
+        sym = f"{base}/USDT:USDT"
+        last_px = float(row.get("last") or 0.0)
+        vol_ccy = float(row.get("volCcy24h") or 0.0)
+        out[sym] = {
+            "last": last_px,
+            "quoteVolume": vol_ccy,
+            "baseVolume": float(row.get("vol24h") or 0.0),
+        }
+    return out
+
+
+def _fetch_okx_ohlcv(symbol: str, timeframe: str, limit: int = 230) -> List[Any]:
+    base = symbol.split("/")[0].upper()
+    inst = f"{base}-USDT-SWAP"
+    bar = "4H" if timeframe == "4h" else "1H"
+    r = requests.get(
+        "https://www.okx.com/api/v5/market/candles",
+        params={"instId": inst, "bar": bar, "limit": str(min(max(limit, 50), 300))},
+        timeout=12,
+    )
+    r.raise_for_status()
+    rows = list(reversed(r.json().get("data") or []))
+    out: List[Any] = []
+    for row in rows:
+        if len(row) < 6:
+            continue
+        out.append([
+            int(row[0]),
+            float(row[1]),
+            float(row[2]),
+            float(row[3]),
+            float(row[4]),
+            float(row[5]),
+        ])
+    return out
 
 
 def _fetch_binance_fapi_tickers() -> Dict[str, Any]:
@@ -124,42 +237,47 @@ def _fetch_binance_fapi_ohlcv(symbol: str, timeframe: str, limit: int = 230) -> 
 
 
 def _fetch_tickers_cached(ttl: float = 180.0) -> Dict[str, Any]:
+    global _active_source
     now = time.time()
     with cache_lock:
         if _tickers_cache["data"] and (now - _tickers_cache["ts"]) < ttl:
             return _tickers_cache["data"]
 
-    # استخدم Binance Futures للـ tickers افتراضياً لتجنب حظر BingX على Render
-    if not USE_BINGX_OHLCV:
+    for name, fn in (
+        ("Bybit-V5", _fetch_bybit_tickers),
+        ("OKX-SWAP", _fetch_okx_tickers),
+        ("Binance-FAPI", _fetch_binance_fapi_tickers),
+    ):
         try:
-            data = _fetch_binance_fapi_tickers()
+            data = fn()
             if data:
                 with cache_lock:
                     _tickers_cache["ts"] = time.time()
                     _tickers_cache["data"] = data
+                _active_source = name
                 return data
         except Exception as e:
-            logger.warning("Binance tickers failed: %s", e)
+            logger.warning("Tickers source %s failed: %s", name, e)
 
-    if _rate_limit_remaining() > 0:
-        with cache_lock:
-            return _tickers_cache["data"] or {}
+    if USE_BINGX_OHLCV and _rate_limit_remaining() <= 0:
+        try:
+            data = exchange.fetch_tickers()
+            with cache_lock:
+                _tickers_cache["ts"] = time.time()
+                _tickers_cache["data"] = data
+            _active_source = "BingX"
+            return data
+        except Exception as e:
+            if _is_rate_limit_err(e):
+                _trip_rate_limit(20.0)
+            logger.error("fetch_tickers error: %s", e)
 
-    try:
-        data = exchange.fetch_tickers()
-        with cache_lock:
-            _tickers_cache["ts"] = time.time()
-            _tickers_cache["data"] = data
-        return data
-    except Exception as e:
-        if _is_rate_limit_err(e):
-            _trip_rate_limit(20.0)
-        logger.error("fetch_tickers error: %s", e)
-        with cache_lock:
-            return _tickers_cache["data"] or {}
+    with cache_lock:
+        return _tickers_cache["data"] or {}
 
 
 def _fetch_ohlcv_cached(symbol: str, timeframe: str, limit: int = 230, ttl: float = 300.0) -> List[Any]:
+    global _active_source
     key = (symbol, timeframe)
     now = time.time()
     with cache_lock:
@@ -167,26 +285,33 @@ def _fetch_ohlcv_cached(symbol: str, timeframe: str, limit: int = 230, ttl: floa
         if cached and (now - cached[0]) < ttl:
             return cached[1]
 
-    if not USE_BINGX_OHLCV:
-        data = _fetch_binance_fapi_ohlcv(symbol, timeframe=timeframe, limit=limit)
-        if data:
-            with cache_lock:
-                _ohlcv_cache[key] = (time.time(), data)
-            return data
+    errors: List[str] = []
+    sources = (
+        [("BingX", lambda: exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit))]
+        if USE_BINGX_OHLCV
+        else []
+    ) + [
+        ("Bybit-V5", lambda: _fetch_bybit_ohlcv(symbol, timeframe=timeframe, limit=limit)),
+        ("OKX-SWAP", lambda: _fetch_okx_ohlcv(symbol, timeframe=timeframe, limit=limit)),
+        ("Binance-FAPI", lambda: _fetch_binance_fapi_ohlcv(symbol, timeframe=timeframe, limit=limit)),
+    ]
 
-    if _rate_limit_remaining() > 0:
-        return _fetch_binance_fapi_ohlcv(symbol, timeframe=timeframe, limit=limit)
+    for name, fn in sources:
+        if name == "BingX" and _rate_limit_remaining() > 0:
+            continue
+        try:
+            data = fn()
+            if data and len(data) >= 60:
+                with cache_lock:
+                    _ohlcv_cache[key] = (time.time(), data)
+                _active_source = name
+                return data
+        except Exception as e:
+            if name == "BingX" and _is_rate_limit_err(e):
+                _trip_rate_limit(20.0)
+            errors.append(f"{name}: {e}")
 
-    try:
-        data = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
-    except Exception as e:
-        if _is_rate_limit_err(e):
-            _trip_rate_limit(20.0)
-        data = _fetch_binance_fapi_ohlcv(symbol, timeframe=timeframe, limit=limit)
-
-    with cache_lock:
-        _ohlcv_cache[key] = (time.time(), data)
-    return data
+    raise RuntimeError(" | ".join(errors[-2:]) if errors else "All OHLCV sources failed")
 
 
 # ====== Flask لإبقاء الخدمة حيّة على Render ======
@@ -450,7 +575,7 @@ def scan_symbol_with_diag(
 ) -> tuple[Optional[Dict[str, Any]], List[str]]:
     try:
         ohlcv_1h = _fetch_ohlcv_cached(symbol, "1h", limit=230, ttl=300.0)
-        time.sleep(0.15 if not USE_BINGX_OHLCV else 0.9)
+        time.sleep(0.15)
         ohlcv_4h = _fetch_ohlcv_cached(symbol, "4h", limit=230, ttl=480.0)
     except Exception as e:
         logger.warning("OHLCV error %s: %s", symbol, e)
@@ -482,7 +607,7 @@ def scanner_loop() -> None:
         try:
             monitor_open_positions()
             pairs = get_liquid_usdt_pairs()
-            logger.info("Scanner cycle: %d liquid pairs", len(pairs))
+            logger.info("Scanner cycle: %d liquid pairs (source=%s)", len(pairs), _active_source)
             with journal_lock:
                 open_syms = {t["symbol"] for t in _load_journal().get("open", [])}
 
@@ -516,7 +641,7 @@ def scanner_loop() -> None:
                 else:
                     key = reasons[0] if reasons else "WAIT"
                     reject_counts[key] = reject_counts.get(key, 0) + 1
-                time.sleep(0.2 if not USE_BINGX_OHLCV else 1.2)
+                time.sleep(0.2)
 
             top_rejects = sorted(reject_counts.items(), key=lambda x: x[1], reverse=True)[:5]
             _last_cycle_info = f"{datetime.datetime.now(datetime.timezone.utc).strftime('%H:%M:%S')} UTC | pairs={len(pairs)} | signals={signals_sent}"
@@ -581,7 +706,7 @@ def handle_command(text: str, chat_id: str) -> None:
         return
 
     if cmd == "/status":
-        send_telegram(f"📡 {_last_cycle_info} | source={'BingX' if USE_BINGX_OHLCV else 'Binance-FAPI'}", chat_id, plain=True)
+        send_telegram(f"📡 {_last_cycle_info} | source={_active_source}", chat_id, plain=True)
         return
 
     with journal_lock:
