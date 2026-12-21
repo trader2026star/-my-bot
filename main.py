@@ -1,395 +1,483 @@
 import datetime
+import json
 import logging
-import math
-import uuid
-from typing import Any, Dict, List, Optional, Tuple
+import os
+import re
+import threading
+import time
+from typing import Any, Dict, List, Optional
 
-import numpy as np
-import pandas as pd
+import ccxt
+from flask import Flask
+import requests
 
-logger = logging.getLogger("QuantEmaAdxEngine")
+from analysis import StrategyEngine
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("QuantBotMain")
+
+# ====== إعدادات البيئة (Render Env Vars) ======
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
+MAX_PAIRS_PER_SCAN = int(os.getenv("MAX_PAIRS_PER_SCAN", "35"))
+MIN_24H_VOLUME_USD = float(os.getenv("MIN_24H_VOLUME_USD", "20000000"))
+JOURNAL_FILE = os.getenv("JOURNAL_FILE", "trade_journal.json")
+PORT = int(os.getenv("PORT", "10000"))
+
+# ====== محرك الاستراتيجية ======
+engine = StrategyEngine(
+    capital=float(os.getenv("CAPITAL", "10000")),
+    risk_per_trade=float(os.getenv("RISK_PER_TRADE", "0.015")),
+    min_score=100,
+    max_stop_pct=2.0,
+    min_adx=25.0,
+    min_liquidity_usd=MIN_24H_VOLUME_USD,
+)
+
+# ====== منصة BingX العامة (بدون مفاتيح API) ======
+exchange = ccxt.bingx(
+    {
+        "enableRateLimit": True,
+        "options": {"defaultType": "swap"},
+    }
+)
+
+# ====== Flask لإبقاء الخدمة حيّة على Render ======
+app = Flask(__name__)
 
 
-class StrategyEngine:
-    """
-    نسخة analysis.py المحدّثة:
-    - 24h Volume >= 5,000,000 USD (يُتجاوز عند فحص عملة محددة بالاسم)
-    - 1H للدخول مع عدم معاكسة اتجاه 4H
-    - ADX(14) > 20
-    - EMA(200), EMA(21) vs EMA(55) + Pullback على EMA 21/55 + شمعة انعكاسية
-    - RSI(14): LONG [45..68], SHORT [32..55]
-    - Volume شمعة الدخول > متوسط آخر 10 شموع
-    - SL: max(swing, 1.5 * ATR(14)) بحد أقصى 2%
-    - TP1: 1.75% (تأمين الصفقة)، TP2: 3.5%
-    """
+@app.route("/")
+@app.route("/health")
+def health() -> tuple[str, int]:
+    return "OK - Quant EMA/ADX Bot Running", 200
 
-    def __init__(
-        self,
-        capital: float = 10000.0,
-        risk_per_trade: float = 0.015,
-        min_score: int = 100,
-        max_stop_pct: float = 2.0,
-        auto_min_score: int = 100,
-        max_auto_risk_pct: float = 2.0,
-        allow_counter_trend: bool = False,
-        min_adx: float = 20.0,
-        min_rvol: float = 1.0,
-        max_24h_chase_pct: float = 80.0,
-        min_liquidity_usd: float = 5_000_000.0,
-        max_spread_pct: float = 0.25,
-    ) -> None:
-        self.capital = max(float(capital or 10000.0), 100.0)
-        risk = float(risk_per_trade if risk_per_trade is not None else 0.015)
-        if risk > 1:
-            risk /= 100.0
-        self.default_risk_pct = min(max(risk, 0.001), 0.02)
 
-        cap = float(max_auto_risk_pct or 2.0)
-        if cap > 1:
-            cap /= 100.0
-        self.max_risk_cap_pct = min(max(cap, 0.001), 0.02)
-        self.risk_per_trade = self.default_risk_pct
+# ====== إدارة سجل الصفقات (Journal) ======
+journal_lock = threading.Lock()
 
-        self.min_score = min(max(int(min_score or 100), 60), 100)
-        self.auto_min_score = min(max(int(auto_min_score or 100), 60), 100)
-        self.max_stop_pct = min(max(float(max_stop_pct or 2.0), 0.3), 2.0)
-        self.allow_counter_trend = bool(allow_counter_trend)
-        self.min_adx = max(float(min_adx or 20.0), 0.0)
-        self.min_rvol = max(float(min_rvol or 1.0), 0.5)
-        self.max_24h_chase_pct = max(float(max_24h_chase_pct or 80.0), 15.0)
-        self.min_liquidity_usd = max(float(min_liquidity_usd or 5_000_000.0), 0.0)
-        self.max_spread_pct = max(float(max_spread_pct or 0.25), 0.05)
 
-        self.min_funding_rate = -0.0015
-        self.max_funding_rate = 0.0015
+def _load_journal() -> Dict[str, Any]:
+    if not os.path.exists(JOURNAL_FILE):
+        return {"open": [], "closed": [], "last_alert_count": 0}
+    try:
+        with open(JOURNAL_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("invalid journal")
+            data.setdefault("open", [])
+            data.setdefault("closed", [])
+            data.setdefault("last_alert_count", 0)
+            return data
+    except Exception as e:
+        logger.warning("Failed to load journal: %s", e)
+        return {"open": [], "closed": [], "last_alert_count": 0}
 
-    def get_session_status(self, utc_hour: Optional[int] = None) -> Dict[str, Any]:
-        if utc_hour is None:
-            utc_hour = datetime.datetime.now(datetime.timezone.utc).hour
-        h = int(utc_hour) % 24
-        if 7 <= h < 13:
-            return {"name": "جلسة لندن", "code": "LONDON", "active": True}
-        if 13 <= h < 16:
-            return {"name": "تداخل لندن ونيويورك", "code": "LONDON_NY", "active": True}
-        if 16 <= h < 22:
-            return {"name": "جلسة نيويورك", "code": "NY", "active": True}
-        if 22 <= h or h < 2:
-            return {"name": "بعد نيويورك", "code": "POST_NY", "active": False}
-        return {"name": "جلسة آسيا", "code": "ASIA", "active": True}
 
-    def prepare_dataframe(self, bars: Optional[List[Any]]) -> pd.DataFrame:
-        cols = ["ts", "open", "high", "low", "close", "volume"]
-        if not isinstance(bars, list) or not bars:
-            return pd.DataFrame(columns=cols)
-        rows = []
-        for bar in bars:
-            try:
-                if not isinstance(bar, (list, tuple)) or len(bar) < 5:
-                    continue
-                ts, op, hi, lo, cl = map(float, bar[:5])
-                vol = float(bar[5] or 0.0) if len(bar) > 5 else 0.0
-                if not all(math.isfinite(x) for x in (ts, op, hi, lo, cl, vol)):
-                    continue
-                if min(op, hi, lo, cl) <= 0:
-                    continue
-                rows.append([ts, op, max(hi, op, cl), min(lo, op, cl), cl, max(vol, 0.0)])
-            except (TypeError, ValueError, OverflowError):
-                continue
-        if not rows:
-            return pd.DataFrame(columns=cols)
-        df = pd.DataFrame(rows, columns=cols)
-        return df.sort_values("ts").drop_duplicates("ts", keep="last").reset_index(drop=True)
+def _save_journal(data: Dict[str, Any]) -> None:
+    try:
+        with open(JOURNAL_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.warning("Failed to save journal: %s", e)
 
-    def _closed_df(self, df: Optional[pd.DataFrame]) -> pd.DataFrame:
-        cols = ["ts", "open", "high", "low", "close", "volume"]
-        if df is None or df.empty:
-            return pd.DataFrame(columns=cols)
-        return df.iloc[:-1].copy().reset_index(drop=True) if len(df) >= 2 else df.copy()
 
-    def _ema(self, s: pd.Series, period: int) -> pd.Series:
-        return s.ewm(span=period, adjust=False).mean()
-
-    def _rsi(self, s: pd.Series, period: int = 14) -> float:
-        delta = s.diff()
-        gain = delta.clip(lower=0.0).ewm(alpha=1.0 / period, adjust=False).mean()
-        loss = (-delta.clip(upper=0.0)).ewm(alpha=1.0 / period, adjust=False).mean()
-        rs = gain / loss.replace(0.0, np.nan)
-        rsi = 100.0 - (100.0 / (1.0 + rs))
-        val = float(rsi.iloc[-1]) if not rsi.empty else 50.0
-        return val if math.isfinite(val) else 50.0
-
-    def _atr_series(self, df: pd.DataFrame, period: int = 14) -> pd.Series:
-        h = df["high"].astype(float)
-        l = df["low"].astype(float)
-        c = df["close"].astype(float)
-        prev_c = c.shift(1)
-        tr = pd.concat(
-            [(h - l), (h - prev_c).abs(), (l - prev_c).abs()],
-            axis=1,
-        ).max(axis=1)
-        return tr.ewm(alpha=1.0 / period, adjust=False).mean()
-
-    def _adx(self, df: pd.DataFrame, period: int = 14) -> float:
-        if df is None or len(df) < period + 2:
-            return 0.0
-        h = df["high"].astype(float)
-        l = df["low"].astype(float)
-        c = df["close"].astype(float)
-
-        up_move = h.diff()
-        down_move = -l.diff()
-        plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-        minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-
-        prev_c = c.shift(1)
-        tr = pd.concat(
-            [(h - l), (h - prev_c).abs(), (l - prev_c).abs()],
-            axis=1,
-        ).max(axis=1)
-
-        atr = tr.ewm(alpha=1.0 / period, adjust=False).mean().replace(0.0, np.nan)
-        plus_di = 100.0 * pd.Series(plus_dm, index=df.index).ewm(alpha=1.0 / period, adjust=False).mean() / atr
-        minus_di = 100.0 * pd.Series(minus_dm, index=df.index).ewm(alpha=1.0 / period, adjust=False).mean() / atr
-
-        dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0.0, np.nan)
-        adx = dx.ewm(alpha=1.0 / period, adjust=False).mean()
-        val = float(adx.iloc[-1]) if not adx.empty else 0.0
-        return val if math.isfinite(val) else 0.0
-
-    def _htf_bias_4h(self, df_4h: pd.DataFrame) -> str:
-        if df_4h is None or len(df_4h) < 56:
-            return "UNKNOWN"
-        c = df_4h["close"].astype(float)
-        ema21 = self._ema(c, 21)
-        ema55 = self._ema(c, 55)
-        px = float(c.iloc[-1])
-        e21 = float(ema21.iloc[-1])
-        e55 = float(ema55.iloc[-1])
-        if len(c) >= 200:
-            ema200 = float(self._ema(c, 200).iloc[-1])
-            if px > ema200 and e21 > e55:
-                return "LONG"
-            if px < ema200 and e21 < e55:
-                return "SHORT"
-            return "NEUTRAL"
-        if e21 > e55 and px >= e55:
-            return "LONG"
-        if e21 < e55 and px <= e55:
-            return "SHORT"
-        return "NEUTRAL"
-
-    def _is_reversal_candle(self, df: pd.DataFrame, direction: str) -> bool:
-        o = float(df["open"].iloc[-1])
-        h = float(df["high"].iloc[-1])
-        l = float(df["low"].iloc[-1])
-        c = float(df["close"].iloc[-1])
-        rng = max(h - l, 1e-12)
-        body = abs(c - o)
-
-        if direction == "LONG":
-            lower_wick = max(min(o, c) - l, 0.0)
-            hammer = (c > o) and (lower_wick >= body * 1.5) and (lower_wick / rng >= 0.35)
-            bull_body = (c > o) and (body / rng >= 0.55)
-            return bool(hammer or bull_body)
-        else:
-            upper_wick = max(h - max(o, c), 0.0)
-            shooting_star = (c < o) and (upper_wick >= body * 1.5) and (upper_wick / rng >= 0.35)
-            bear_body = (c < o) and (body / rng >= 0.55)
-            return bool(shooting_star or bear_body)
-
-    def analyze_multi_timeframe(
-        self,
-        ohlcv_daily: Optional[List[Any]] = None,
-        ohlcv_4h: Optional[List[Any]] = None,
-        ohlcv_1h: Optional[List[Any]] = None,
-        ohlcv_15m: Optional[List[Any]] = None,
-        ohlcv_5m: Optional[List[Any]] = None,
-        asset_type: str = "crypto",
-        btc_bullish: Optional[bool] = True,
-        btc_closes: Optional[List[float]] = None,
-        funding_rate: Optional[float] = None,
-        oi_change_pct: Optional[float] = None,
-        order_book: Optional[Dict[str, Any]] = None,
-        change_24h_pct: Optional[float] = None,
-        volume_24h_usd: Optional[float] = None,
-        bypass_liquidity_filter: bool = False,
-    ) -> Tuple[str, float, Dict[str, Any]]:
-        raw_1h = self.prepare_dataframe(ohlcv_1h)
-        raw_4h = self.prepare_dataframe(ohlcv_4h)
-        df_1h = self._closed_df(raw_1h)
-        df_4h = self._closed_df(raw_4h)
-
-        no_trade_msg = "لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه"
-
-        if str(asset_type or "crypto").lower() != "crypto":
-            return "WAIT", 0.0, {"direction": "WAIT", "score": 0, "reason": no_trade_msg, "details": {"quality": "WEAK", "reasons": [no_trade_msg]}}
-
-        if (not bypass_liquidity_filter) and volume_24h_usd is not None and float(volume_24h_usd) < self.min_liquidity_usd:
-            return (
-                "WAIT",
-                0.0,
-                {
-                    "direction": "WAIT",
-                    "score": 0,
-                    "reason": no_trade_msg,
-                    "details": {"quality": "WEAK", "reasons": [f"24h Volume < 5M ({float(volume_24h_usd):,.0f})"]},
-                },
-            )
-
-        if len(df_1h) < 205:
-            return (
-                "WAIT",
-                0.0,
-                {
-                    "direction": "WAIT",
-                    "score": 0,
-                    "reason": no_trade_msg,
-                    "details": {"quality": "WEAK", "reasons": [f"1H candles < 205 ({len(df_1h)})"]},
-                },
-            )
-
-        c = df_1h["close"].astype(float)
-        l = df_1h["low"].astype(float)
-        h = df_1h["high"].astype(float)
-        v = df_1h["volume"].astype(float)
-
-        ema21 = float(self._ema(c, 21).iloc[-1])
-        ema55 = float(self._ema(c, 55).iloc[-1])
-        ema200 = float(self._ema(c, 200).iloc[-1])
-        rsi14 = self._rsi(c, 14)
-        adx14 = self._adx(df_1h, 14)
-        atr14 = float(self._atr_series(df_1h, 14).iloc[-1])
-        live_px = float(c.iloc[-1])
-
-        vol_now = float(v.iloc[-1])
-        vol_avg10 = float(v.iloc[-11:-1].mean()) if len(v) >= 11 else float(v.iloc[:-1].mean())
-        vol_ok = vol_avg10 > 0 and vol_now > vol_avg10
-
-        htf_bias = self._htf_bias_4h(df_4h)
-
-        # تحديد الاتجاه المرشح على 1H مع عدم معاكسة 4H
-        long_1h = (live_px > ema200) and (ema21 > ema55)
-        short_1h = (live_px < ema200) and (ema21 < ema55)
-
-        if long_1h and htf_bias != "SHORT":
-            direction = "LONG"
-        elif short_1h and htf_bias != "LONG":
-            direction = "SHORT"
-        else:
-            return (
-                "WAIT",
-                live_px,
-                {
-                    "direction": "WAIT",
-                    "score": 0,
-                    "setup_type": "QUANT-EMA-ADX-1H-V2",
-                    "timeframe": "1H (4H)",
-                    "entry_price": round(live_px, 10),
-                    "reasons": [f"1H/4H conflict or neutral (4H={htf_bias})"],
-                    "reason": no_trade_msg,
-                    "details": {"quality": "WEAK", "regime": f"4H:{htf_bias} | ADX:{adx14:.1f}", "reasons": [no_trade_msg]},
-                },
-            )
-
-        rejects: List[str] = []
-        if adx14 <= self.min_adx:
-            rejects.append(f"ADX(14)={adx14:.1f} <= {self.min_adx:.0f}")
-        if not vol_ok:
-            rejects.append("Volume <= Avg10")
-
-        is_long = direction == "LONG"
-        if is_long:
-            if not (45.0 <= rsi14 <= 68.0):
-                rejects.append(f"RSI(14)={rsi14:.1f} out of [45,68]")
-            near_ema = (
-                (abs(live_px - ema21) / ema21 <= 0.015)
-                or (abs(live_px - ema55) / ema55 <= 0.015)
-                or (float(l.iloc[-1]) <= ema21 <= live_px)
-                or (float(l.iloc[-1]) <= ema55 <= live_px)
-            )
-            if not near_ema:
-                rejects.append("No Pullback to EMA 21/55")
-            if not self._is_reversal_candle(df_1h, "LONG"):
-                rejects.append("No bullish reversal candle")
-
-            swing_low = float(l.iloc[-10:].min())
-            raw_sl = min(swing_low, live_px - (1.5 * atr14))
-            sl_pct = ((live_px - raw_sl) / max(live_px, 1e-12)) * 100.0
-            if sl_pct > 2.0 or sl_pct <= 0.0:
-                rejects.append(f"SL%={sl_pct:.2f}% > 2%")
-            sl = live_px * (1.0 - min(max(sl_pct, 0.3), 2.0) / 100.0)
-            tp1 = live_px * 1.0175
-            tp2 = live_px * 1.035
-        else:
-            if not (32.0 <= rsi14 <= 55.0):
-                rejects.append(f"RSI(14)={rsi14:.1f} out of [32,55]")
-            near_ema = (
-                (abs(live_px - ema21) / ema21 <= 0.015)
-                or (abs(live_px - ema55) / ema55 <= 0.015)
-                or (live_px <= ema21 <= float(h.iloc[-1]))
-                or (live_px <= ema55 <= float(h.iloc[-1]))
-            )
-            if not near_ema:
-                rejects.append("No Pullback to EMA 21/55")
-            if not self._is_reversal_candle(df_1h, "SHORT"):
-                rejects.append("No bearish reversal candle")
-
-            swing_high = float(h.iloc[-10:].max())
-            raw_sl = max(swing_high, live_px + (1.5 * atr14))
-            sl_pct = ((raw_sl - live_px) / max(live_px, 1e-12)) * 100.0
-            if sl_pct > 2.0 or sl_pct <= 0.0:
-                rejects.append(f"SL%={sl_pct:.2f}% > 2%")
-            sl = live_px * (1.0 + min(max(sl_pct, 0.3), 2.0) / 100.0)
-            tp1 = live_px * 0.9825
-            tp2 = live_px * 0.965
-
-        if rejects:
-            return (
-                "WAIT",
-                live_px,
-                {
-                    "direction": "WAIT",
-                    "score": 0,
-                    "setup_type": "QUANT-EMA-ADX-1H-V2",
-                    "timeframe": "1H (4H)",
-                    "entry_price": round(live_px, 10),
-                    "stop_loss": round(sl, 10),
-                    "take_profits": [round(tp1, 10), round(tp2, 10)],
-                    "reasons": rejects,
-                    "reason": no_trade_msg,
-                    "details": {
-                        "quality": "WEAK",
-                        "regime": f"4H:{htf_bias} | ADX:{adx14:.1f} | RSI:{rsi14:.1f}",
-                        "risk_pct": round(sl_pct, 2),
-                        "reasons": rejects,
-                    },
-                },
-            )
-
-        summary_line = (
-            f"EMA(200/55/21) {direction}, RSI(14)={rsi14:.1f}, ADX(14)={adx14:.1f}, "
-            f"Vol={vol_now:.0f} > Avg10={vol_avg10:.0f}"
+# ====== إرسال رسائل تليجرام ======
+def send_telegram(text: str, chat_id: Optional[str] = None) -> None:
+    cid = (chat_id or TELEGRAM_CHAT_ID).strip()
+    if not TELEGRAM_BOT_TOKEN or not cid:
+        logger.info("[TELEGRAM DRY-RUN]\n%s", text)
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        requests.post(
+            url,
+            json={"chat_id": cid, "text": text, "parse_mode": "HTML"},
+            timeout=15,
         )
-        payload = {
-            "signal_id": uuid.uuid4().hex[:16],
-            "direction": direction,
-            "score": 100,
-            "setup_type": "QUANT-EMA-ADX-1H-V2",
-            "signal_label": f"QUANT {direction} 🎯",
-            "timeframe": "1H (4H)",
-            "entry_low": round(live_px, 10),
-            "entry_high": round(live_px, 10),
-            "entry_price": round(live_px, 10),
-            "stop_loss": round(sl, 10),
-            "take_profits": [round(tp1, 10), round(tp2, 10)],
-            "rr_ratio": f"1 : {abs(tp2 - live_px) / max(abs(sl - live_px), 1e-12):.2f}",
-            "reasons": [summary_line],
-            "reason": summary_line,
-            "details": {
-                "quality": "STRONG",
-                "regime": f"4H:{htf_bias} | ADX:{adx14:.1f} | RSI:{rsi14:.1f}",
-                "risk_pct": round(sl_pct, 2),
-                "reasons": [summary_line],
-            },
-        }
-        return direction, live_px, payload
+    except Exception as e:
+        logger.error("Telegram send error: %s", e)
+
+
+def clear_webhook_if_any() -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteWebhook"
+    try:
+        r = requests.post(url, json={"drop_pending_updates": True}, timeout=15)
+        logger.info("deleteWebhook response: %s", r.text)
+    except Exception as e:
+        logger.warning("deleteWebhook failed: %s", e)
+
+
+# ====== قالب رسالة الإشارة ======
+def format_signal_message(symbol: str, payload: Dict[str, Any]) -> str:
+    direction = payload.get("direction", "WAIT")
+    dir_ar = "شراء LONG" if direction == "LONG" else "بيع SHORT"
+    entry = payload.get("entry_price", 0)
+    sl = payload.get("stop_loss", 0)
+    tps = payload.get("take_profits", [0, 0])
+    tp1 = tps[0] if len(tps) > 0 else 0
+    tp2 = tps[1] if len(tps) > 1 else 0
+    risk_pct = payload.get("details", {}).get("risk_pct", 0)
+    reason = payload.get("reason", "")
+
+    return (
+        f"• <b>العملة:</b> {symbol}\n"
+        f"• <b>نوع الصفقة:</b> {dir_ar}\n"
+        f"• <b>الفريم الزمني:</b> 1H (مؤكد من 4H)\n"
+        f"• <b>منطقة الدخول:</b> {entry}\n"
+        f"• <b>وقف الخسارة (SL):</b> {sl} ({risk_pct}%)\n"
+        f"• <b>الهدف الأول (TP1):</b> {tp1} (تأمين الصفقة Break-Even وحجز 50%)\n"
+        f"• <b>الهدف الثاني (TP2):</b> {tp2}\n"
+        f"• <b>سبب الدخول الفني:</b> {reason}"
+    )
+
+
+# ====== تقارير الجورنال وتنبيه كل 10 صفقات ======
+def build_summary_report(closed: List[Dict[str, Any]], title: str) -> str:
+    if not closed:
+        return f"<b>{title}</b>\nلا توجد صفقات مغلقة حتى الآن."
+
+    wins = sum(1 for t in closed if t.get("result") == "WIN")
+    losses = sum(1 for t in closed if t.get("result") == "LOSS")
+    bes = sum(1 for t in closed if t.get("result") == "BE")
+    total = len(closed)
+    win_rate = (wins / total) * 100.0 if total else 0.0
+
+    lines = [
+        f"📊 <b>{title}</b>",
+        f"• إجمالي الصفقات: <b>{total}</b>",
+        f"• الكسبانة (WIN): <b>{wins}</b>",
+        f"• الخاسرة (LOSS): <b>{losses}</b>",
+        f"• التعادل/التأمين (BE): <b>{bes}</b>",
+        f"• نسبة الفوز: <b>{win_rate:.1f}%</b>",
+        "",
+        "<b>آخر الصفقات:</b>",
+    ]
+    for t in closed[-10:]:
+        icon = "✅" if t["result"] == "WIN" else ("❌" if t["result"] == "LOSS" else "⚖️")
+        lines.append(
+            f"{icon} {t['symbol']} | {t['direction']} | {t['result']} | {t.get('pnl_pct', 0):+.2f}%"
+        )
+    return "\n".join(lines)
+
+
+def check_and_send_10_trade_alert(data: Dict[str, Any]) -> None:
+    closed = data.get("closed", [])
+    total = len(closed)
+    last_alert = int(data.get("last_alert_count", 0))
+
+    if total >= 10 and (total // 10) > (last_alert // 10):
+        batch = closed[-10:]
+        report = build_summary_report(
+            batch, f"تنبيه كل 10 صفقات (العينة #{total - 9} إلى #{total})"
+        )
+        send_telegram(report)
+        data["last_alert_count"] = (total // 10) * 10
+        _save_journal(data)
+
+
+# ====== تحديث الصفقات المفتوحة (TP1/BE/TP2/SL) ======
+def monitor_open_positions() -> None:
+    with journal_lock:
+        data = _load_journal()
+        open_trades = data.get("open", [])
+        if not open_trades:
+            return
+
+        still_open = []
+        changed = False
+
+        for trade in open_trades:
+            sym = trade["symbol"]
+            try:
+                ticker = exchange.fetch_ticker(sym)
+                px = float(ticker.get("last") or 0)
+            except Exception as e:
+                logger.warning("Ticker error %s: %s", sym, e)
+                still_open.append(trade)
+                continue
+
+            if px <= 0:
+                still_open.append(trade)
+                continue
+
+            is_long = trade["direction"] == "LONG"
+            entry = float(trade["entry"])
+            sl = float(trade["sl"])
+            tp1 = float(trade["tp1"])
+            tp2 = float(trade["tp2"])
+            tp1_hit = bool(trade.get("tp1_hit", False))
+
+            if not tp1_hit:
+                if (is_long and px >= tp1) or ((not is_long) and px <= tp1):
+                    trade["tp1_hit"] = True
+                    trade["sl"] = entry
+                    sl = entry
+                    tp1_hit = True
+                    changed = True
+                    send_telegram(
+                        f"🎯 <b>TP1 تحقق — تأمين الصفقة Break-Even</b>\n{sym} | {trade['direction']} | السعر: {px}"
+                    )
+
+            if (is_long and px >= tp2) or ((not is_long) and px <= tp2):
+                pnl = ((tp2 - entry) / entry * 100.0) if is_long else ((entry - tp2) / entry * 100.0)
+                trade["result"] = "WIN"
+                trade["exit_price"] = tp2
+                trade["pnl_pct"] = round(pnl, 2)
+                trade["closed_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                data["closed"].append(trade)
+                changed = True
+                send_telegram(f"✅ <b>إغلاق على ربح (TP2)</b>\n{sym} | {trade['direction']} | {pnl:+.2f}%")
+                continue
+
+            if (is_long and px <= sl) or ((not is_long) and px >= sl):
+                if tp1_hit:
+                    trade["result"] = "BE"
+                    trade["pnl_pct"] = 0.0
+                    send_telegram(f"⚖️ <b>إغلاق على الدخول (Break-Even)</b>\n{sym} | {trade['direction']}")
+                else:
+                    pnl = ((sl - entry) / entry * 100.0) if is_long else ((entry - sl) / entry * 100.0)
+                    trade["result"] = "LOSS"
+                    trade["pnl_pct"] = round(pnl, 2)
+                    send_telegram(f"❌ <b>ضرب وقف الخسارة (SL)</b>\n{sym} | {trade['direction']} | {pnl:+.2f}%")
+                trade["exit_price"] = sl
+                trade["closed_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                data["closed"].append(trade)
+                changed = True
+                continue
+
+            still_open.append(trade)
+
+        if changed:
+            data["open"] = still_open
+            _save_journal(data)
+            check_and_send_10_trade_alert(data)
+
+
+# ====== فلترة الأزواج القياسية واستبعاد العقود المرمّزة ======
+def is_valid_crypto_swap_symbol(symbol: str) -> bool:
+    sym = (symbol or "").upper().strip()
+    if not sym.endswith("/USDT:USDT"):
+        return False
+    base = sym.split("/")[0]
+    if not base or not re.fullmatch(r"[A-Z0-9]{2,12}", base):
+        return False
+    blocked_prefixes = ("NCSK", "STOCK", "ETF", "2USD", "3L", "3S", "5L", "5S")
+    if base.startswith(blocked_prefixes) or "USD" in base:
+        return False
+    return True
+
+
+def get_liquid_usdt_pairs() -> List[Dict[str, Any]]:
+    try:
+        tickers = exchange.fetch_tickers()
+    except Exception as e:
+        logger.error("fetch_tickers error: %s", e)
+        return []
+
+    pairs = []
+    for sym, t in tickers.items():
+        if not is_valid_crypto_swap_symbol(sym):
+            continue
+        qvol = float(t.get("quoteVolume") or 0.0)
+        if qvol >= MIN_24H_VOLUME_USD:
+            pairs.append({"symbol": sym, "vol": qvol})
+    pairs.sort(key=lambda x: x["vol"], reverse=True)
+    return pairs[:MAX_PAIRS_PER_SCAN]
+
+
+# ====== فحص زوج واحد ======
+def scan_symbol(symbol: str, vol_24h_usd: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    try:
+        ohlcv_1h = exchange.fetch_ohlcv(symbol, timeframe="1h", limit=230)
+        ohlcv_4h = exchange.fetch_ohlcv(symbol, timeframe="4h", limit=230)
+    except Exception as e:
+        logger.debug("OHLCV error %s: %s", symbol, e)
+        return None
+
+    try:
+        direction, _, payload = engine.analyze_multi_timeframe(
+            ohlcv_4h=ohlcv_4h,
+            ohlcv_1h=ohlcv_1h,
+            asset_type="crypto",
+            volume_24h_usd=vol_24h_usd,
+        )
+    except Exception as e:
+        logger.error("Engine error %s: %s", symbol, e)
+        return None
+
+    if direction in ("LONG", "SHORT"):
+        return payload
+    return None
+
+
+# ====== حلقة الفحص التلقائي ======
+def scanner_loop() -> None:
+    logger.info("Scanner loop started (interval=%ss)", SCAN_INTERVAL_SEC)
+    time.sleep(5)
+    while True:
+        try:
+            monitor_open_positions()
+            pairs = get_liquid_usdt_pairs()
+            with journal_lock:
+                open_syms = {t["symbol"] for t in _load_journal().get("open", [])}
+
+            for item in pairs:
+                sym = item["symbol"]
+                if sym in open_syms:
+                    continue
+                payload = scan_symbol(sym, vol_24h_usd=item["vol"])
+                if payload:
+                    send_telegram(format_signal_message(sym, payload))
+                    with journal_lock:
+                        data = _load_journal()
+                        data["open"].append(
+                            {
+                                "id": payload.get("signal_id"),
+                                "symbol": sym,
+                                "direction": payload["direction"],
+                                "entry": payload["entry_price"],
+                                "sl": payload["stop_loss"],
+                                "tp1": payload["take_profits"][0],
+                                "tp2": payload["take_profits"][1],
+                                "tp1_hit": False,
+                                "opened_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            }
+                        )
+                        _save_journal(data)
+                        open_syms.add(sym)
+                time.sleep(0.35)
+        except Exception as e:
+            logger.error("Scanner loop error: %s", e)
+        time.sleep(SCAN_INTERVAL_SEC)
+
+
+# ====== معالجة أوامر تليجرام ======
+def handle_command(text: str, chat_id: str) -> None:
+    clean = re.sub(r"[:\s]+$", "", text.strip())
+    cmd = clean.split()[0].lower() if clean else ""
+
+    if cmd in ("/start", "/help"):
+        send_telegram(
+            "<b>أوامر البوت:</b>\n"
+            "• <code>/scan</code> — فحص فوري لأعلى أزواج USDT سيولة\n"
+            "• <code>/journal</code> — ملخص كل الصفقات المغلقة\n"
+            "• <code>/report5</code> — آخر 5 صفقات\n"
+            "• <code>/report10</code> — آخر 10 صفقات\n"
+            "• <code>/open</code> — الصفقات المفتوحة حالياً\n"
+            "• <code>/clearpos</code> — مسح السجل والبدء من جديد\n"
+            "• أو اكتب اسم أي عملة مثل <code>BTC</code> لفحصها.",
+            chat_id,
+        )
+        return
+
+    with journal_lock:
+        data = _load_journal()
+
+    if cmd == "/journal":
+        send_telegram(build_summary_report(data["closed"], "سجل الصفقات (Journal)"), chat_id)
+        return
+
+    if cmd == "/report5":
+        send_telegram(build_summary_report(data["closed"][-5:], "تقرير آخر 5 صفقات"), chat_id)
+        return
+
+    if cmd == "/report10":
+        send_telegram(build_summary_report(data["closed"][-10:], "تقرير آخر 10 صفقات"), chat_id)
+        return
+
+    if cmd == "/open":
+        op = data.get("open", [])
+        if not op:
+            send_telegram("لا توجد صفقات مفتوحة حالياً.", chat_id)
+            return
+        lines = ["<b>الصفقات المفتوحة:</b>"]
+        for t in op:
+            be = " (BE)" if t.get("tp1_hit") else ""
+            lines.append(f"• {t['symbol']} | {t['direction']}{be} | Entry: {t['entry']} | SL: {t['sl']}")
+        send_telegram("\n".join(lines), chat_id)
+        return
+
+    if cmd == "/clearpos":
+        with journal_lock:
+            _save_journal({"open": [], "closed": [], "last_alert_count": 0})
+        send_telegram("تم مسح سجل الصفقات والبدء من الصفر.", chat_id)
+        return
+
+    if cmd == "/scan":
+        pairs = get_liquid_usdt_pairs()[:15]
+        found = 0
+        for item in pairs:
+            payload = scan_symbol(item["symbol"], vol_24h_usd=item["vol"])
+            if payload:
+                send_telegram(format_signal_message(item["symbol"], payload), chat_id)
+                found += 1
+            time.sleep(0.25)
+        if found == 0:
+            send_telegram("لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه", chat_id)
+        return
+
+    if cmd.startswith("/"):
+        send_telegram("الأمر غير معروف. اكتب <code>/help</code> لعرض الأوامر.", chat_id)
+        return
+
+    base = clean.upper().replace("/USDT:USDT", "").replace("/USDT", "").replace("USDT", "")
+    sym = f"{base}/USDT:USDT"
+    if not is_valid_crypto_swap_symbol(sym):
+        send_telegram(f"❌ الأصل {clean}: غير مدعوم كزوج كريبتو قياسي.", chat_id)
+        return
+
+    try:
+        ticker = exchange.fetch_ticker(sym)
+        qvol = float(ticker.get("quoteVolume") or 0.0)
+    except Exception:
+        send_telegram(f"❌ الأصل {sym}: غير متوفر حالياً على BingX Futures.", chat_id)
+        return
+
+    payload = scan_symbol(sym, vol_24h_usd=qvol)
+    if payload:
+        send_telegram(format_signal_message(sym, payload), chat_id)
+    else:
+        send_telegram("لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه", chat_id)
+
+
+def telegram_polling_loop() -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        logger.warning("TELEGRAM_BOT_TOKEN not set; polling disabled.")
+        return
+    clear_webhook_if_any()
+    offset = 0
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+    while True:
+        try:
+            r = requests.get(url, params={"offset": offset, "timeout": 25}, timeout=35)
+            body = r.json()
+            for upd in body.get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message") or {}
+                txt = msg.get("text") or ""
+                cid = str((msg.get("chat") or {}).get("id") or "")
+                if txt and cid:
+                    handle_command(txt, cid)
+        except Exception as e:
+            logger.debug("Polling error: %s", e)
+            time.sleep(3)
+
+
+def start_background_workers() -> None:
+    try:
+        threading.Thread(target=scanner_loop, daemon=True).start()
+        threading.Thread(target=telegram_polling_loop, daemon=True).start()
+    except Exception as e:
+        logger.error("Failed to start background threads: %s", e)
+
+
+start_background_workers()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=PORT)
