@@ -7,16 +7,17 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("GanaasPullbackEngine")
+logger = logging.getLogger("GanaasSmcSweepEngine")
 
 
 class StrategyEngine:
     """
-    GANAAS - Pullback + RVOL + OBI Engine:
-    - Trend bias: 1h closed candle alignment with SMA 15 & SMA 20.
-    - Entry setup: Pullback into SMA 15/20 zone + rejection wick/body confirmation.
-    - Liquidity gates: Hard RVOL floor + Order Book OBI/Depth alignment.
-    - Risk controls: Wider ATR-based SL (1.45x) + TP1/TP2/TP3 (up to 1:2.5R).
+    GANAAS - ICT/SMC Liquidity Sweep + Displacement + MSS + FVG Engine:
+    1. Liquidity Sweep: Equal lows/highs or recent swing sweep (no first-touch entry).
+    2. Displacement: Strong impulsive candle after the sweep.
+    3. Market Structure Shift (MSS): Body close beyond Swing High/Low (not wick).
+    4. Fair Value Gap (FVG): 3-candle imbalance created by the displacement leg.
+    5. Entry & SL: Entry on price retrace into FVG; SL behind the Sweep Low/High.
     """
 
     def __init__(
@@ -28,13 +29,9 @@ class StrategyEngine:
         auto_min_score: int = 75,
         max_auto_risk_pct: float = 2.0,
         allow_counter_trend: bool = False,
-        min_adx: float = 18.0,
-        min_rvol: float = 1.25,
+        min_adx: float = 16.0,
+        min_rvol: float = 1.15,
         max_24h_chase_pct: float = 80.0,
-        max_15m_chase_pct: float = 7.5,
-        min_liquidity_usd: float = 150000.0,
-        min_momentum_pct: int = 45,
-        require_trend_alignment: bool = True,
         max_spread_pct: float = 0.25,
     ) -> None:
         self.capital = max(float(capital or 10000.0), 100.0)
@@ -53,13 +50,9 @@ class StrategyEngine:
         self.auto_min_score = min(max(int(auto_min_score or 75), 55), 95)
         self.max_stop_pct = min(max(float(max_stop_pct or 9.5), 0.5), 35.0)
         self.allow_counter_trend = bool(allow_counter_trend)
-        self.min_adx = max(float(min_adx or 18.0), 0.0)
-        self.min_rvol = max(float(min_rvol or 1.25), 0.8)
+        self.min_adx = max(float(min_adx or 16.0), 0.0)
+        self.min_rvol = max(float(min_rvol or 1.15), 0.8)
         self.max_24h_chase_pct = max(float(max_24h_chase_pct or 80.0), 15.0)
-        self.max_15m_chase_pct = max(float(max_15m_chase_pct or 7.5), 2.0)
-        self.min_liquidity_usd = max(float(min_liquidity_usd or 0.0), 0.0)
-        self.min_momentum_pct = min(max(int(min_momentum_pct or 0), 0), 95)
-        self.require_trend_alignment = bool(require_trend_alignment)
         self.max_spread_pct = max(float(max_spread_pct or 0.25), 0.05)
 
         self.min_funding_rate = -0.0015
@@ -108,9 +101,9 @@ class StrategyEngine:
             return pd.DataFrame(columns=cols)
         return df.iloc[:-1].copy().reset_index(drop=True) if len(df) >= 2 else df.copy()
 
-    def _atr_pct(self, df: pd.DataFrame, period: int = 14) -> float:
+    def _atr(self, df: pd.DataFrame, period: int = 14) -> float:
         if df is None or len(df) < 3:
-            return 1.8
+            return 0.0
         h = df["high"].astype(float).to_numpy()
         l = df["low"].astype(float).to_numpy()
         c = df["close"].astype(float).to_numpy()
@@ -120,9 +113,7 @@ class StrategyEngine:
             np.maximum(np.abs(h[1:] - prev_c), np.abs(l[1:] - prev_c)),
         )
         eff_period = min(period, len(tr))
-        atr = float(np.mean(tr[-eff_period:]))
-        px = max(float(c[-1]), 1e-12)
-        return max((atr / px) * 100.0, 0.6)
+        return float(np.mean(tr[-eff_period:]))
 
     def _analyze_order_book_and_depth(
         self, order_book: Optional[Dict[str, Any]], mid_price: float
@@ -170,67 +161,160 @@ class StrategyEngine:
             "summary": f"OBI:{obi:+.2f} | Depth1%:{skew_1:+.2f} | Spr:{spread_pct:.3f}%",
         }
 
-    def _pullback_signals(self, df: pd.DataFrame, live_px: float) -> Dict[str, Any]:
-        if df is None or len(df) < 22:
-            return {"valid": False}
-
-        c = df["close"].astype(float)
-        o = df["open"].astype(float)
-        h = df["high"].astype(float)
-        l = df["low"].astype(float)
-        v = df["volume"].astype(float)
-
-        sma15 = c.rolling(15).mean()
-        sma20 = c.rolling(20).mean()
-
-        s15 = float(sma15.iloc[-1])
-        s20 = float(sma20.iloc[-1])
-        anchor = (s15 + s20) * 0.5
-
-        last_o, last_c, last_h, last_l = (
-            float(o.iloc[-1]),
-            float(c.iloc[-1]),
-            float(h.iloc[-1]),
-            float(l.iloc[-1]),
-        )
-        rng = max(last_h - last_l, 1e-12)
-        lower_wick = max(min(last_o, last_c) - last_l, 0.0)
-        upper_wick = max(last_h - max(last_o, last_c), 0.0)
-
-        # منطقة إعادة الاختبار: لمس أو اقتراب من SMA 15/20 خلال آخر 3 شموع
-        recent_low = float(l.iloc[-3:].min())
-        recent_high = float(h.iloc[-3:].max())
-        dist_pct = abs(live_px - anchor) / max(anchor, 1e-12) * 100.0
-
-        bull_pullback = (
-            (last_c > s20)
-            and (s15 >= s20 * 0.996)
-            and (recent_low <= anchor * 1.012)
-            and (dist_pct <= 2.8)
-        )
-        bear_pullback = (
-            (last_c < s20)
-            and (s15 <= s20 * 1.004)
-            and (recent_high >= anchor * 0.988)
-            and (dist_pct <= 2.8)
-        )
-
-        bull_confirm = (last_c > last_o) and ((lower_wick / rng) >= 0.25 or (last_c - last_o) / rng >= 0.45)
-        bear_confirm = (last_c < last_o) and ((upper_wick / rng) >= 0.25 or (last_o - last_c) / rng >= 0.45)
-
-        avg_v = float(v.iloc[-21:-1].mean()) if len(v) > 21 else float(v.iloc[:-1].mean())
-        rvol = float(v.iloc[-1] / avg_v) if avg_v > 0 else 1.0
-
-        return {
-            "valid": True,
-            "sma15": s15,
-            "sma20": s20,
-            "bull_pullback": bool(bull_pullback),
-            "bear_pullback": bool(bear_pullback),
-            "bull_confirm": bool(bull_confirm),
-            "bear_confirm": bool(bear_confirm),
-            "rvol": round(rvol, 2),
+    def _detect_smc_setup(self, df: pd.DataFrame, live_px: float, direction: str) -> Dict[str, Any]:
+        """
+        فحص خطوات الصورة الـ 5:
+        1. Equal Lows/Highs + Sweep (مسح السيولة)
+        2. Displacement (شمعة إزاحة قوية)
+        3. Market Structure Shift (إغلاق جسم فوق Swing High / تحت Swing Low)
+        4. Fair Value Gap (فجوة بين 3 شموع)
+        5. Retrace into FVG + SL خلف قاع/قمة المسح
+        """
+        out = {
+            "sweep_ok": False,
+            "equal_levels": False,
+            "displacement_ok": False,
+            "mss_ok": False,
+            "fvg_ok": False,
+            "retrace_ok": False,
+            "fvg_low": 0.0,
+            "fvg_high": 0.0,
+            "sweep_extreme": 0.0,
+            "swing_level": 0.0,
+            "rvol": 1.0,
         }
+        if df is None or len(df) < 35:
+            return out
+
+        atr = self._atr(df, period=14)
+        if atr <= 0:
+            return out
+
+        o = df["open"].astype(float).to_numpy()
+        h = df["high"].astype(float).to_numpy()
+        l = df["low"].astype(float).to_numpy()
+        c = df["close"].astype(float).to_numpy()
+        v = df["volume"].astype(float).to_numpy()
+
+        avg_v = float(np.mean(v[-25:-5])) if len(v) > 25 else float(np.mean(v[:-1]))
+        recent_max_v = float(np.max(v[-6:]))
+        out["rvol"] = round(recent_max_v / avg_v, 2) if avg_v > 0 else 1.0
+
+        # نافذة المرجع (من 30 شمعة إلى 7 شموع قبل الأخيرة) لتحديد القيعان/القمم المتساوية
+        ref_start = max(0, len(df) - 32)
+        ref_end = len(df) - 6
+        if ref_end - ref_start < 10:
+            return out
+
+        ref_lows = l[ref_start:ref_end]
+        ref_highs = h[ref_start:ref_end]
+
+        # نافذة الحركة الحديثة (آخر 6 شموع مغلقة) للمسح + الإزاحة + MSS + FVG
+        act_start = len(df) - 6
+        is_long = direction == "LONG"
+
+        if is_long:
+            # 1. قيعان متساوية (Equal Lows) أو قاع مرجعي
+            sorted_lows = np.sort(ref_lows)
+            low1, low2 = float(sorted_lows[0]), float(sorted_lows[1])
+            equal_lows = abs(low2 - low1) <= (atr * 0.35)
+            pool_low = low1
+
+            # مسح القاع في نافذة الحركة الحديثة
+            sweep_low = float(np.min(l[act_start:]))
+            sweep_idx = act_start + int(np.argmin(l[act_start:]))
+            sweep_ok = sweep_low < pool_low
+
+            # آخر Swing High قبل أو عند المسح (لتحقيق MSS)
+            swing_start = max(ref_start, sweep_idx - 10)
+            swing_high = float(np.max(h[swing_start : sweep_idx + 1])) if sweep_idx >= swing_start else float(np.max(ref_highs[-8:]))
+
+            # 2 & 3 & 4: البحث من شمعة المسح للأمام عن Displacement + Body Close MSS + FVG
+            best_fvg = None
+            disp_ok = False
+            mss_ok = False
+
+            for i in range(max(sweep_idx, act_start), len(df)):
+                body = c[i] - o[i]
+                # إغلاق جسم فوق Swing High (MSS)
+                if c[i] > swing_high and body > 0:
+                    mss_ok = True
+                # شمعة إزاحة صاعدة قوية
+                if body >= atr * 0.9:
+                    disp_ok = True
+
+                # فجوة FVG بين شمعة i-2 وشمعة i (شمعة i-1 هي الإزاحة)
+                if i >= 2 and (i - 1) >= sweep_idx:
+                    c1_high = float(h[i - 2])
+                    c3_low = float(l[i])
+                    disp_body = float(c[i - 1] - o[i - 1])
+                    if c3_low > c1_high and disp_body >= atr * 0.75:
+                        best_fvg = (c1_high, c3_low)
+
+            out["equal_levels"] = bool(equal_lows)
+            out["sweep_ok"] = bool(sweep_ok)
+            out["displacement_ok"] = bool(disp_ok)
+            out["mss_ok"] = bool(mss_ok)
+            out["sweep_extreme"] = sweep_low
+            out["swing_level"] = swing_high
+
+            if best_fvg is not None:
+                fvg_low, fvg_high = best_fvg
+                out["fvg_ok"] = True
+                out["fvg_low"] = fvg_low
+                out["fvg_high"] = fvg_high
+                # 5. رجوع السعر لمنطقة الـ FVG (داخل الفجوة أو أعلى حافتها بـ 0.25 ATR)
+                if (fvg_low - atr * 0.15) <= live_px <= (fvg_high + atr * 0.25):
+                    out["retrace_ok"] = True
+
+        else:
+            # SHORT: عكس الشروط تماماً (Equal Highs -> Sweep High -> Bearish Displacement -> Body Close < Swing Low -> Bearish FVG -> Retrace)
+            sorted_highs = np.sort(ref_highs)[::-1]
+            high1, high2 = float(sorted_highs[0]), float(sorted_highs[1])
+            equal_highs = abs(high1 - high2) <= (atr * 0.35)
+            pool_high = high1
+
+            sweep_high = float(np.max(h[act_start:]))
+            sweep_idx = act_start + int(np.argmax(h[act_start:]))
+            sweep_ok = sweep_high > pool_high
+
+            swing_start = max(ref_start, sweep_idx - 10)
+            swing_low = float(np.min(l[swing_start : sweep_idx + 1])) if sweep_idx >= swing_start else float(np.min(ref_lows[-8:]))
+
+            best_fvg = None
+            disp_ok = False
+            mss_ok = False
+
+            for i in range(max(sweep_idx, act_start), len(df)):
+                body = o[i] - c[i]
+                if c[i] < swing_low and body > 0:
+                    mss_ok = True
+                if body >= atr * 0.9:
+                    disp_ok = True
+
+                if i >= 2 and (i - 1) >= sweep_idx:
+                    c1_low = float(l[i - 2])
+                    c3_high = float(h[i])
+                    disp_body = float(o[i - 1] - c[i - 1])
+                    if c1_low > c3_high and disp_body >= atr * 0.75:
+                        best_fvg = (c3_high, c1_low)
+
+            out["equal_levels"] = bool(equal_highs)
+            out["sweep_ok"] = bool(sweep_ok)
+            out["displacement_ok"] = bool(disp_ok)
+            out["mss_ok"] = bool(mss_ok)
+            out["sweep_extreme"] = sweep_high
+            out["swing_level"] = swing_low
+
+            if best_fvg is not None:
+                fvg_low, fvg_high = best_fvg
+                out["fvg_ok"] = True
+                out["fvg_low"] = fvg_low
+                out["fvg_high"] = fvg_high
+                if (fvg_low - atr * 0.25) <= live_px <= (fvg_high + atr * 0.15):
+                    out["retrace_ok"] = True
+
+        return out
 
     def analyze_multi_timeframe(
         self,
@@ -248,80 +332,102 @@ class StrategyEngine:
         change_24h_pct: Optional[float] = None,
         volume_24h_usd: Optional[float] = None,
     ) -> Tuple[str, float, Dict[str, Any]]:
-        raw_1h = self.prepare_dataframe(ohlcv_1h)
         raw_15m = self.prepare_dataframe(ohlcv_15m)
-        df_1h = self._closed_df(raw_1h)
+        raw_1h = self.prepare_dataframe(ohlcv_1h)
+        df_15m = self._closed_df(raw_15m)
 
-        if len(df_1h) < 22:
+        if len(df_15m) < 35:
             return (
                 "WAIT",
                 0.0,
                 {
                     "direction": "WAIT",
                     "score": 0,
-                    "reason": "WAIT — بيانات 1h غير كافية",
-                    "details": {"quality": "WEAK", "reasons": [f"1h={len(df_1h)}"]},
+                    "reason": "WAIT — بيانات 15m غير كافية",
+                    "details": {"quality": "WEAK", "reasons": [f"15m={len(df_15m)}"]},
                 },
             )
 
-        live_px = float(raw_15m["close"].iloc[-1]) if not raw_15m.empty else float(raw_1h["close"].iloc[-1])
-        info = self._pullback_signals(df_1h, live_px)
+        live_px = float(raw_15m["close"].iloc[-1])
+        atr_15m = max(self._atr(df_15m, period=14), live_px * 0.004)
         depth = self._analyze_order_book_and_depth(order_book, live_px)
         session = self.get_session_status()
-        atr_pct = self._atr_pct(df_1h, period=14)
-        stop_pct = min(max(atr_pct * 1.45, 1.6), self.max_stop_pct)
 
-        sma15 = info["sma15"]
-        sma20 = info["sma20"]
-        rvol = info["rvol"]
+        # فلتر سياق 1h خفيف لتجنب الصدام مع موجة عنيفة عكسية
+        h1_bias = "NEUTRAL"
+        if len(raw_1h) >= 21:
+            c1h = raw_1h["close"].astype(float)
+            s20_1h = float(c1h.rolling(20).mean().iloc[-1])
+            if float(c1h.iloc[-1]) > s20_1h:
+                h1_bias = "LONG"
+            elif float(c1h.iloc[-1]) < s20_1h:
+                h1_bias = "SHORT"
 
         results = []
         for direction in ("LONG", "SHORT"):
             is_long = direction == "LONG"
+            smc = self._detect_smc_setup(df_15m, live_px, direction)
             score = 0
             reasons = []
             rejects = []
 
-            # 1. اتجاه 1h + إعادة اختبار (Pullback)
-            pullback_ok = info["bull_pullback"] if is_long else info["bear_pullback"]
-            if pullback_ok:
-                score += 40
-                reasons.append(f"إعادة اختبار {direction} على 1h قرب SMA 15/20")
+            # 1. مسح السيولة (Liquidity Sweep)
+            if smc["sweep_ok"]:
+                score += 25
+                lbl = "مسح قيعان متساوية (Equal Lows Sweep)" if (is_long and smc["equal_levels"]) else (
+                    "مسح قمم متساوية (Equal Highs Sweep)" if ((not is_long) and smc["equal_levels"]) else f"مسح سيولة {direction}"
+                )
+                reasons.append(lbl)
+                if smc["equal_levels"]:
+                    score += 5
             else:
-                rejects.append(f"لا توجد إعادة اختبار واضحة لـ {direction}")
+                rejects.append("لم يحدث مسح للسيولة")
 
-            # 2. تأكيد شمعة/ذيل
-            confirm_ok = info["bull_confirm"] if is_long else info["bear_confirm"]
-            if confirm_ok:
+            # 2. إزاحة سعرية قوية (Displacement)
+            if smc["displacement_ok"]:
                 score += 20
-                reasons.append("إغلاق/رفض شمعة تأكيد")
+                reasons.append("1️⃣ Displacement (شمعة إزاحة قوية)")
             else:
-                rejects.append("غياب تأكيد الشمعة")
+                rejects.append("غياب Displacement")
 
-            # 3. بوابة RVOL صارمة
+            # 3. تغيير هيكل السوق بإغلاق جسم (MSS Body Close)
+            if smc["mss_ok"]:
+                score += 25
+                reasons.append("2️⃣ Market Structure Shift (إغلاق جسم فوق/تحت السوينج)")
+            else:
+                rejects.append("غياب MSS بإغلاق جسم")
+
+            # 4 & 5. فجوة FVG + رجوع السعر عليها (Entry)
+            if smc["fvg_ok"]:
+                reasons.append("3️⃣ Fair Value Gap (فجوة بين 3 شموع)")
+                if smc["retrace_ok"]:
+                    score += 20
+                    reasons.append("رجوع السعر لمنطقة الـ FVG (دخول مؤكد)")
+                else:
+                    rejects.append("في انتظار رجوع السعر لمنطقة FVG")
+            else:
+                rejects.append("لا توجد فجوة FVG واضحة")
+
+            # السيولة ودفتر الأوامر
+            rvol = smc["rvol"]
             if rvol >= self.min_rvol:
-                score += 20
-                reasons.append(f"RVOL قوي: {rvol:.2f}x")
-            else:
-                rejects.append(f"RVOL ضعيف ({rvol:.2f}x < {self.min_rvol:.2f}x)")
+                score += 5
+                reasons.append(f"RVOL: {rvol:.2f}x")
+            elif rvol < 0.75:
+                rejects.append(f"سيولة منخفضة جداً (RVOL {rvol:.2f}x)")
 
-            # 4. توافق دفتر الأوامر (OBI / Depth1%)
             if depth.get("available"):
                 obi = float(depth.get("obi") or 0.0)
                 spr = float(depth.get("spread_pct") or 0.0)
                 if spr > self.max_spread_pct:
                     rejects.append(f"سبريد مرتفع ({spr:.3f}%)")
-                if (is_long and obi >= 0.05) or ((not is_long) and obi <= -0.05):
-                    score += 15
-                    reasons.append(depth["summary"])
-                elif (is_long and obi < -0.15) or ((not is_long) and obi > 0.15):
-                    rejects.append(f"عمق معاكس ({depth['summary']})")
+                if (is_long and obi < -0.25) or ((not is_long) and obi > 0.25):
+                    rejects.append(f"دفتر أوامر معاكس ({depth['summary']})")
                 else:
-                    score += 5
                     reasons.append(depth["summary"])
 
-            if session.get("active"):
-                score += 5
+            if not self.allow_counter_trend and h1_bias in ("LONG", "SHORT") and h1_bias != direction:
+                score = max(0, score - 10)
 
             if funding_rate is not None:
                 fr = float(funding_rate)
@@ -330,20 +436,32 @@ class StrategyEngine:
                 if (not is_long) and fr < self.min_funding_rate:
                     rejects.append("Funding سلبي")
 
+            # وقف الخسارة خلف قاع/قمة المسح (كما في الصورة 8) + هامش أمان صغير
+            sweep_ext = smc["sweep_extreme"]
             if is_long:
-                sl = live_px * (1.0 - stop_pct / 100.0)
-                dist = max(live_px - sl, live_px * 0.012)
+                raw_sl = (sweep_ext - atr_15m * 0.25) if sweep_ext > 0 else (live_px - atr_15m * 1.5)
+                if raw_sl >= live_px:
+                    raw_sl = live_px - atr_15m * 1.4
+                dist = max(live_px - raw_sl, live_px * 0.008)
+                sl = live_px - dist
                 tp1, tp2, tp3 = live_px + dist, live_px + dist * 1.75, live_px + dist * 2.5
             else:
-                sl = live_px * (1.0 + stop_pct / 100.0)
-                dist = max(sl - live_px, live_px * 0.012)
+                raw_sl = (sweep_ext + atr_15m * 0.25) if sweep_ext > 0 else (live_px + atr_15m * 1.5)
+                if raw_sl <= live_px:
+                    raw_sl = live_px + atr_15m * 1.4
+                dist = max(raw_sl - live_px, live_px * 0.008)
+                sl = live_px + dist
                 tp1, tp2, tp3 = live_px - dist, live_px - dist * 1.75, live_px - dist * 2.5
+
+            stop_pct = (dist / max(live_px, 1e-12)) * 100.0
+            if stop_pct > self.max_stop_pct:
+                rejects.append(f"الوقف واسع ({stop_pct:.2f}% > {self.max_stop_pct:.1f}%)")
 
             rr3 = abs(tp3 - live_px) / max(dist, 1e-12)
             results.append(
                 {
                     "direction": direction,
-                    "score": score,
+                    "score": min(score, 100),
                     "reasons": reasons,
                     "rejects": rejects,
                     "sl": sl,
@@ -351,6 +469,9 @@ class StrategyEngine:
                     "tp2": tp2,
                     "tp3": tp3,
                     "rr3": rr3,
+                    "stop_pct": stop_pct,
+                    "fvg_low": smc["fvg_low"],
+                    "fvg_high": smc["fvg_high"],
                 }
             )
 
@@ -365,16 +486,20 @@ class StrategyEngine:
         if qualified:
             best = max(qualified, key=lambda x: x["score"])
             chosen = best["direction"]
-            band = live_px * 0.0025
+            entry_lo = best["fvg_low"] if best["fvg_low"] > 0 else live_px * 0.998
+            entry_hi = best["fvg_high"] if best["fvg_high"] > 0 else live_px * 1.002
+            if entry_lo > entry_hi:
+                entry_lo, entry_hi = entry_hi, entry_lo
+
             payload = {
                 "signal_id": uuid.uuid4().hex[:16],
                 "direction": chosen,
                 "score": best["score"],
-                "setup_type": "GANAAS-PULLBACK-OBI",
-                "signal_label": f"Pullback+OBI {chosen} 🎯",
-                "timeframe": "1h",
-                "entry_low": round(live_px - band, 10),
-                "entry_high": round(live_px + band, 10),
+                "setup_type": "GANAAS-SMC-SWEEP-FVG",
+                "signal_label": f"Sweep+MSS+FVG {chosen} 🎯",
+                "timeframe": "15m",
+                "entry_low": round(entry_lo, 10),
+                "entry_high": round(entry_hi, 10),
                 "entry_price": round(live_px, 10),
                 "stop_loss": round(best["sl"], 10),
                 "take_profits": [
@@ -385,11 +510,11 @@ class StrategyEngine:
                 ],
                 "rr_ratio": f"1 : {best['rr3']:.2f}",
                 "reasons": best["reasons"],
-                "reason": f"Pullback+OBI {chosen} ({best['score']}%) | RR:1:{best['rr3']:.2f}",
+                "reason": f"Sweep+MSS+FVG {chosen} ({best['score']}%) | RR:1:{best['rr3']:.2f}",
                 "details": {
                     "quality": "STRONG" if best["score"] >= 85 else "GOOD",
-                    "regime": f"SMA15:{sma15:.4f} | SMA20:{sma20:.4f} | ATR:{atr_pct:.2f}%",
-                    "risk_pct": round(stop_pct, 2),
+                    "regime": f"1h Bias:{h1_bias} | Sweep+MSS+FVG",
+                    "risk_pct": round(best["stop_pct"], 2),
                     "reasons": best["reasons"],
                 },
             }
@@ -403,8 +528,8 @@ class StrategyEngine:
             {
                 "direction": "WAIT",
                 "score": best["score"],
-                "setup_type": "GANAAS-PULLBACK-OBI",
-                "timeframe": "1h",
+                "setup_type": "GANAAS-SMC-SWEEP-FVG",
+                "timeframe": "15m",
                 "entry_price": round(live_px, 10),
                 "stop_loss": round(best["sl"], 10),
                 "take_profits": [round(best["tp1"], 10), round(best["tp2"], 10), round(best["tp3"], 10)],
@@ -412,8 +537,8 @@ class StrategyEngine:
                 "reason": f"WAIT — NO TRADE ({block})",
                 "details": {
                     "quality": "WEAK",
-                    "regime": f"SMA15:{sma15:.4f} | SMA20:{sma20:.4f}",
-                    "risk_pct": round(stop_pct, 2),
+                    "regime": f"1h Bias:{h1_bias} | Sweep+MSS+FVG",
+                    "risk_pct": round(best["stop_pct"], 2),
                     "reasons": best["reasons"],
                 },
             },
