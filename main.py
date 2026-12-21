@@ -28,6 +28,7 @@ MAX_PAIRS_PER_SCAN = int(os.getenv("MAX_PAIRS_PER_SCAN", "15"))
 MIN_24H_VOLUME_USD = float(os.getenv("MIN_24H_VOLUME_USD", "20000000"))
 JOURNAL_FILE = os.getenv("JOURNAL_FILE", "trade_journal.json")
 PORT = int(os.getenv("PORT", "10000"))
+USE_BINGX_OHLCV = os.getenv("USE_BINGX_OHLCV", "0").strip() == "1"
 
 # ====== محرك الاستراتيجية ======
 engine = StrategyEngine(
@@ -131,17 +132,24 @@ def _fetch_ohlcv_cached(symbol: str, timeframe: str, limit: int = 230, ttl: floa
         cached = _ohlcv_cache.get(key)
         if cached and (now - cached[0]) < ttl:
             return cached[1]
+
+    if not USE_BINGX_OHLCV:
+        try:
+            data = _fetch_binance_fapi_ohlcv(symbol, timeframe=timeframe, limit=limit)
+            if data:
+                with cache_lock:
+                    _ohlcv_cache[key] = (time.time(), data)
+                return data
+        except Exception as e:
+            logger.warning("Binance OHLCV failed %s %s: %s", symbol, timeframe, e)
+
     _wait_if_rate_limited()
     try:
         data = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
     except Exception as e:
         if _is_rate_limit_err(e):
             _trip_rate_limit(60.0)
-            try:
-                data = _fetch_binance_fapi_ohlcv(symbol, timeframe=timeframe, limit=limit)
-                logger.info("Fallback OHLCV used for %s %s", symbol, timeframe)
-            except Exception:
-                raise e
+            data = _fetch_binance_fapi_ohlcv(symbol, timeframe=timeframe, limit=limit)
         else:
             raise e
     with cache_lock:
@@ -428,7 +436,7 @@ def scan_symbol_with_diag(
 ) -> tuple[Optional[Dict[str, Any]], List[str]]:
     try:
         ohlcv_1h = _fetch_ohlcv_cached(symbol, "1h", limit=230, ttl=240.0)
-        time.sleep(1.1)
+        time.sleep(0.25 if not USE_BINGX_OHLCV else 1.1)
         ohlcv_4h = _fetch_ohlcv_cached(symbol, "4h", limit=230, ttl=420.0)
     except Exception as e:
         if _is_rate_limit_err(e):
@@ -460,7 +468,7 @@ def scan_symbol(symbol: str, vol_24h_usd: Optional[float] = None) -> Optional[Di
 
 # ====== حلقة الفحص التلقائي ======
 def scanner_loop() -> None:
-    logger.info("Scanner loop started (interval=%ss)", SCAN_INTERVAL_SEC)
+    logger.info("Scanner loop started (interval=%ss, bingx_ohlcv=%s)", SCAN_INTERVAL_SEC, USE_BINGX_OHLCV)
     time.sleep(5)
     while True:
         try:
@@ -498,7 +506,7 @@ def scanner_loop() -> None:
                 else:
                     key = reasons[0] if reasons else "WAIT"
                     reject_counts[key] = reject_counts.get(key, 0) + 1
-                time.sleep(1.4)
+                time.sleep(0.25 if not USE_BINGX_OHLCV else 1.4)
 
             top_rejects = sorted(reject_counts.items(), key=lambda x: x[1], reverse=True)[:5]
             logger.info("Top rejects: %s", top_rejects)
@@ -526,7 +534,7 @@ def _run_manual_scan(chat_id: str) -> None:
                 found += 1
             elif len(diag_lines) < 5:
                 diag_lines.append(f"{item['symbol']}: {', '.join(reasons[:2]) or 'WAIT'}")
-            time.sleep(1.2)
+            time.sleep(0.25 if not USE_BINGX_OHLCV else 1.2)
         if found == 0:
             diag_txt = "\n".join(diag_lines) if diag_lines else "لا توجد أزواج مطابقة"
             send_telegram(
