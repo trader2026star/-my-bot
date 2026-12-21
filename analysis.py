@@ -12,14 +12,14 @@ logger = logging.getLogger("QuantEmaAdxEngine")
 
 class StrategyEngine:
     """
-    استبدال كامل لاستراتيجية analysis.py بالقواعد المرسلة:
+    محرك استراتيجية EMA + ADX + RSI (معدّل):
     - سيولة 24h >= 20,000,000 USD
-    - 1H للدخول مع مطابقة اتجاه 4H
+    - 1H للدخول مع فريم 4H (يمنع المعاكس تماماً ويسمح بـ NEUTRAL)
     - ADX(14) > 25
     - EMA(200), EMA(21) vs EMA(55) + Pullback على EMA 21/55 + شمعة انعكاسية
-    - RSI(14): LONG [50..65], SHORT [35..50]
+    - RSI(14): LONG [45..68], SHORT [30..55]
     - Volume شمعة الدخول > متوسط آخر 20 شمعة
-    - SL: max(swing, 1.5 * ATR(14)) بحد أقصى 2%
+    - SL: max(swing, 1.5 * ATR(14)) بحد أقصى 3%
     - TP1: 1.75% (تأمين Break-Even)، TP2: 3.5%
     """
 
@@ -28,9 +28,9 @@ class StrategyEngine:
         capital: float = 10000.0,
         risk_per_trade: float = 0.015,
         min_score: int = 100,
-        max_stop_pct: float = 2.0,
+        max_stop_pct: float = 3.0,
         auto_min_score: int = 100,
-        max_auto_risk_pct: float = 2.0,
+        max_auto_risk_pct: float = 3.0,
         allow_counter_trend: bool = False,
         min_adx: float = 25.0,
         min_rvol: float = 1.0,
@@ -42,17 +42,17 @@ class StrategyEngine:
         risk = float(risk_per_trade if risk_per_trade is not None else 0.015)
         if risk > 1:
             risk /= 100.0
-        self.default_risk_pct = min(max(risk, 0.001), 0.02)
+        self.default_risk_pct = min(max(risk, 0.001), 0.03)
 
-        cap = float(max_auto_risk_pct or 2.0)
+        cap = float(max_auto_risk_pct or 3.0)
         if cap > 1:
             cap /= 100.0
-        self.max_risk_cap_pct = min(max(cap, 0.001), 0.02)
+        self.max_risk_cap_pct = min(max(cap, 0.001), 0.03)
         self.risk_per_trade = self.default_risk_pct
 
         self.min_score = min(max(int(min_score or 100), 60), 100)
         self.auto_min_score = min(max(int(auto_min_score or 100), 60), 100)
-        self.max_stop_pct = min(max(float(max_stop_pct or 2.0), 0.3), 2.0)
+        self.max_stop_pct = min(max(float(max_stop_pct or 3.0), 0.3), 3.0)
         self.allow_counter_trend = False
         self.min_adx = max(float(min_adx or 25.0), 25.0)
         self.min_rvol = max(float(min_rvol or 1.0), 1.0)
@@ -254,7 +254,7 @@ class StrategyEngine:
             )
 
         htf_bias = self._htf_bias_4h(df_4h)
-        if htf_bias not in ("LONG", "SHORT"):
+        if htf_bias == "UNKNOWN":
             return (
                 "WAIT",
                 0.0,
@@ -262,7 +262,7 @@ class StrategyEngine:
                     "direction": "WAIT",
                     "score": 0,
                     "reason": no_trade_msg,
-                    "details": {"quality": "WEAK", "reasons": [f"4H bias={htf_bias}"]},
+                    "details": {"quality": "WEAK", "reasons": ["4H bias=UNKNOWN"]},
                 },
             )
 
@@ -283,20 +283,45 @@ class StrategyEngine:
         vol_avg20 = float(v.iloc[-21:-1].mean()) if len(v) >= 21 else float(v.iloc[:-1].mean())
         vol_ok = vol_avg20 > 0 and vol_now > vol_avg20
 
+        # تحديد الاتجاه المرشح: يسمح بـ NEUTRAL على 4H ويمنع المعاكس تماماً
+        if htf_bias == "LONG":
+            candidate_dir = "LONG"
+        elif htf_bias == "SHORT":
+            candidate_dir = "SHORT"
+        else:
+            if live_px > ema200 and ema21 > ema55:
+                candidate_dir = "LONG"
+            elif live_px < ema200 and ema21 < ema55:
+                candidate_dir = "SHORT"
+            else:
+                return (
+                    "WAIT",
+                    live_px,
+                    {
+                        "direction": "WAIT",
+                        "score": 0,
+                        "reason": no_trade_msg,
+                        "reasons": ["4H bias=NEUTRAL & 1H EMA unaligned"],
+                        "details": {"quality": "WEAK", "reasons": ["4H bias=NEUTRAL & 1H EMA unaligned"]},
+                    },
+                )
+
         rejects: List[str] = []
-        if adx14 <= 25.0:
-            rejects.append(f"ADX(14)={adx14:.1f} <= 25")
+        if adx14 <= self.min_adx:
+            rejects.append(f"ADX(14)={adx14:.1f} <= {self.min_adx:.0f}")
         if not vol_ok:
             rejects.append("Volume <= Avg20")
         if self._is_impulse_chase(df_1h, atr14):
             rejects.append("Impulse chase detected")
 
-        is_long = htf_bias == "LONG"
+        is_long = candidate_dir == "LONG"
         if is_long:
+            if htf_bias == "SHORT":
+                rejects.append("4H bias=SHORT opposes LONG")
             if not (live_px > ema200 and ema21 > ema55):
                 rejects.append("EMA 1H LONG mismatch")
-            if not (50.0 <= rsi14 <= 65.0):
-                rejects.append(f"RSI(14)={rsi14:.1f} out of [50,65]")
+            if not (45.0 <= rsi14 <= 68.0):
+                rejects.append(f"RSI(14)={rsi14:.1f} out of [45,68]")
             near_ema = (abs(live_px - ema21) / ema21 <= 0.015) or (abs(live_px - ema55) / ema55 <= 0.015) or (float(l.iloc[-1]) <= ema21 <= live_px)
             if not near_ema:
                 rejects.append("No Pullback to EMA 21/55")
@@ -306,16 +331,18 @@ class StrategyEngine:
             swing_low = float(l.iloc[-10:].min())
             raw_sl = min(swing_low, live_px - (1.5 * atr14))
             sl_pct = ((live_px - raw_sl) / max(live_px, 1e-12)) * 100.0
-            if sl_pct > 2.0 or sl_pct <= 0.0:
-                rejects.append(f"SL%={sl_pct:.2f}% > 2%")
-            sl = live_px * (1.0 - min(max(sl_pct, 0.3), 2.0) / 100.0)
+            if sl_pct > self.max_stop_pct or sl_pct <= 0.0:
+                rejects.append(f"SL%={sl_pct:.2f}% > {self.max_stop_pct:.0f}%")
+            sl = live_px * (1.0 - min(max(sl_pct, 0.3), self.max_stop_pct) / 100.0)
             tp1 = live_px * 1.0175
             tp2 = live_px * 1.035
         else:
+            if htf_bias == "LONG":
+                rejects.append("4H bias=LONG opposes SHORT")
             if not (live_px < ema200 and ema21 < ema55):
                 rejects.append("EMA 1H SHORT mismatch")
-            if not (35.0 <= rsi14 <= 50.0):
-                rejects.append(f"RSI(14)={rsi14:.1f} out of [35,50]")
+            if not (30.0 <= rsi14 <= 55.0):
+                rejects.append(f"RSI(14)={rsi14:.1f} out of [30,55]")
             near_ema = (abs(live_px - ema21) / ema21 <= 0.015) or (abs(live_px - ema55) / ema55 <= 0.015) or (live_px <= ema21 <= float(h.iloc[-1]))
             if not near_ema:
                 rejects.append("No Pullback to EMA 21/55")
@@ -325,9 +352,9 @@ class StrategyEngine:
             swing_high = float(h.iloc[-10:].max())
             raw_sl = max(swing_high, live_px + (1.5 * atr14))
             sl_pct = ((raw_sl - live_px) / max(live_px, 1e-12)) * 100.0
-            if sl_pct > 2.0 or sl_pct <= 0.0:
-                rejects.append(f"SL%={sl_pct:.2f}% > 2%")
-            sl = live_px * (1.0 + min(max(sl_pct, 0.3), 2.0) / 100.0)
+            if sl_pct > self.max_stop_pct or sl_pct <= 0.0:
+                rejects.append(f"SL%={sl_pct:.2f}% > {self.max_stop_pct:.0f}%")
+            sl = live_px * (1.0 + min(max(sl_pct, 0.3), self.max_stop_pct) / 100.0)
             tp1 = live_px * 0.9825
             tp2 = live_px * 0.965
 
@@ -355,15 +382,15 @@ class StrategyEngine:
             )
 
         summary_line = (
-            f"EMA(200/55/21) aligned {htf_bias}, RSI(14)={rsi14:.1f}, ADX(14)={adx14:.1f}, "
+            f"EMA(200/55/21) aligned {candidate_dir} (4H:{htf_bias}), RSI(14)={rsi14:.1f}, ADX(14)={adx14:.1f}, "
             f"Vol={vol_now:.0f} > Avg20={vol_avg20:.0f}"
         )
         payload = {
             "signal_id": uuid.uuid4().hex[:16],
-            "direction": htf_bias,
+            "direction": candidate_dir,
             "score": 100,
             "setup_type": "QUANT-EMA-ADX-1H",
-            "signal_label": f"QUANT {htf_bias} 🎯",
+            "signal_label": f"QUANT {candidate_dir} 🎯",
             "timeframe": "1H (4H)",
             "entry_low": round(live_px, 10),
             "entry_high": round(live_px, 10),
@@ -380,4 +407,4 @@ class StrategyEngine:
                 "reasons": [summary_line],
             },
         }
-        return htf_bias, live_px, payload
+        return candidate_dir, live_px, payload
