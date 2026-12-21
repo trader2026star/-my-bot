@@ -33,7 +33,8 @@ engine = StrategyEngine(
     capital=float(os.getenv("CAPITAL", "10000")),
     risk_per_trade=float(os.getenv("RISK_PER_TRADE", "0.015")),
     min_score=100,
-    max_stop_pct=2.0,
+    max_stop_pct=3.0,
+    max_auto_risk_pct=3.0,
     min_adx=25.0,
     min_liquidity_usd=MIN_24H_VOLUME_USD,
 )
@@ -42,9 +43,74 @@ engine = StrategyEngine(
 exchange = ccxt.bingx(
     {
         "enableRateLimit": True,
+        "rateLimit": 650,
         "options": {"defaultType": "swap"},
     }
 )
+
+# ====== كاش + حماية من حظر 100410 ======
+cache_lock = threading.Lock()
+_tickers_cache: Dict[str, Any] = {"ts": 0.0, "data": {}}
+_ohlcv_cache: Dict[tuple, tuple] = {}  # (symbol, tf) -> (ts, data)
+_rate_limit_until: float = 0.0
+_scan_running = False
+_scan_lock = threading.Lock()
+
+
+def _is_rate_limit_err(err: Exception) -> bool:
+    s = str(err)
+    return "100410" in s or "Too many requests" in s or "429" in s
+
+
+def _trip_rate_limit(seconds: float = 35.0) -> None:
+    global _rate_limit_until
+    with cache_lock:
+        _rate_limit_until = max(_rate_limit_until, time.time() + seconds)
+    logger.warning("BingX rate limit hit; backing off for %.0fs", seconds)
+
+
+def _wait_if_rate_limited() -> None:
+    while True:
+        with cache_lock:
+            rem = _rate_limit_until - time.time()
+        if rem <= 0:
+            return
+        time.sleep(min(rem, 5.0))
+
+
+def _fetch_tickers_cached(ttl: float = 90.0) -> Dict[str, Any]:
+    now = time.time()
+    with cache_lock:
+        if _tickers_cache["data"] and (now - _tickers_cache["ts"]) < ttl:
+            return _tickers_cache["data"]
+    _wait_if_rate_limited()
+    try:
+        data = exchange.fetch_tickers()
+        with cache_lock:
+            _tickers_cache["ts"] = time.time()
+            _tickers_cache["data"] = data
+        return data
+    except Exception as e:
+        if _is_rate_limit_err(e):
+            _trip_rate_limit(40.0)
+        logger.error("fetch_tickers error: %s", e)
+        with cache_lock:
+            return _tickers_cache["data"] or {}
+
+
+def _fetch_ohlcv_cached(symbol: str, timeframe: str, limit: int = 230, ttl: float = 180.0) -> List[Any]:
+    key = (symbol, timeframe)
+    now = time.time()
+    with cache_lock:
+        cached = _ohlcv_cache.get(key)
+        if cached and (now - cached[0]) < ttl:
+            return cached[1]
+    _wait_if_rate_limited()
+    data = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+    with cache_lock:
+        _ohlcv_cache[key] = (time.time(), data)
+    return data
+
 
 # ====== Flask لإبقاء الخدمة حيّة على Render ======
 app = Flask(__name__)
@@ -191,19 +257,14 @@ def monitor_open_positions() -> None:
         if not open_trades:
             return
 
+        tickers = _fetch_tickers_cached(ttl=45.0)
         still_open = []
         changed = False
 
         for trade in open_trades:
             sym = trade["symbol"]
-            try:
-                ticker = exchange.fetch_ticker(sym)
-                px = float(ticker.get("last") or 0)
-            except Exception as e:
-                logger.warning("Ticker error %s: %s", sym, e)
-                still_open.append(trade)
-                continue
-
+            t = tickers.get(sym) or {}
+            px = float(t.get("last") or 0)
             if px <= 0:
                 still_open.append(trade)
                 continue
@@ -306,10 +367,8 @@ def _extract_quote_volume_usd(ticker: Dict[str, Any]) -> float:
 
 
 def get_liquid_usdt_pairs() -> List[Dict[str, Any]]:
-    try:
-        tickers = exchange.fetch_tickers()
-    except Exception as e:
-        logger.error("fetch_tickers error: %s", e)
+    tickers = _fetch_tickers_cached(ttl=90.0)
+    if not tickers:
         return []
 
     pairs = []
@@ -320,7 +379,8 @@ def get_liquid_usdt_pairs() -> List[Dict[str, Any]]:
         if qvol >= MIN_24H_VOLUME_USD:
             pairs.append({"symbol": sym, "vol": qvol})
     pairs.sort(key=lambda x: x["vol"], reverse=True)
-    return pairs[:MAX_PAIRS_PER_SCAN]
+    limit_n = min(max(MAX_PAIRS_PER_SCAN, 1), 50)
+    return pairs[:limit_n]
 
 
 # ====== فحص زوج واحد ======
@@ -328,9 +388,12 @@ def scan_symbol_with_diag(
     symbol: str, vol_24h_usd: Optional[float] = None
 ) -> tuple[Optional[Dict[str, Any]], List[str]]:
     try:
-        ohlcv_1h = exchange.fetch_ohlcv(symbol, timeframe="1h", limit=230)
-        ohlcv_4h = exchange.fetch_ohlcv(symbol, timeframe="4h", limit=230)
+        ohlcv_1h = _fetch_ohlcv_cached(symbol, "1h", limit=230, ttl=180.0)
+        time.sleep(0.55)
+        ohlcv_4h = _fetch_ohlcv_cached(symbol, "4h", limit=230, ttl=300.0)
     except Exception as e:
+        if _is_rate_limit_err(e):
+            _trip_rate_limit(40.0)
         logger.warning("OHLCV error %s: %s", symbol, e)
         return None, [f"OHLCV error: {e}"]
 
@@ -396,13 +459,45 @@ def scanner_loop() -> None:
                 else:
                     key = reasons[0] if reasons else "WAIT"
                     reject_counts[key] = reject_counts.get(key, 0) + 1
-                time.sleep(0.35)
+                time.sleep(0.85)
 
             top_rejects = sorted(reject_counts.items(), key=lambda x: x[1], reverse=True)[:5]
             logger.info("Top rejects: %s", top_rejects)
         except Exception as e:
             logger.error("Scanner loop error: %s", e)
         time.sleep(SCAN_INTERVAL_SEC)
+
+
+def _run_manual_scan(chat_id: str) -> None:
+    global _scan_running
+    with _scan_lock:
+        if _scan_running:
+            send_telegram("⏳ الفحص اليدوي شغال بالفعل، انتظر لحظات...", chat_id)
+            return
+        _scan_running = True
+
+    try:
+        pairs = get_liquid_usdt_pairs()[:15]
+        found = 0
+        diag_lines = []
+        for item in pairs:
+            payload, reasons = scan_symbol_with_diag(item["symbol"], vol_24h_usd=item["vol"])
+            if payload:
+                send_telegram(format_signal_message(item["symbol"], payload), chat_id)
+                found += 1
+            elif len(diag_lines) < 5:
+                diag_lines.append(f"{item['symbol']}: {', '.join(reasons[:2]) or 'WAIT'}")
+            time.sleep(0.75)
+        if found == 0:
+            diag_txt = "\n".join(diag_lines) if diag_lines else "لا توجد أزواج مطابقة"
+            send_telegram(
+                "لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه\n"
+                f"<code>{diag_txt}</code>",
+                chat_id,
+            )
+    finally:
+        with _scan_lock:
+            _scan_running = False
 
 
 # ====== معالجة أوامر تليجرام ======
@@ -458,24 +553,8 @@ def handle_command(text: str, chat_id: str) -> None:
         return
 
     if cmd == "/scan":
-        pairs = get_liquid_usdt_pairs()[:15]
-        found = 0
-        diag_lines = []
-        for item in pairs:
-            payload, reasons = scan_symbol_with_diag(item["symbol"], vol_24h_usd=item["vol"])
-            if payload:
-                send_telegram(format_signal_message(item["symbol"], payload), chat_id)
-                found += 1
-            elif len(diag_lines) < 5:
-                diag_lines.append(f"{item['symbol']}: {', '.join(reasons[:2]) or 'WAIT'}")
-            time.sleep(0.25)
-        if found == 0:
-            diag_txt = "\n".join(diag_lines) if diag_lines else "لا توجد أزواج مطابقة"
-            send_telegram(
-                "لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه\n"
-                f"<code>{diag_txt}</code>",
-                chat_id,
-            )
+        send_telegram("🔎 جاري فحص أعلى الأزواج سيولة...", chat_id)
+        threading.Thread(target=_run_manual_scan, args=(chat_id,), daemon=True).start()
         return
 
     if cmd.startswith("/"):
@@ -488,12 +567,16 @@ def handle_command(text: str, chat_id: str) -> None:
         send_telegram(f"❌ الأصل {clean}: غير مدعوم كزوج كريبتو قياسي.", chat_id)
         return
 
-    try:
-        ticker = exchange.fetch_ticker(sym)
-        qvol = _extract_quote_volume_usd(ticker)
-    except Exception:
-        send_telegram(f"❌ الأصل {sym}: غير متوفر حالياً على BingX Futures.", chat_id)
-        return
+    tickers = _fetch_tickers_cached(ttl=60.0)
+    t = tickers.get(sym)
+    if not t:
+        try:
+            _wait_if_rate_limited()
+            t = exchange.fetch_ticker(sym)
+        except Exception:
+            send_telegram(f"❌ الأصل {sym}: غير متوفر حالياً على BingX Futures.", chat_id)
+            return
+    qvol = _extract_quote_volume_usd(t)
 
     payload, reasons = scan_symbol_with_diag(sym, vol_24h_usd=qvol)
     if payload:
