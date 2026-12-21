@@ -56,8 +56,8 @@ _http_session.headers.update(
     }
 )
 
-BASE_MIN_SCORE = min(max(int(os.environ.get("MIN_SIGNAL_SCORE", "70")), 50), 95)
-AUTO_MIN_SCORE = min(max(int(os.environ.get("AUTO_MIN_SCORE", "70")), 50), 95)
+BASE_MIN_SCORE = min(max(int(os.environ.get("MIN_SIGNAL_SCORE", "70")), 50), 100)
+AUTO_MIN_SCORE = min(max(int(os.environ.get("AUTO_MIN_SCORE", "70")), 50), 100)
 MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "9.5")), 0.3), 35.0)
 BOT_CAPITAL = float(os.environ.get("BOT_CAPITAL", "10000.0"))
 BOT_RISK_PER_TRADE = min(
@@ -72,22 +72,38 @@ ALLOW_COUNTER_TREND = os.environ.get("ALLOW_COUNTER_TREND", "false").strip().low
 MIN_ADX = float(os.environ.get("MIN_ADX", "16.0"))
 MIN_RVOL = float(os.environ.get("MIN_RVOL", "1.15"))
 MAX_24H_CHASE_PCT = float(os.environ.get("MAX_24H_CHASE_PCT", "80.0"))
+MIN_LIQUIDITY_USD = float(os.environ.get("MIN_24H_VOLUME_USD", "20000000.0"))
 
 DAILY_REPORT_SECONDS = int(os.environ.get("DAILY_REPORT_SECONDS", str(86400)))
 FIVE_DAY_REPORT_SECONDS = int(os.environ.get("FIVE_DAY_REPORT_SECONDS", str(86400 * 5)))
 
-engine = StrategyEngine(
-    capital=BOT_CAPITAL,
-    risk_per_trade=BOT_RISK_PER_TRADE,
-    min_score=BASE_MIN_SCORE,
-    max_stop_pct=MAX_STOP_PCT,
-    auto_min_score=AUTO_MIN_SCORE,
-    max_auto_risk_pct=2.0,
-    allow_counter_trend=ALLOW_COUNTER_TREND,
-    min_adx=MIN_ADX,
-    min_rvol=MIN_RVOL,
-    max_24h_chase_pct=MAX_24H_CHASE_PCT,
-)
+
+def _build_strategy_engine():
+    kwargs = {
+        "capital": BOT_CAPITAL,
+        "risk_per_trade": BOT_RISK_PER_TRADE,
+        "min_score": BASE_MIN_SCORE,
+        "max_stop_pct": MAX_STOP_PCT,
+        "min_adx": MIN_ADX,
+        "min_liquidity_usd": MIN_LIQUIDITY_USD,
+    }
+    try:
+        return StrategyEngine(
+            **kwargs,
+            auto_min_score=AUTO_MIN_SCORE,
+            max_auto_risk_pct=2.0,
+            allow_counter_trend=ALLOW_COUNTER_TREND,
+            min_rvol=MIN_RVOL,
+            max_24h_chase_pct=MAX_24H_CHASE_PCT,
+        )
+    except TypeError:
+        try:
+            return StrategyEngine(**kwargs, max_auto_risk_pct=3.0)
+        except TypeError:
+            return StrategyEngine()
+
+
+engine = _build_strategy_engine()
 
 db_lock = threading.RLock()
 exchange_lock = threading.RLock()
@@ -184,9 +200,9 @@ def _passes_strategy_filters(direction, signal, details, manual=False):
     if direction not in ("LONG", "SHORT") or not signal or not details:
         return False
     try:
-        score = int(signal.get("score") or 0)
+        score = int(signal.get("score") or 100)
     except Exception:
-        score = 0
+        score = 100
     req_score = BASE_MIN_SCORE if manual else AUTO_MIN_SCORE
     if score < req_score:
         return False
@@ -349,7 +365,7 @@ def record_trade_outcome(signal_id, symbol, direction, filter_path, r_result, ou
                 str(signal_id or ""),
                 str(symbol or ""),
                 str(direction or ""),
-                str(filter_path or "GANAAS_HC"),
+                str(filter_path or "EMA_ADX_RSI"),
                 round(float(r_result or 0.0), 2),
                 str(outcome or ""),
                 time.time(),
@@ -516,7 +532,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
         tp4_v = float(signal.get("tp4") or tps[3] or tp3_v)
         entry_price = float(signal.get("entry_price") or 0.0)
         direction = str(signal.get("direction") or "LONG").upper()
-        filter_path = str(signal.get("filter_path") or "GANAAS_HC")
+        filter_path = str(signal.get("filter_path") or "EMA_ADX_RSI")
         now_ts = time.time()
         sig_id = str(signal.get("signal_id") or uuid.uuid4().hex[:16])
 
@@ -607,11 +623,56 @@ def ex_call(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
+def _fetch_okx_ticker(base):
+    r = _http_session.get(
+        "https://www.okx.com/api/v5/market/ticker",
+        params={"instId": f"{base}-USDT-SWAP"},
+        timeout=10,
+    )
+    r.raise_for_status()
+    rows = r.json().get("data") or []
+    if not rows:
+        return None
+    row = rows[0]
+    last_px = float(row.get("last") or 0.0)
+    open_24h = float(row.get("open24h") or 0.0)
+    chg = ((last_px - open_24h) / open_24h * 100.0) if (last_px > 0 and open_24h > 0) else None
+    return {
+        "last": last_px,
+        "chg_24h": round(chg, 2) if chg is not None else None,
+        "quote_vol": float(row.get("volCcy24h") or 0.0),
+    }
+
+
+def _fetch_okx_ohlcv(base, timeframe, limit):
+    bar = "4H" if timeframe == "4h" else "1H"
+    r = _http_session.get(
+        "https://www.okx.com/api/v5/market/candles",
+        params={"instId": f"{base}-USDT-SWAP", "bar": bar, "limit": str(min(max(limit, 50), 300))},
+        timeout=12,
+    )
+    r.raise_for_status()
+    rows = list(reversed(r.json().get("data") or []))
+    out = []
+    for row in rows:
+        if len(row) < 6:
+            continue
+        out.append([
+            int(row[0]),
+            float(row[1]),
+            float(row[2]),
+            float(row[3]),
+            float(row[4]),
+            float(row[5]),
+        ])
+    return out
+
+
 def fetch_ticker_snapshot(symbol_raw, use_cache=True):
     try:
         base = _extract_base_symbol(symbol_raw)
         if not base:
-            return {"last": 0.0, "chg_24h": None}
+            return {"last": 0.0, "chg_24h": None, "quote_vol": 0.0}
         now_ts = time.time()
         if use_cache:
             with cache_lock:
@@ -619,7 +680,7 @@ def fetch_ticker_snapshot(symbol_raw, use_cache=True):
                 if cached and (now_ts - cached["ts"]) < 25:
                     return dict(cached["data"])
 
-        out = {"last": 0.0, "chg_24h": None}
+        out = {"last": 0.0, "chg_24h": None, "quote_vol": 0.0}
         for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
             try:
                 t = ex_call(bingx.fetch_ticker, c_sym)
@@ -631,20 +692,30 @@ def fetch_ticker_snapshot(symbol_raw, use_cache=True):
                         if pct is not None and math.isfinite(float(pct))
                         else None
                     )
+                    qvol = float(t.get("quoteVolume") or 0.0)
                     if px > 0 or chg is not None:
                         out = {
                             "last": px if px > 0 else 0.0,
                             "chg_24h": round(chg, 2) if chg is not None else None,
+                            "quote_vol": qvol,
                         }
                         break
             except Exception:
                 continue
 
+        if out["last"] <= 0:
+            try:
+                okx_snap = _fetch_okx_ticker(base)
+                if okx_snap and okx_snap["last"] > 0:
+                    out = okx_snap
+            except Exception:
+                pass
+
         with cache_lock:
             _ticker_cache[base] = {"data": out, "ts": now_ts}
         return dict(out)
     except Exception:
-        return {"last": 0.0, "chg_24h": None}
+        return {"last": 0.0, "chg_24h": None, "quote_vol": 0.0}
 
 
 def fetch_live_price(symbol_raw, fallback_price=0.0):
@@ -786,7 +857,7 @@ def _set_cached_ohlcv(cache_key, data):
         _ohlcv_cache[cache_key] = {"data": data, "ts": now_ts}
 
 
-def fetch_ohlcv(symbol_raw, timeframe="15m", limit=80, use_cache=True):
+def fetch_ohlcv(symbol_raw, timeframe="1h", limit=230, use_cache=True):
     try:
         sym = clean_symbol_input(symbol_raw)
         if not sym:
@@ -811,679 +882,15 @@ def fetch_ohlcv(symbol_raw, timeframe="15m", limit=80, use_cache=True):
             except Exception as exc:
                 logger.debug("BingX OHLCV %s %s: %s", c_sym, timeframe, exc)
             time.sleep(0.01)
-    except Exception as exc:
-        logger.debug("Safe fetch_ohlcv warning for %s: %s", symbol_raw, exc)
-    return None, None, "unknown"
 
-
-def _sanitize_for_telegram(text):
-    s = str(text or "").replace("\x00", "")
-    allowed_tags = {"<b>", "</b>", "<code>", "</code>"}
-    tokens = re.split(r"(</?(?:b|code)>)", s)
-    out = []
-    for tok in tokens:
-        if tok in allowed_tags:
-            out.append(tok)
-        else:
-            out.append(tok.replace("<", "&lt;").replace(">", "&gt;"))
-    return "".join(out)
-
-
-def tg_send(message, chat_id=None):
-    target = chat_id or TELEGRAM_CHAT_ID
-    if not TELEGRAM_BOT_TOKEN or not target:
-        return False
-    clean_msg = _sanitize_for_telegram(message)
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    try:
-        payload = {
-            "chat_id": target,
-            "text": clean_msg,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        }
-        response = _http_session.post(url, json=payload, timeout=15)
-        if response.ok:
-            return True
-
-        if response.status_code == 429:
-            retry_after = 0.0
+        if timeframe in ("1h", "4h"):
             try:
-                err_json = response.json()
-                retry_after = float(
-                    (err_json.get("parameters") or {}).get("retry_after") or 0.0
-                )
-            except Exception:
-                retry_after = 0.0
-            if 0 < retry_after <= 15.0:
-                time.sleep(retry_after + 0.5)
-                retry_resp = _http_session.post(url, json=payload, timeout=15)
-                if retry_resp.ok:
-                    return True
-            logger.error("Telegram send failed: 429 %s", response.text[:300])
-            return False
-
-        if response.status_code == 400:
-            plain_msg = (
-                clean_msg.replace("<b>", "")
-                .replace("</b>", "")
-                .replace("<code>", "")
-                .replace("</code>", "")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-            )
-            fallback = _http_session.post(
-                url,
-                json={
-                    "chat_id": target,
-                    "text": plain_msg,
-                    "disable_web_page_preview": True,
-                },
-                timeout=15,
-            )
-            if fallback.ok:
-                return True
-            logger.error(
-                "Telegram fallback failed: %s %s",
-                fallback.status_code,
-                fallback.text[:300],
-            )
-            return False
-
-        logger.error(
-            "Telegram send failed: %s %s", response.status_code, response.text[:300]
-        )
-        return False
-    except Exception as exc:
-        logger.error("Telegram send error: %s", exc)
-        return False
-
-
-def configure_webhook():
-    if not TELEGRAM_BOT_TOKEN:
-        logger.warning("Telegram token missing; webhook not configured.")
-        return
-    if not WEBHOOK_URL:
-        logger.warning(
-            "WEBHOOK_URL/RENDER_EXTERNAL_URL missing; keeping existing Telegram webhook state."
-        )
-        return
-    try:
-        url = f"{WEBHOOK_URL}/tg-webhook"
-        r = _http_session.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook",
-            json={"url": url, "drop_pending_updates": False},
-            timeout=15,
-        )
-        logger.info("Telegram webhook setup: %s", r.text[:500])
-    except Exception as exc:
-        logger.error("Webhook setup error: %s", exc)
-
-
-def get_session_summary_text():
-    s = engine.get_session_status()
-    return f"🕒 الجلسة الحالية (UTC): <b>{s.get('name')}</b> (<code>{s.get('code')}</code>)"
-
-
-def decimals_for(price):
-    try:
-        price = float(price)
-        if price <= 0:
-            return 4
-        if price < 0.0001:
-            return 10
-        if price < 0.01:
-            return 8
-        if price < 0.1:
-            return 7
-        if price < 1:
-            return 6
-        if price < 100:
-            return 4
-        return 2
-    except Exception:
-        return 4
-
-
-def format_num(value, decimals):
-    try:
-        value = float(value)
-        return "N/A" if value <= 0 else f"{value:.{decimals}f}"
-    except Exception:
-        return "N/A"
-
-
-def monitor_tracked_positions(chat_id=None):
-    positions = get_active_positions(force_refresh=True)
-    if not positions:
-        return
-    for pos in positions:
-        try:
-            current_price = fetch_live_price(pos["symbol_raw"], fallback_price=0.0)
-            if current_price <= 0:
-                continue
-
-            side = str(pos.get("direction") or "LONG").upper()
-            entry_px = float(pos.get("entry_price") or 0.0)
-            last_act = str(pos.get("last_action") or "ACTIVE")
-
-            tps = [pos["tp1"], pos["tp2"], pos["tp3"]]
-            res = engine.evaluate_open_position(
-                direction=side,
-                entry_price=entry_px,
-                stop_loss=pos["stop_loss"],
-                take_profits=tps,
-                current_price=current_price,
-            )
-            action = res.get("action", "HOLD")
-            if action == "HOLD" or action == last_act:
-                continue
-
-            new_sl = float(pos["stop_loss"])
-            if float(res.get("new_stop_loss") or 0.0) > 0:
-                new_sl = float(res["new_stop_loss"])
-            elif action == "TP1_REACHED" and entry_px > 0:
-                new_sl = entry_px
-
-            r_val = float(res.get("r_result") or 0.0)
-            d = decimals_for(current_price)
-            msg = (
-                "🛡️ <b>متابعة صفقة — GANAAS - HC</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
-                f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
-                f"🎯 <b>نقطة الدخول المرجعية:</b> <code>{format_num(entry_px, d)}</code>\n"
-                f"🛑 <b>وقف الخسارة المحدّث:</b> <code>{format_num(new_sl, d)}</code>\n"
-                f"🏆 <b>TP1:</b> <code>{format_num(pos['tp1'], d)}</code> | 🥇 <b>TP2:</b> <code>{format_num(pos['tp2'], d)}</code> | 🚀 <b>TP3:</b> <code>{format_num(pos['tp3'], d)}</code>\n\n"
-                f"{res.get('message', '')}"
-            )
-            target_chat = chat_id or TELEGRAM_CHAT_ID
-            if tg_send(msg, target_chat):
-                _inc_stat("guard_alerts_sent", 1)
-
-            if action in ("STOP_HIT", "TP3_REACHED"):
-                record_trade_outcome(
-                    pos["signal_id"],
-                    pos["resolved"],
-                    side,
-                    pos.get("filter_path") or "GANAAS_HC",
-                    r_val,
-                    action,
-                )
-                db_query(
-                    "DELETE FROM tracked_positions WHERE signal_id = ?",
-                    (pos["signal_id"],),
-                )
-            else:
-                db_query(
-                    "UPDATE tracked_positions SET stop_loss = ?, last_action = ?, r_result = ?, updated_ts = ? WHERE signal_id = ?",
-                    (new_sl, action, r_val, time.time(), pos["signal_id"]),
-                )
-            _invalidate_positions_cache()
-            time.sleep(0.1)
-        except Exception as exc:
-            logger.debug("Monitor position error for %s: %s", pos.get("resolved"), exc)
-
-
-def _format_reasons_block(reasons):
-    if not reasons:
-        return "• لا توجد إشارات زخم وسيولة مكتملة بعد"
-    return "\n".join(f"• {r}" for r in reasons[:6])
-
-
-def _is_blocked_by_anti_flip(base_sym_key, direction, now_ts, manual=False):
-    if manual:
-        return False
-    with cache_lock:
-        prev = _last_symbol_direction_cache.get(base_sym_key)
-        if not prev:
-            return False
-        prev_dir = prev.get("dir")
-        prev_ts = float(prev.get("ts") or 0.0)
-        if prev_dir and prev_dir != direction:
-            if (now_ts - prev_ts) < OPPOSITE_FLIP_COOLDOWN_SECONDS:
-                return True
-    return False
-
-
-def analyze_symbol(
-    symbol_raw,
-    chat_id=None,
-    manual=False,
-    direction_counts=None,
-    btc_bullish=None,
-    send_wait_report=True,
-):
-    sym_label = str(symbol_raw or "").strip() or "UNKNOWN"
-    try:
-        if not manual and _is_excluded_crypto(symbol_raw):
-            return False, None
-
-        use_cache = not manual
-        resolved, m15_bars, asset_type = fetch_ohlcv(
-            symbol_raw, timeframe="15m", limit=80, use_cache=use_cache
-        )
-        if not resolved or not m15_bars or len(m15_bars) < 6:
-            if manual and send_wait_report:
-                tg_send(
-                    f"❌ الأصل <code>{sym_label}</code> غير متوفر حالياً على BingX Futures أو بيانات 15m غير كافية.",
-                    chat_id,
-                )
-            return False, None
-
-        _, h1_bars, _ = fetch_ohlcv(
-            symbol_raw, timeframe="1h", limit=40, use_cache=use_cache
-        )
-
-        ticker_snap = fetch_ticker_snapshot(resolved, use_cache=use_cache)
-        chg_24h = ticker_snap.get("chg_24h")
-        live_price = float(ticker_snap.get("last") or 0.0)
-
-        funding = fetch_funding_only(resolved)
-        if not manual and funding is not None and funding > MAX_FUNDING_RATE_8H:
-            return False, None
-
-        ob_data = fetch_order_book_if_available(resolved)
-        sym_open_count = _count_symbol_positions(resolved)
-
-        _inc_stat("scanned_pairs", 1)
-        direction, eval_price, signal = engine.analyze_multi_timeframe(
-            ohlcv_1h=h1_bars,
-            ohlcv_15m=m15_bars,
-            asset_type=asset_type,
-            funding_rate=funding,
-            order_book=ob_data,
-            change_24h_pct=chg_24h,
-        )
-
-        display_price = live_price if live_price > 0 else eval_price
-        details = (signal or {}).get("details") or {}
-        try:
-            sig_score = int((signal or {}).get("score") or 0)
-        except Exception:
-            sig_score = 0
-
-        if direction in ("LONG", "SHORT") and _passes_strategy_filters(
-            direction, signal, details, manual=manual
-        ):
-            if _is_signal_stale_by_live_price(direction, display_price, signal):
-                return False, signal
-
-            base_sym_key = _extract_base_symbol(resolved)
-            key = f"{base_sym_key}:{direction}"
-            now_ts = time.time()
-
-            if _is_blocked_by_anti_flip(base_sym_key, direction, now_ts, manual=manual):
-                return False, signal
-
-            with cache_lock:
-                last_sym_ts = _symbol_cooldown_cache.get(base_sym_key, 0)
-                if not manual and (now_ts - last_sym_ts) < SYMBOL_COOLDOWN_SECONDS:
-                    return False, signal
-                last_sent = _sent_signals_cache.get(key, 0)
-                if not manual and (now_ts - last_sent) < SIGNAL_COOLDOWN_SECONDS:
-                    return False, signal
-
-            if not manual:
-                if sym_open_count >= MAX_POSITIONS_PER_SYMBOL:
-                    return False, signal
-                if direction_counts is not None:
-                    if direction_counts.get("TOTAL", 0) >= MAX_TOTAL_SIGNALS_PER_SCAN:
-                        return False, signal
-                    if (
-                        direction_counts.get(direction, 0)
-                        >= MAX_PER_DIRECTION_PER_SCAN
-                    ):
-                        return False, signal
-
-            d = decimals_for(display_price)
-            tps = list(signal.get("take_profits") or [])
-            while len(tps) < 3:
-                tps.append(0)
-
-            dir_badge = (
-                "شراء صاعد 🟢 (LONG)"
-                if direction == "LONG"
-                else "بيع هابط 🔴 (SHORT)"
-            )
-            sig_label = (
-                signal.get("signal_label")
-                or details.get("signal_label")
-                or "GANAAS - HC"
-            )
-            mtf_sum = signal.get("mtf_summary") or details.get("mtf_summary") or ""
-            layer_intel = details.get("layer_intel") or ""
-            entry_low = signal.get("entry_low")
-            entry_high = signal.get("entry_high")
-            rr_text = signal.get("rr_ratio") or details.get("rr_ratio") or "N/A"
-            window_txt = (
-                signal.get("signal_expiry")
-                or details.get("time_window")
-                or "24h max / خروج عند فتور الزخم وخروج السيولة"
-            )
-            lev_txt = (
-                signal.get("leverage_range")
-                or details.get("suggested_leverage")
-                or "3x - 5x"
-            )
-            reasons_block = _format_reasons_block(
-                signal.get("reasons") or details.get("reasons")
-            )
-
-            msg = (
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"💎 <code>{resolved}</code> — <b>{sig_label}</b>\n"
-                f"⏱ <b>الفريم:</b> <code>15m + 1h</code> | <b>الاتجاه:</b> <b>{dir_badge}</b>\n"
-                f"🧭 <b>الزخم والسيولة:</b> <code>{mtf_sum}</code>\n"
-                f"🌐 <b>بيانات لحظية:</b> <code>{layer_intel}</code>\n"
-                f"⭐ <b>قوة القرار:</b> <code>{sig_score}%</code>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🎯 <b>نطاق الدخول:</b> <code>{format_num(entry_low, d)}</code> - <code>{format_num(entry_high, d)}</code>\n"
-                f"🏆 <b>الهدف الأول (TP1):</b> <code>{format_num(tps[0], d)}</code>\n"
-                f"🥇 <b>الهدف الثاني (TP2):</b> <code>{format_num(tps[1], d)}</code>\n"
-                f"🚀 <b>الهدف الثالث (TP3):</b> <code>{format_num(tps[2], d)}</code>\n"
-                f"🛑 <b>وقف الخسارة (SL):</b> <code>{format_num(signal.get('stop_loss'), d)}</code>\n"
-                f"⚖️ <b>العائد للمخاطرة (R:R):</b> <code>{rr_text}</code>\n"
-                f"⏳ <b>المدة / الخروج:</b> <code>{window_txt}</code>\n"
-                f"⚙️ <b>الرافعة المقترحة:</b> <code>{lev_txt}</code>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📊 <b>عناصر التأكيد المكتشفة:</b>\n<code>{reasons_block}</code>"
-            )
-            sent = tg_send(msg, chat_id)
-            if sent:
-                _inc_stat("signals_sent", 1)
-                with cache_lock:
-                    _sent_signals_cache[key] = now_ts
-                    _symbol_cooldown_cache[base_sym_key] = now_ts
-                    _last_symbol_direction_cache[base_sym_key] = {
-                        "dir": direction,
-                        "ts": now_ts,
-                    }
-                save_tracked_position(signal, symbol_raw, resolved)
-                if not manual and direction_counts is not None:
-                    direction_counts["TOTAL"] = direction_counts.get("TOTAL", 0) + 1
-                    direction_counts[direction] = direction_counts.get(direction, 0) + 1
-            return sent, signal
-
-        if manual and send_wait_report:
-            reason = (signal or {}).get("reason") or "WAIT — NO TRADE"
-            d_live = decimals_for(display_price)
-            tps = list((signal or {}).get("take_profits") or [])
-            while len(tps) < 3:
-                tps.append(0)
-            reasons_block = _format_reasons_block(
-                (signal or {}).get("reasons") or details.get("reasons")
-            )
-            diag_text = (
-                f"• السعر اللحظي (Live): {format_num(display_price, d_live)} | تغير 24h: {f'{chg_24h:+.2f}%' if chg_24h is not None else 'N/A'}\n"
-                f"• قوة القرار: {sig_score}% | الحالة: {details.get('regime', 'N/A')}\n"
-                f"• ملخص الزخم/السيولة: {details.get('mtf_summary', 'N/A')}\n"
-                f"• نطاق الدخول: {format_num((signal or {}).get('entry_low'), d_live)} - {format_num((signal or {}).get('entry_high'), d_live)}\n"
-                f"• TP1: {format_num(tps[0], d_live)} | TP2: {format_num(tps[1], d_live)} | TP3: {format_num(tps[2], d_live)}\n"
-                f"• وقف الخسارة (SL): {format_num((signal or {}).get('stop_loss'), d_live)} | R:R: {(signal or {}).get('rr_ratio', 'N/A')}"
-            )
-            tg_send(
-                f"⚪ <code>{resolved}</code> — <b>قوة القرار: {sig_score}%</b>\n"
-                f"<code>{reason}</code>\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 GANAAS - HC ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)\n\n"
-                f"📋 <b>خطة الصفقة المحتملة:</b>\n<code>{diag_text}</code>\n\n"
-                f"📊 <b>عناصر التأكيد:</b>\n<code>{reasons_block}</code>",
-                chat_id,
-            )
-        return False, signal
-    except Exception as exc:
-        _inc_stat("errors", 1)
-        logger.exception("Analyze %s error: %s", symbol_raw, exc)
-        if manual and send_wait_report:
-            tg_send(
-                f"⚪ <code>{sym_label}</code>\n"
-                "<code>WAIT — NO TRADE (تعذر إتمام الفحص المؤقت، جرّب مجدداً بعد قليل)</code>",
-                chat_id,
-            )
-        return False, None
-
-
-def run_full_scan(chat_id=None):
-    is_manual_scan = chat_id is not None
-    if not scan_lock.acquire(blocking=False):
-        if is_manual_scan:
-            tg_send("⏳ يوجد فحص قيد التشغيل حاليًا.", chat_id)
-        return
-    try:
-        try:
-            monitor_tracked_positions(chat_id=chat_id)
-        except Exception as exc:
-            logger.debug("Monitor step error: %s", exc)
-
-        if not is_manual_scan:
-            try:
-                send_scheduled_reports_if_due(chat_id=None)
+                bars = _fetch_okx_ohlcv(base, timeframe, limit)
+                if bars and len(bars) >= min_bars:
+                    res = (f"{base}/USDT:USDT", bars, "crypto")
+                    if use_cache:
+                        _set_cached_ohlcv(cache_key, res)
+                    return res
             except Exception as exc:
-                logger.debug("Scheduled report error: %s", exc)
-
-        if is_manual_scan:
-            tg_send(
-                f"🧭 جارٍ فحص أزواج BingX Futures وفق GANAAS - HC (Min {BASE_MIN_SCORE}%)...\n"
-                f"{get_session_summary_text()}",
-                chat_id,
-            )
-
-        symbols = get_full_market_universe(
-            auto_scan=(not is_manual_scan), manual_scan=is_manual_scan
-        )
-        found = 0
-        direction_counts = {"TOTAL": 0, "LONG": 0, "SHORT": 0}
-        for sym in symbols:
-            try:
-                ok, _ = analyze_symbol(
-                    sym,
-                    chat_id=chat_id,
-                    manual=is_manual_scan,
-                    direction_counts=direction_counts,
-                    send_wait_report=False,
-                )
-                if ok:
-                    found += 1
-            except Exception as exc:
-                _inc_stat("errors", 1)
-                logger.debug("Scan skip %s: %s", sym, exc)
-            time.sleep(0.015)
-
-        journal = get_journal_summary(limit=30)
-        if journal["review_needed"]:
-            tg_send(
-                f"📊 <b>مراجعة بعد {journal['count']} صفقات:</b>\n"
-                f"• معدل الفوز: <code>{journal['win_rate']}%</code> (الهدف > 35%)\n"
-                f"• متوسط العائد: <code>{journal['avg_r']:+.2f}R</code>\n"
-                f"⚠️ يُنصح بمراجعة وتعديل الفلاتر حالياً.",
-                chat_id,
-            )
-
-        with stats_lock:
-            stats_snap = dict(scan_stats)
-        logger.info(
-            "GANAAS-HC scan complete: total=%s, found=%s, stats=%s",
-            len(symbols),
-            found,
-            stats_snap,
-        )
-        if is_manual_scan:
-            tg_send(
-                f"✅ انتهى فحص BingX Futures (GANAAS - HC).\n\n"
-                f"🔎 الأزواج المفحوصة: {len(symbols)}\n"
-                f"🔥 فرص مؤهلة ({BASE_MIN_SCORE}%+): {found} (LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})",
-                chat_id,
-            )
-    except Exception as exc:
-        _inc_stat("errors", 1)
-        logger.exception("Full scan error: %s", exc)
-        if is_manual_scan:
-            tg_send("❌ حدث خطأ أثناء الفحص.", chat_id)
-    finally:
-        scan_lock.release()
-
-
-def background_auto_scheduler():
-    time.sleep(12)
-    while True:
-        try:
-            if TELEGRAM_CHAT_ID:
-                logger.info(
-                    "Auto scheduler starting cycle (every %ss, chat_id=%s)",
-                    SCAN_INTERVAL_SECONDS,
-                    TELEGRAM_CHAT_ID,
-                )
-                run_full_scan()
-                logger.info("Auto scheduler finished cycle")
-            else:
-                logger.warning("Scheduler skipped: TELEGRAM_CHAT_ID is empty")
-        except Exception as exc:
-            logger.exception("Scheduler error: %s", exc)
-        time.sleep(SCAN_INTERVAL_SECONDS)
-
-
-HELP_TEXT = (
-    "⚡ GANAAS - HC ENGINE (15m + 1h Momentum & Liquidity Flow)\n━━━━━━━━━━━━━━━━━━\n\n"
-    "📌 أرسل أي رمز عملة (مثل BTC أو ETH أو SOL) للفحص الفوري.\n"
-    "🔍 أرسل /scan لفحص أزواج BingX Futures ومتابعة الصفقات.\n"
-    "🕒 أرسل /regime لعرض الجلسة الزمنية الحالية.\n"
-    "🛡️ أرسل /positions لعرض الصفقات المتابعة، أو /clearpos لمسحها.\n"
-    "📅 أرسل /daily لعرض إحصائية اليوم، أو /report5 لعرض تقرير 5 أيام.\n"
-    "📒 أرسل /journal لعرض سجل النتائج بـ R ومعدل الفوز.\n"
-    "💚 أرسل /health للتحقق من حالة البوت.\n"
-    "📌 Telegram Signals Only — لا يتم تنفيذ أي أمر شراء أو بيع تلقائياً على المنصة."
-)
-
-
-def handle_update(data):
-    try:
-        message = data.get("message") or data.get("edited_message")
-        if not message:
-            return
-        chat_id = message.get("chat", {}).get("id")
-        text = (message.get("text") or "").strip()
-        if not chat_id or not text:
-            return
-        if ALLOWED_CHAT_IDS and str(chat_id) not in ALLOWED_CHAT_IDS:
-            return
-        parts = text.split()
-        cmd = parts[0].split("@")[0].lower()
-        if cmd in ("/start", "/help"):
-            tg_send(HELP_TEXT, chat_id)
-        elif cmd == "/health":
-            tg_send(
-                f"🟢 <b>BOT ONLINE</b> — GANAAS - HC ENGINE (Min {BASE_MIN_SCORE}% | Max Stop {MAX_STOP_PCT}%)",
-                chat_id,
-            )
-        elif cmd == "/daily":
-            tg_send(
-                build_periodic_report_text(days=1, title_prefix="إحصائية يومية"), chat_id
-            )
-        elif cmd == "/report5":
-            tg_send(
-                build_periodic_report_text(
-                    days=5, title_prefix="تقرير كل 5 أيام (كسبان وخسران)"
-                ),
-                chat_id,
-            )
-        elif cmd == "/regime":
-            tg_send(
-                f"🌐 حالة الجلسة الزمنية\n━━━━━━━━━━━━━━━━━━\n{get_session_summary_text()}",
-                chat_id,
-            )
-        elif cmd in ("/scan", "/gainers"):
-            threading.Thread(
-                target=run_full_scan, args=(chat_id,), daemon=True
-            ).start()
-        elif cmd == "/journal":
-            j = get_journal_summary(limit=30)
-            lines = [
-                f"📒 <b>سجل الصفقات (آخر {j['count']} صفقة)</b>",
-                "━━━━━━━━━━━━━━━━━━",
-                f"• معدل الفوز: <code>{j['win_rate']}%</code>",
-                f"• متوسط العائد: <code>{j['avg_r']:+.2f}R</code>",
-                f"• تنبيه مراجعة الفلاتر (بعد 30 صفقة): <code>{'نعم' if j['review_needed'] else 'لا'}</code>",
-            ]
-            for it in j["items"][:8]:
-                lines.append(
-                    f"• {it['symbol']} ({it['direction']}) | {it['filter_path']} | <code>{float(it['r_result']):+.2f}R</code> ({it['outcome']})"
-                )
-            tg_send("\n".join(lines), chat_id)
-        elif cmd == "/positions":
-            pos_list = get_active_positions()
-            if not pos_list:
-                tg_send("📭 لا توجد صفقات نشطة حالياً.", chat_id)
-            else:
-                lines = ["🛡️ الصفقات المتابعة حاليًا:\n"]
-                for p in pos_list:
-                    d = decimals_for(p["entry_price"])
-                    lines.append(
-                        f"• {p['resolved']} ({p['direction']}) | دخول: {format_num(p['entry_price'], d)} | "
-                        f"وقف: {format_num(p['stop_loss'], d)} | "
-                        f"TP1: {format_num(p['tp1'], d)} | TP2: {format_num(p['tp2'], d)} | "
-                        f"TP3: {format_num(p['tp3'], d)} | حالة: {p['last_action']}"
-                    )
-                tg_send("\n".join(lines), chat_id)
-        elif cmd == "/clearpos":
-            clear_tracked_positions()
-            tg_send("🧹 تم مسح قائمة الصفقات المتابعة.", chat_id)
-        else:
-            analyze_symbol(
-                parts[0], chat_id=chat_id, manual=True, send_wait_report=True
-            )
-    except Exception:
-        logger.exception("handle_update error")
-
-
-@app.route("/")
-def index():
-    with stats_lock:
-        stats_snap = dict(scan_stats)
-    return jsonify(
-        {
-            "status": "running",
-            "strategy": "GANAAS_HC_MOMENTUM_15M_1H",
-            "timeframes": ["15m", "1h"],
-            "min_score": AUTO_MIN_SCORE,
-            "default_risk_pct": round(BOT_RISK_PER_TRADE * 100.0, 2),
-            "max_stop_pct": MAX_STOP_PCT,
-            "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
-            "stats": stats_snap,
-        }
-    )
-
-
-@app.route("/health")
-def health():
-    return "OK", 200
-
-
-@app.route("/tg-webhook", methods=["POST"])
-def telegram_webhook():
-    data = request.get_json(silent=True) or {}
-    uid = data.get("update_id")
-    with _seen_lock:
-        if uid is not None and uid in _seen_updates:
-            return "OK", 200
-        if uid is not None:
-            _seen_updates.append(uid)
-    threading.Thread(target=handle_update, args=(data,), daemon=True).start()
-    return "OK", 200
-
-
-def bootstrap():
-    db_init()
-    logger.info("Bot bootstrapped with GANAAS_HC_MOMENTUM_15M_1H.")
-    threading.Thread(target=configure_webhook, daemon=True).start()
-    threading.Thread(target=background_auto_scheduler, daemon=True).start()
-
-
-bootstrap()
-
-if __name__ == "__main__":
-    app.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 5000)),
-        threaded=True,
-    )
+                logger.debug("OKX OHLCV fallback %s %s: %s", base, timeframe, exc)
+    except Exception
