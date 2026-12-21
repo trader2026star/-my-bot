@@ -636,7 +636,11 @@ def _fetch_okx_ticker(base):
     row = rows[0]
     last_px = float(row.get("last") or 0.0)
     open_24h = float(row.get("open24h") or 0.0)
-    chg = ((last_px - open_24h) / open_24h * 100.0) if (last_px > 0 and open_24h > 0) else None
+    chg = (
+        ((last_px - open_24h) / open_24h * 100.0)
+        if (last_px > 0 and open_24h > 0)
+        else None
+    )
     return {
         "last": last_px,
         "chg_24h": round(chg, 2) if chg is not None else None,
@@ -893,4 +897,87 @@ def fetch_ohlcv(symbol_raw, timeframe="1h", limit=230, use_cache=True):
                     return res
             except Exception as exc:
                 logger.debug("OKX OHLCV fallback %s %s: %s", base, timeframe, exc)
+    except Exception as exc:
+        logger.debug("Safe fetch_ohlcv warning for %s: %s", symbol_raw, exc)
+    return None, None, "unknown"
+
+
+def _sanitize_for_telegram(text):
+    s = str(text or "").replace("\x00", "")
+    allowed_tags = {"<b>", "</b>", "<code>", "</code>"}
+    tokens = re.split(r"(</?(?:b|code)>)", s)
+    out = []
+    for tok in tokens:
+        if tok in allowed_tags:
+            out.append(tok)
+        else:
+            out.append(tok.replace("<", "&lt;").replace(">", "&gt;"))
+    return "".join(out)
+
+
+def tg_send(message, chat_id=None):
+    target = chat_id or TELEGRAM_CHAT_ID
+    if not TELEGRAM_BOT_TOKEN or not target:
+        return False
+    clean_msg = _sanitize_for_telegram(message)
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        payload = {
+            "chat_id": target,
+            "text": clean_msg,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        response = _http_session.post(url, json=payload, timeout=15)
+        if response.ok:
+            return True
+
+        if response.status_code == 429:
+            retry_after = 0.0
+            try:
+                err_json = response.json()
+                retry_after = float(
+                    (err_json.get("parameters") or {}).get("retry_after") or 0.0
+                )
+            except Exception:
+                retry_after = 0.0
+            if 0 < retry_after <= 15.0:
+                time.sleep(retry_after + 0.5)
+                retry_resp = _http_session.post(url, json=payload, timeout=15)
+                if retry_resp.ok:
+                    return True
+            logger.error("Telegram send failed: 429 %s", response.text[:300])
+            return False
+
+        if response.status_code == 400:
+            plain_msg = (
+                clean_msg.replace("<b>", "")
+                .replace("</b>", "")
+                .replace("<code>", "")
+                .replace("</code>", "")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+            )
+            fallback = _http_session.post(
+                url,
+                json={
+                    "chat_id": target,
+                    "text": plain_msg,
+                    "disable_web_page_preview": True,
+                },
+                timeout=15,
+            )
+            if fallback.ok:
+                return True
+            logger.error(
+                "Telegram fallback failed: %s %s",
+                fallback.status_code,
+                fallback.text[:300],
+            )
+            return False
+
+        logger.error(
+            "Telegram send failed: %s %s", response.status_code, response.text[:300]
+        )
+        return False
     except Exception
