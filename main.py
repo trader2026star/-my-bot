@@ -1,4 +1,3 @@
-import asyncio
 import datetime
 import json
 import logging
@@ -99,7 +98,18 @@ def send_telegram(text: str, chat_id: Optional[str] = None) -> None:
         logger.error("Telegram send error: %s", e)
 
 
-# ====== قالب رسالة الإشارة (مطابق للطلب) ======
+def clear_webhook_if_any() -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteWebhook"
+    try:
+        r = requests.post(url, json={"drop_pending_updates": True}, timeout=15)
+        logger.info("deleteWebhook response: %s", r.text)
+    except Exception as e:
+        logger.warning("deleteWebhook failed: %s", e)
+
+
+# ====== قالب رسالة الإشارة ======
 def format_signal_message(symbol: str, payload: Dict[str, Any]) -> str:
     direction = payload.get("direction", "WAIT")
     dir_ar = "شراء LONG" if direction == "LONG" else "بيع SHORT"
@@ -157,7 +167,6 @@ def check_and_send_10_trade_alert(data: Dict[str, Any]) -> None:
     total = len(closed)
     last_alert = int(data.get("last_alert_count", 0))
 
-    # إرسال تنبيه تلقائي عند كل مضاعفات الـ 10 صفقات
     if total >= 10 and (total // 10) > (last_alert // 10):
         batch = closed[-10:]
         report = build_summary_report(
@@ -200,7 +209,6 @@ def monitor_open_positions() -> None:
             tp2 = float(trade["tp2"])
             tp1_hit = bool(trade.get("tp1_hit", False))
 
-            # 1. فحص الوصول لـ TP1 وتأمين Break-Even
             if not tp1_hit:
                 if (is_long and px >= tp1) or ((not is_long) and px <= tp1):
                     trade["tp1_hit"] = True
@@ -212,7 +220,6 @@ def monitor_open_positions() -> None:
                         f"🎯 <b>TP1 تحقق — تأمين الصفقة Break-Even</b>\n{sym} | {trade['direction']} | السعر: {px}"
                     )
 
-            # 2. فحص الوصول لـ TP2
             if (is_long and px >= tp2) or ((not is_long) and px <= tp2):
                 pnl = ((tp2 - entry) / entry * 100.0) if is_long else ((entry - tp2) / entry * 100.0)
                 trade["result"] = "WIN"
@@ -224,7 +231,6 @@ def monitor_open_positions() -> None:
                 send_telegram(f"✅ <b>إغلاق على ربح (TP2)</b>\n{sym} | {trade['direction']} | {pnl:+.2f}%")
                 continue
 
-            # 3. فحص ضرب SL (أو BE بعد TP1)
             if (is_long and px <= sl) or ((not is_long) and px >= sl):
                 if tp1_hit:
                     trade["result"] = "BE"
@@ -249,6 +255,38 @@ def monitor_open_positions() -> None:
             check_and_send_10_trade_alert(data)
 
 
+# ====== فلترة الأزواج القياسية واستبعاد العقود المرمّزة ======
+def is_valid_crypto_swap_symbol(symbol: str) -> bool:
+    sym = (symbol or "").upper().strip()
+    if not sym.endswith("/USDT:USDT"):
+        return False
+    base = sym.split("/")[0]
+    if not base or not re.fullmatch(r"[A-Z0-9]{2,12}", base):
+        return False
+    blocked_prefixes = ("NCSK", "STOCK", "ETF", "2USD", "3L", "3S", "5L", "5S")
+    if base.startswith(blocked_prefixes) or "USD" in base:
+        return False
+    return True
+
+
+def get_liquid_usdt_pairs() -> List[Dict[str, Any]]:
+    try:
+        tickers = exchange.fetch_tickers()
+    except Exception as e:
+        logger.error("fetch_tickers error: %s", e)
+        return []
+
+    pairs = []
+    for sym, t in tickers.items():
+        if not is_valid_crypto_swap_symbol(sym):
+            continue
+        qvol = float(t.get("quoteVolume") or 0.0)
+        if qvol >= MIN_24H_VOLUME_USD:
+            pairs.append({"symbol": sym, "vol": qvol})
+    pairs.sort(key=lambda x: x["vol"], reverse=True)
+    return pairs[:MAX_PAIRS_PER_SCAN]
+
+
 # ====== فحص زوج واحد ======
 def scan_symbol(symbol: str, vol_24h_usd: Optional[float] = None) -> Optional[Dict[str, Any]]:
     try:
@@ -267,24 +305,6 @@ def scan_symbol(symbol: str, vol_24h_usd: Optional[float] = None) -> Optional[Di
     if direction in ("LONG", "SHORT"):
         return payload
     return None
-
-
-def get_liquid_usdt_pairs() -> List[Dict[str, Any]]:
-    try:
-        tickers = exchange.fetch_tickers()
-    except Exception as e:
-        logger.error("fetch_tickers error: %s", e)
-        return []
-
-    pairs = []
-    for sym, t in tickers.items():
-        if not sym.endswith(":USDT") and not sym.endswith("/USDT"):
-            continue
-        qvol = float(t.get("quoteVolume") or 0.0)
-        if qvol >= MIN_24H_VOLUME_USD:
-            pairs.append({"symbol": sym, "vol": qvol})
-    pairs.sort(key=lambda x: x["vol"], reverse=True)
-    return pairs[:MAX_PAIRS_PER_SCAN]
 
 
 # ====== حلقة الفحص التلقائي ======
@@ -327,7 +347,7 @@ def scanner_loop() -> None:
         time.sleep(SCAN_INTERVAL_SEC)
 
 
-# ====== معالجة أوامر تليجرام (مع إصلاح النقطتين `:`) ======
+# ====== معالجة أوامر تليجرام ======
 def handle_command(text: str, chat_id: str) -> None:
     clean = re.sub(r"[:\s]+$", "", text.strip())
     cmd = clean.split()[0].lower() if clean else ""
@@ -335,12 +355,13 @@ def handle_command(text: str, chat_id: str) -> None:
     if cmd in ("/start", "/help"):
         send_telegram(
             "<b>أوامر البوت:</b>\n"
+            "• <code>/scan</code> — فحص فوري لأعلى أزواج USDT سيولة\n"
             "• <code>/journal</code> — ملخص كل الصفقات المغلقة\n"
             "• <code>/report5</code> — آخر 5 صفقات\n"
             "• <code>/report10</code> — آخر 10 صفقات\n"
             "• <code>/open</code> — الصفقات المفتوحة حالياً\n"
             "• <code>/clearpos</code> — مسح السجل والبدء من جديد\n"
-            "• أو اكتب اسم أي عملة مثل <code>BTC/USDT</code> لفحصها.",
+            "• أو اكتب اسم أي عملة مثل <code>BTC</code> لفحصها.",
             chat_id,
         )
         return
@@ -378,16 +399,28 @@ def handle_command(text: str, chat_id: str) -> None:
         send_telegram("تم مسح سجل الصفقات والبدء من الصفر.", chat_id)
         return
 
-    # فحص يدوي لعملة إذا لم يكن أمراً معروفاً
+    if cmd == "/scan":
+        pairs = get_liquid_usdt_pairs()[:15]
+        found = 0
+        for item in pairs:
+            payload = scan_symbol(item["symbol"], vol_24h_usd=item["vol"])
+            if payload:
+                send_telegram(format_signal_message(item["symbol"], payload), chat_id)
+                found += 1
+            time.sleep(0.25)
+        if found == 0:
+            send_telegram("لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه", chat_id)
+        return
+
     if cmd.startswith("/"):
         send_telegram("الأمر غير معروف. اكتب <code>/help</code> لعرض الأوامر.", chat_id)
         return
 
-    sym = clean.upper()
-    if not sym.endswith("USDT"):
-        sym = f"{sym}/USDT"
-    elif "/" not in sym:
-        sym = sym.replace("USDT", "/USDT")
+    base = clean.upper().replace("/USDT:USDT", "").replace("/USDT", "").replace("USDT", "")
+    sym = f"{base}/USDT:USDT"
+    if not is_valid_crypto_swap_symbol(sym):
+        send_telegram(f"❌ الأصل {clean}: غير مدعوم كزوج كريبتو قياسي.", chat_id)
+        return
 
     try:
         ticker = exchange.fetch_ticker(sym)
@@ -407,6 +440,7 @@ def telegram_polling_loop() -> None:
     if not TELEGRAM_BOT_TOKEN:
         logger.warning("TELEGRAM_BOT_TOKEN not set; polling disabled.")
         return
+    clear_webhook_if_any()
     offset = 0
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
     while True:
