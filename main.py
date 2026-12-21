@@ -616,17 +616,4 @@ def scanner_loop() -> None:
                 sym = item["symbol"]
                 if sym in open_syms:
                     continue
-                payload, reasons = scan_symbol_with_diag(sym, vol_24h_usd=item["vol"])
-                if payload:
-                    send_telegram(format_signal_message(sym, payload))
-                    signals_sent += 1
-                    with journal_lock:
-                        data = _load_journal()
-                        data["open"].append(
-                            {
-                                "id": payload.get("signal_id"),
-                                "symbol": sym,
-                                "direction": payload["direction"],
-                                "entry": payload["entry_price"],
-                                "sl": payload["stop_loss"],
-                                "tp1": payload["take_profits"][0],
+                payload, reasons = scan
