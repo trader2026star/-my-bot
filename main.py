@@ -980,4 +980,206 @@ def tg_send(message, chat_id=None):
             "Telegram send failed: %s %s", response.status_code, response.text[:300]
         )
         return False
-    except Exception
+    except Exception as exc:
+        logger.error("Telegram send error: %s", exc)
+        return False
+
+
+def configure_webhook():
+    if not TELEGRAM_BOT_TOKEN:
+        logger.warning("Telegram token missing; webhook not configured.")
+        return
+    if not WEBHOOK_URL:
+        logger.warning(
+            "WEBHOOK_URL/RENDER_EXTERNAL_URL missing; keeping existing Telegram webhook state."
+        )
+        return
+    try:
+        url = f"{WEBHOOK_URL}/tg-webhook"
+        r = _http_session.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook",
+            json={"url": url, "drop_pending_updates": False},
+            timeout=15,
+        )
+        logger.info("Telegram webhook setup: %s", r.text[:500])
+    except Exception as exc:
+        logger.error("Webhook setup error: %s", exc)
+
+
+def get_session_summary_text():
+    if hasattr(engine, "get_session_status"):
+        s = engine.get_session_status()
+        return f"🕒 الجلسة الحالية (UTC): <b>{s.get('name')}</b> (<code>{s.get('code')}</code>)"
+    return "🕒 وضع الفحص: <b>EMA + ADX + RSI (4H + 1H)</b>"
+
+
+def decimals_for(price):
+    try:
+        price = float(price)
+        if price <= 0:
+            return 4
+        if price < 0.0001:
+            return 10
+        if price < 0.01:
+            return 8
+        if price < 0.1:
+            return 7
+        if price < 1:
+            return 6
+        if price < 100:
+            return 4
+        return 2
+    except Exception:
+        return 4
+
+
+def format_num(value, decimals):
+    try:
+        value = float(value)
+        return "N/A" if value <= 0 else f"{value:.{decimals}f}"
+    except Exception:
+        return "N/A"
+
+
+def _evaluate_position_fallback(direction, entry_price, stop_loss, tps, current_price):
+    is_long = direction == "LONG"
+    tp1 = float(tps[0] or 0.0) if len(tps) > 0 else 0.0
+    tp2 = float(tps[1] or 0.0) if len(tps) > 1 else 0.0
+    tp3 = float(tps[2] or 0.0) if len(tps) > 2 else 0.0
+    sl = float(stop_loss or 0.0)
+    risk = abs(entry_price - sl) if entry_price > 0 and sl > 0 else 0.0
+
+    def _calc_r(px):
+        if risk <= 0:
+            return 0.0
+        return ((px - entry_price) / risk) if is_long else ((entry_price - px) / risk)
+
+    if (is_long and tp3 > 0 and current_price >= tp3) or (
+        not is_long and tp3 > 0 and current_price <= tp3
+    ):
+        return {
+            "action": "TP3_REACHED",
+            "new_stop_loss": entry_price,
+            "r_result": _calc_r(tp3),
+            "message": "تحقق الهدف الثالث TP3.",
+        }
+    if (is_long and tp2 > 0 and current_price >= tp2) or (
+        not is_long and tp2 > 0 and current_price <= tp2
+    ):
+        return {
+            "action": "TP2_REACHED",
+            "new_stop_loss": entry_price,
+            "r_result": _calc_r(tp2),
+            "message": "تحقق الهدف الثاني TP2.",
+        }
+    if (is_long and tp1 > 0 and current_price >= tp1) or (
+        not is_long and tp1 > 0 and current_price <= tp1
+    ):
+        return {
+            "action": "TP1_REACHED",
+            "new_stop_loss": entry_price,
+            "r_result": _calc_r(tp1),
+            "message": "تحقق الهدف الأول TP1 وتأمين الدخول.",
+        }
+    if (is_long and sl > 0 and current_price <= sl) or (
+        not is_long and sl > 0 and current_price >= sl
+    ):
+        return {
+            "action": "STOP_HIT",
+            "new_stop_loss": sl,
+            "r_result": -1.0,
+            "message": "تم ضرب وقف الخسارة SL.",
+        }
+    return {"action": "HOLD", "new_stop_loss": sl, "r_result": 0.0, "message": ""}
+
+
+def monitor_tracked_positions(chat_id=None):
+    positions = get_active_positions(force_refresh=True)
+    if not positions:
+        return
+    for pos in positions:
+        try:
+            current_price = fetch_live_price(pos["symbol_raw"], fallback_price=0.0)
+            if current_price <= 0:
+                continue
+
+            side = str(pos.get("direction") or "LONG").upper()
+            entry_px = float(pos.get("entry_price") or 0.0)
+            last_act = str(pos.get("last_action") or "ACTIVE")
+
+            tps = [pos["tp1"], pos["tp2"], pos["tp3"]]
+            if hasattr(engine, "evaluate_open_position"):
+                res = engine.evaluate_open_position(
+                    direction=side,
+                    entry_price=entry_px,
+                    stop_loss=pos["stop_loss"],
+                    take_profits=tps,
+                    current_price=current_price,
+                )
+            else:
+                res = _evaluate_position_fallback(
+                    side, entry_px, pos["stop_loss"], tps, current_price
+                )
+
+            action = res.get("action", "HOLD")
+            if action == "HOLD" or action == last_act:
+                continue
+
+            new_sl = float(pos["stop_loss"])
+            if float(res.get("new_stop_loss") or 0.0) > 0:
+                new_sl = float(res["new_stop_loss"])
+            elif action == "TP1_REACHED" and entry_px > 0:
+                new_sl = entry_px
+
+            r_val = float(res.get("r_result") or 0.0)
+            d = decimals_for(current_price)
+            msg = (
+                "🛡️ <b>متابعة صفقة — EMA/ADX/RSI</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
+                f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
+                f"🎯 <b>نقطة الدخول المرجعية:</b> <code>{format_num(entry_px, d)}</code>\n"
+                f"🛑 <b>وقف الخسارة المحدّث:</b> <code>{format_num(new_sl, d)}</code>\n"
+                f"🏆 <b>TP1:</b> <code>{format_num(pos['tp1'], d)}</code> | 🥇 <b>TP2:</b> <code>{format_num(pos['tp2'], d)}</code> | 🚀 <b>TP3:</b> <code>{format_num(pos['tp3'], d)}</code>\n\n"
+                f"{res.get('message', '')}"
+            )
+            target_chat = chat_id or TELEGRAM_CHAT_ID
+            if tg_send(msg, target_chat):
+                _inc_stat("guard_alerts_sent", 1)
+
+            if action in ("STOP_HIT", "TP3_REACHED"):
+                record_trade_outcome(
+                    pos["signal_id"],
+                    pos["resolved"],
+                    side,
+                    pos.get("filter_path") or "EMA_ADX_RSI",
+                    r_val,
+                    action,
+                )
+                db_query(
+                    "DELETE FROM tracked_positions WHERE signal_id = ?",
+                    (pos["signal_id"],),
+                )
+            else:
+                db_query(
+                    "UPDATE tracked_positions SET stop_loss = ?, last_action = ?, r_result = ?, updated_ts = ? WHERE signal_id = ?",
+                    (new_sl, action, r_val, time.time(), pos["signal_id"]),
+                )
+            _invalidate_positions_cache()
+            time.sleep(0.1)
+        except Exception as exc:
+            logger.debug("Monitor position error for %s: %s", pos.get("resolved"), exc)
+
+
+def _format_reasons_block(reasons):
+    if not reasons:
+        return "• لا توجد إشارات زخم وسيولة مكتملة بعد"
+    return "\n".join(f"• {r}" for r in reasons[:6])
+
+
+def _is_blocked_by_anti_flip(base_sym_key, direction, now_ts, manual=False):
+    if manual:
+        return False
+    with cache_lock:
+        prev = _last_symbol_direction_cache.get(base_sym_key)
+        if not prev:
