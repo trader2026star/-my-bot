@@ -1,4 +1,5 @@
 import datetime
+import html
 import json
 import logging
 import os
@@ -23,7 +24,7 @@ logger = logging.getLogger("QuantBotMain")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "300"))
-MAX_PAIRS_PER_SCAN = int(os.getenv("MAX_PAIRS_PER_SCAN", "35"))
+MAX_PAIRS_PER_SCAN = int(os.getenv("MAX_PAIRS_PER_SCAN", "15"))
 MIN_24H_VOLUME_USD = float(os.getenv("MIN_24H_VOLUME_USD", "20000000"))
 JOURNAL_FILE = os.getenv("JOURNAL_FILE", "trade_journal.json")
 PORT = int(os.getenv("PORT", "10000"))
@@ -43,7 +44,7 @@ engine = StrategyEngine(
 exchange = ccxt.bingx(
     {
         "enableRateLimit": True,
-        "rateLimit": 650,
+        "rateLimit": 1200,
         "options": {"defaultType": "swap"},
     }
 )
@@ -62,7 +63,7 @@ def _is_rate_limit_err(err: Exception) -> bool:
     return "100410" in s or "Too many requests" in s or "429" in s
 
 
-def _trip_rate_limit(seconds: float = 35.0) -> None:
+def _trip_rate_limit(seconds: float = 55.0) -> None:
     global _rate_limit_until
     with cache_lock:
         _rate_limit_until = max(_rate_limit_until, time.time() + seconds)
@@ -78,7 +79,32 @@ def _wait_if_rate_limited() -> None:
         time.sleep(min(rem, 5.0))
 
 
-def _fetch_tickers_cached(ttl: float = 90.0) -> Dict[str, Any]:
+def _fetch_binance_fapi_ohlcv(symbol: str, timeframe: str, limit: int = 230) -> List[Any]:
+    base = symbol.split("/")[0].upper()
+    pair = f"{base}USDT"
+    tf_map = {"1h": "1h", "4h": "4h"}
+    interval = tf_map.get(timeframe, "1h")
+    r = requests.get(
+        "https://fapi.binance.com/fapi/v1/klines",
+        params={"symbol": pair, "interval": interval, "limit": min(limit, 500)},
+        timeout=12,
+    )
+    r.raise_for_status()
+    rows = r.json()
+    out = []
+    for row in rows:
+        out.append([
+            int(row[0]),
+            float(row[1]),
+            float(row[2]),
+            float(row[3]),
+            float(row[4]),
+            float(row[5]),
+        ])
+    return out
+
+
+def _fetch_tickers_cached(ttl: float = 120.0) -> Dict[str, Any]:
     now = time.time()
     with cache_lock:
         if _tickers_cache["data"] and (now - _tickers_cache["ts"]) < ttl:
@@ -92,13 +118,13 @@ def _fetch_tickers_cached(ttl: float = 90.0) -> Dict[str, Any]:
         return data
     except Exception as e:
         if _is_rate_limit_err(e):
-            _trip_rate_limit(40.0)
+            _trip_rate_limit(60.0)
         logger.error("fetch_tickers error: %s", e)
         with cache_lock:
             return _tickers_cache["data"] or {}
 
 
-def _fetch_ohlcv_cached(symbol: str, timeframe: str, limit: int = 230, ttl: float = 180.0) -> List[Any]:
+def _fetch_ohlcv_cached(symbol: str, timeframe: str, limit: int = 230, ttl: float = 240.0) -> List[Any]:
     key = (symbol, timeframe)
     now = time.time()
     with cache_lock:
@@ -106,7 +132,18 @@ def _fetch_ohlcv_cached(symbol: str, timeframe: str, limit: int = 230, ttl: floa
         if cached and (now - cached[0]) < ttl:
             return cached[1]
     _wait_if_rate_limited()
-    data = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+    try:
+        data = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+    except Exception as e:
+        if _is_rate_limit_err(e):
+            _trip_rate_limit(60.0)
+            try:
+                data = _fetch_binance_fapi_ohlcv(symbol, timeframe=timeframe, limit=limit)
+                logger.info("Fallback OHLCV used for %s %s", symbol, timeframe)
+            except Exception:
+                raise e
+        else:
+            raise e
     with cache_lock:
         _ohlcv_cache[key] = (time.time(), data)
     return data
@@ -152,18 +189,20 @@ def _save_journal(data: Dict[str, Any]) -> None:
 
 
 # ====== إرسال رسائل تليجرام ======
-def send_telegram(text: str, chat_id: Optional[str] = None) -> None:
+def send_telegram(text: str, chat_id: Optional[str] = None, plain: bool = False) -> None:
     cid = (chat_id or TELEGRAM_CHAT_ID).strip()
     if not TELEGRAM_BOT_TOKEN or not cid:
         logger.info("[TELEGRAM DRY-RUN]\n%s", text)
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload: Dict[str, Any] = {"chat_id": cid, "text": text}
+    if not plain:
+        payload["parse_mode"] = "HTML"
     try:
-        r = requests.post(
-            url,
-            json={"chat_id": cid, "text": text, "parse_mode": "HTML"},
-            timeout=15,
-        )
+        r = requests.post(url, json=payload, timeout=15)
+        if r.status_code == 400 and not plain and "parse entities" in r.text:
+            plain_text = re.sub(r"<[^>]+>", "", text)
+            r = requests.post(url, json={"chat_id": cid, "text": plain_text}, timeout=15)
         if not r.ok:
             logger.warning("Telegram non-200: %s %s", r.status_code, r.text[:200])
     except Exception as e:
@@ -191,10 +230,10 @@ def format_signal_message(symbol: str, payload: Dict[str, Any]) -> str:
     tp1 = tps[0] if len(tps) > 0 else 0
     tp2 = tps[1] if len(tps) > 1 else 0
     risk_pct = payload.get("details", {}).get("risk_pct", 0)
-    reason = payload.get("reason", "")
+    reason = html.escape(str(payload.get("reason", "")))
 
     return (
-        f"• <b>العملة:</b> {symbol}\n"
+        f"• <b>العملة:</b> {html.escape(symbol)}\n"
         f"• <b>نوع الصفقة:</b> {dir_ar}\n"
         f"• <b>الفريم الزمني:</b> 1H (مؤكد من 4H)\n"
         f"• <b>منطقة الدخول:</b> {entry}\n"
@@ -208,7 +247,7 @@ def format_signal_message(symbol: str, payload: Dict[str, Any]) -> str:
 # ====== تقارير الجورنال وتنبيه كل 10 صفقات ======
 def build_summary_report(closed: List[Dict[str, Any]], title: str) -> str:
     if not closed:
-        return f"<b>{title}</b>\nلا توجد صفقات مغلقة حتى الآن."
+        return f"<b>{html.escape(title)}</b>\nلا توجد صفقات مغلقة حتى الآن."
 
     wins = sum(1 for t in closed if t.get("result") == "WIN")
     losses = sum(1 for t in closed if t.get("result") == "LOSS")
@@ -217,7 +256,7 @@ def build_summary_report(closed: List[Dict[str, Any]], title: str) -> str:
     win_rate = (wins / total) * 100.0 if total else 0.0
 
     lines = [
-        f"📊 <b>{title}</b>",
+        f"📊 <b>{html.escape(title)}</b>",
         f"• إجمالي الصفقات: <b>{total}</b>",
         f"• الكسبانة (WIN): <b>{wins}</b>",
         f"• الخاسرة (LOSS): <b>{losses}</b>",
@@ -229,7 +268,7 @@ def build_summary_report(closed: List[Dict[str, Any]], title: str) -> str:
     for t in closed[-10:]:
         icon = "✅" if t["result"] == "WIN" else ("❌" if t["result"] == "LOSS" else "⚖️")
         lines.append(
-            f"{icon} {t['symbol']} | {t['direction']} | {t['result']} | {t.get('pnl_pct', 0):+.2f}%"
+            f"{icon} {html.escape(str(t['symbol']))} | {t['direction']} | {t['result']} | {t.get('pnl_pct', 0):+.2f}%"
         )
     return "\n".join(lines)
 
@@ -257,7 +296,7 @@ def monitor_open_positions() -> None:
         if not open_trades:
             return
 
-        tickers = _fetch_tickers_cached(ttl=45.0)
+        tickers = _fetch_tickers_cached(ttl=60.0)
         still_open = []
         changed = False
 
@@ -284,7 +323,7 @@ def monitor_open_positions() -> None:
                     tp1_hit = True
                     changed = True
                     send_telegram(
-                        f"🎯 <b>TP1 تحقق — تأمين الصفقة Break-Even</b>\n{sym} | {trade['direction']} | السعر: {px}"
+                        f"🎯 <b>TP1 تحقق — تأمين الصفقة Break-Even</b>\n{html.escape(sym)} | {trade['direction']} | السعر: {px}"
                     )
 
             if (is_long and px >= tp2) or ((not is_long) and px <= tp2):
@@ -295,19 +334,19 @@ def monitor_open_positions() -> None:
                 trade["closed_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 data["closed"].append(trade)
                 changed = True
-                send_telegram(f"✅ <b>إغلاق على ربح (TP2)</b>\n{sym} | {trade['direction']} | {pnl:+.2f}%")
+                send_telegram(f"✅ <b>إغلاق على ربح (TP2)</b>\n{html.escape(sym)} | {trade['direction']} | {pnl:+.2f}%")
                 continue
 
             if (is_long and px <= sl) or ((not is_long) and px >= sl):
                 if tp1_hit:
                     trade["result"] = "BE"
                     trade["pnl_pct"] = 0.0
-                    send_telegram(f"⚖️ <b>إغلاق على الدخول (Break-Even)</b>\n{sym} | {trade['direction']}")
+                    send_telegram(f"⚖️ <b>إغلاق على الدخول (Break-Even)</b>\n{html.escape(sym)} | {trade['direction']}")
                 else:
                     pnl = ((sl - entry) / entry * 100.0) if is_long else ((entry - sl) / entry * 100.0)
                     trade["result"] = "LOSS"
                     trade["pnl_pct"] = round(pnl, 2)
-                    send_telegram(f"❌ <b>ضرب وقف الخسارة (SL)</b>\n{sym} | {trade['direction']} | {pnl:+.2f}%")
+                    send_telegram(f"❌ <b>ضرب وقف الخسارة (SL)</b>\n{html.escape(sym)} | {trade['direction']} | {pnl:+.2f}%")
                 trade["exit_price"] = sl
                 trade["closed_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 data["closed"].append(trade)
@@ -367,7 +406,7 @@ def _extract_quote_volume_usd(ticker: Dict[str, Any]) -> float:
 
 
 def get_liquid_usdt_pairs() -> List[Dict[str, Any]]:
-    tickers = _fetch_tickers_cached(ttl=90.0)
+    tickers = _fetch_tickers_cached(ttl=120.0)
     if not tickers:
         return []
 
@@ -379,7 +418,7 @@ def get_liquid_usdt_pairs() -> List[Dict[str, Any]]:
         if qvol >= MIN_24H_VOLUME_USD:
             pairs.append({"symbol": sym, "vol": qvol})
     pairs.sort(key=lambda x: x["vol"], reverse=True)
-    limit_n = min(max(MAX_PAIRS_PER_SCAN, 1), 50)
+    limit_n = min(max(MAX_PAIRS_PER_SCAN, 1), 35)
     return pairs[:limit_n]
 
 
@@ -388,12 +427,12 @@ def scan_symbol_with_diag(
     symbol: str, vol_24h_usd: Optional[float] = None
 ) -> tuple[Optional[Dict[str, Any]], List[str]]:
     try:
-        ohlcv_1h = _fetch_ohlcv_cached(symbol, "1h", limit=230, ttl=180.0)
-        time.sleep(0.55)
-        ohlcv_4h = _fetch_ohlcv_cached(symbol, "4h", limit=230, ttl=300.0)
+        ohlcv_1h = _fetch_ohlcv_cached(symbol, "1h", limit=230, ttl=240.0)
+        time.sleep(1.1)
+        ohlcv_4h = _fetch_ohlcv_cached(symbol, "4h", limit=230, ttl=420.0)
     except Exception as e:
         if _is_rate_limit_err(e):
-            _trip_rate_limit(40.0)
+            _trip_rate_limit(60.0)
         logger.warning("OHLCV error %s: %s", symbol, e)
         return None, [f"OHLCV error: {e}"]
 
@@ -459,7 +498,7 @@ def scanner_loop() -> None:
                 else:
                     key = reasons[0] if reasons else "WAIT"
                     reject_counts[key] = reject_counts.get(key, 0) + 1
-                time.sleep(0.85)
+                time.sleep(1.4)
 
             top_rejects = sorted(reject_counts.items(), key=lambda x: x[1], reverse=True)[:5]
             logger.info("Top rejects: %s", top_rejects)
@@ -472,12 +511,12 @@ def _run_manual_scan(chat_id: str) -> None:
     global _scan_running
     with _scan_lock:
         if _scan_running:
-            send_telegram("⏳ الفحص اليدوي شغال بالفعل، انتظر لحظات...", chat_id)
+            send_telegram("⏳ الفحص اليدوي شغال بالفعل، انتظر لحظات...", chat_id, plain=True)
             return
         _scan_running = True
 
     try:
-        pairs = get_liquid_usdt_pairs()[:15]
+        pairs = get_liquid_usdt_pairs()[:12]
         found = 0
         diag_lines = []
         for item in pairs:
@@ -487,13 +526,13 @@ def _run_manual_scan(chat_id: str) -> None:
                 found += 1
             elif len(diag_lines) < 5:
                 diag_lines.append(f"{item['symbol']}: {', '.join(reasons[:2]) or 'WAIT'}")
-            time.sleep(0.75)
+            time.sleep(1.2)
         if found == 0:
             diag_txt = "\n".join(diag_lines) if diag_lines else "لا توجد أزواج مطابقة"
             send_telegram(
-                "لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه\n"
-                f"<code>{diag_txt}</code>",
+                "لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه\n" + diag_txt,
                 chat_id,
+                plain=True,
             )
     finally:
         with _scan_lock:
@@ -537,34 +576,34 @@ def handle_command(text: str, chat_id: str) -> None:
     if cmd == "/open":
         op = data.get("open", [])
         if not op:
-            send_telegram("لا توجد صفقات مفتوحة حالياً.", chat_id)
+            send_telegram("لا توجد صفقات مفتوحة حالياً.", chat_id, plain=True)
             return
-        lines = ["<b>الصفقات المفتوحة:</b>"]
+        lines = ["الصفقات المفتوحة:"]
         for t in op:
             be = " (BE)" if t.get("tp1_hit") else ""
             lines.append(f"• {t['symbol']} | {t['direction']}{be} | Entry: {t['entry']} | SL: {t['sl']}")
-        send_telegram("\n".join(lines), chat_id)
+        send_telegram("\n".join(lines), chat_id, plain=True)
         return
 
     if cmd == "/clearpos":
         with journal_lock:
             _save_journal({"open": [], "closed": [], "last_alert_count": 0})
-        send_telegram("تم مسح سجل الصفقات والبدء من الصفر.", chat_id)
+        send_telegram("تم مسح سجل الصفقات والبدء من الصفر.", chat_id, plain=True)
         return
 
     if cmd == "/scan":
-        send_telegram("🔎 جاري فحص أعلى الأزواج سيولة...", chat_id)
+        send_telegram("🔎 جاري فحص أعلى الأزواج سيولة...", chat_id, plain=True)
         threading.Thread(target=_run_manual_scan, args=(chat_id,), daemon=True).start()
         return
 
     if cmd.startswith("/"):
-        send_telegram("الأمر غير معروف. اكتب <code>/help</code> لعرض الأوامر.", chat_id)
+        send_telegram("الأمر غير معروف. اكتب /help لعرض الأوامر.", chat_id, plain=True)
         return
 
     base = clean.upper().replace("/USDT:USDT", "").replace("/USDT", "").replace("USDT", "")
     sym = f"{base}/USDT:USDT"
     if not is_valid_crypto_swap_symbol(sym):
-        send_telegram(f"❌ الأصل {clean}: غير مدعوم كزوج كريبتو قياسي.", chat_id)
+        send_telegram(f"❌ الأصل {clean}: غير مدعوم كزوج كريبتو قياسي.", chat_id, plain=True)
         return
 
     tickers = _fetch_tickers_cached(ttl=60.0)
@@ -574,7 +613,7 @@ def handle_command(text: str, chat_id: str) -> None:
             _wait_if_rate_limited()
             t = exchange.fetch_ticker(sym)
         except Exception:
-            send_telegram(f"❌ الأصل {sym}: غير متوفر حالياً على BingX Futures.", chat_id)
+            send_telegram(f"❌ الأصل {sym}: غير متوفر حالياً على BingX Futures.", chat_id, plain=True)
             return
     qvol = _extract_quote_volume_usd(t)
 
@@ -585,8 +624,9 @@ def handle_command(text: str, chat_id: str) -> None:
         diag = " | ".join(reasons[:4]) if reasons else "شروط الدخول غير مكتملة"
         send_telegram(
             "لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه\n"
-            f"<code>تشخيص {base}: {diag}</code>",
+            f"تشخيص {base}: {diag}",
             chat_id,
+            plain=True,
         )
 
 
