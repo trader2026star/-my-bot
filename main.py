@@ -121,7 +121,6 @@ def _fetch_bybit_ohlcv(symbol: str, timeframe: str, limit: int = 230) -> List[An
     )
     r.raise_for_status()
     rows = ((r.json().get("result") or {}).get("list")) or []
-    # Bybit يرجع الأحدث أولاً؛ نعكس الترتيب ليصبح تصاعدياً
     rows = list(reversed(rows))
     out: List[Any] = []
     for row in rows:
@@ -706,106 +705,4 @@ def handle_command(text: str, chat_id: str) -> None:
         return
 
     if cmd == "/status":
-        send_telegram(f"📡 {_last_cycle_info} | source={_active_source}", chat_id, plain=True)
-        return
-
-    with journal_lock:
-        data = _load_journal()
-
-    if cmd == "/journal":
-        send_telegram(build_summary_report(data["closed"], "سجل الصفقات (Journal)"), chat_id)
-        return
-
-    if cmd == "/report5":
-        send_telegram(build_summary_report(data["closed"][-5:], "تقرير آخر 5 صفقات"), chat_id)
-        return
-
-    if cmd == "/report10":
-        send_telegram(build_summary_report(data["closed"][-10:], "تقرير آخر 10 صفقات"), chat_id)
-        return
-
-    if cmd == "/open":
-        op = data.get("open", [])
-        if not op:
-            send_telegram("لا توجد صفقات مفتوحة حالياً.", chat_id, plain=True)
-            return
-        lines = ["الصفقات المفتوحة:"]
-        for t in op:
-            be = " (BE)" if t.get("tp1_hit") else ""
-            lines.append(f"• {t['symbol']} | {t['direction']}{be} | Entry: {t['entry']} | SL: {t['sl']}")
-        send_telegram("\n".join(lines), chat_id, plain=True)
-        return
-
-    if cmd == "/clearpos":
-        with journal_lock:
-            _save_journal({"open": [], "closed": [], "last_alert_count": 0})
-        send_telegram("تم مسح سجل الصفقات والبدء من الصفر.", chat_id, plain=True)
-        return
-
-    if cmd == "/scan":
-        send_telegram("🔎 جاري فحص أعلى 8 أزواج سيولة...", chat_id, plain=True)
-        threading.Thread(target=_run_manual_scan, args=(chat_id,), daemon=True).start()
-        return
-
-    if cmd.startswith("/"):
-        send_telegram("الأمر غير معروف. اكتب /help لعرض الأوامر.", chat_id, plain=True)
-        return
-
-    base = clean.upper().replace("/USDT:USDT", "").replace("/USDT", "").replace("USDT", "")
-    sym = f"{base}/USDT:USDT"
-    if not is_valid_crypto_swap_symbol(sym):
-        send_telegram(f"❌ الأصل {clean}: غير مدعوم كزوج كريبتو قياسي.", chat_id, plain=True)
-        return
-
-    tickers = _fetch_tickers_cached(ttl=120.0)
-    t = tickers.get(sym)
-    qvol = _extract_quote_volume_usd(t) if t else MIN_24H_VOLUME_USD
-
-    payload, reasons = scan_symbol_with_diag(sym, vol_24h_usd=qvol)
-    if payload:
-        send_telegram(format_signal_message(sym, payload), chat_id)
-    else:
-        diag = " | ".join(reasons[:4]) if reasons else "شروط الدخول غير مكتملة"
-        send_telegram(
-            "لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه\n"
-            f"تشخيص {base}: {diag}",
-            chat_id,
-            plain=True,
-        )
-
-
-def telegram_polling_loop() -> None:
-    if not TELEGRAM_BOT_TOKEN:
-        logger.warning("TELEGRAM_BOT_TOKEN not set; polling disabled.")
-        return
-    clear_webhook_if_any()
-    offset = 0
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
-    while True:
-        try:
-            r = requests.get(url, params={"offset": offset, "timeout": 25}, timeout=35)
-            body = r.json()
-            for upd in body.get("result", []):
-                offset = upd["update_id"] + 1
-                msg = upd.get("message") or {}
-                txt = msg.get("text") or ""
-                cid = str((msg.get("chat") or {}).get("id") or "")
-                if txt and cid:
-                    threading.Thread(target=handle_command, args=(txt, cid), daemon=True).start()
-        except Exception as e:
-            logger.debug("Polling error: %s", e)
-            time.sleep(2)
-
-
-def start_background_workers() -> None:
-    try:
-        threading.Thread(target=scanner_loop, daemon=True).start()
-        threading.Thread(target=telegram_polling_loop, daemon=True).start()
-    except Exception as e:
-        logger.error("Failed to start background threads: %s", e)
-
-
-start_background_workers()
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=PORT)
+        send_telegram(f"📡 {_last_cycle_info} | source={_active_source
