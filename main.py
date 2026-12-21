@@ -642,4 +642,36 @@ def scanner_loop() -> None:
                 else:
                     key = reasons[0] if reasons else "WAIT"
                     reject_counts[key] = reject_counts.get(key, 0) + 1
-                time
+                time.sleep(0.2)
+
+            top_rejects = sorted(reject_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+            _last_cycle_info = (
+                f"{datetime.datetime.now(datetime.timezone.utc).strftime('%H:%M:%S')} UTC "
+                f"| pairs={len(pairs)} | signals={signals_sent}"
+            )
+            logger.info("Top rejects: %s", top_rejects)
+        except Exception as e:
+            logger.error("Scanner loop error: %s", e)
+        time.sleep(SCAN_INTERVAL_SEC)
+
+
+def _run_manual_scan(chat_id: str) -> None:
+    global _scan_running
+    with _scan_lock:
+        if _scan_running:
+            send_telegram("⏳ الفحص اليدوي شغال بالفعل، انتظر ثواني...", chat_id, plain=True)
+            return
+        _scan_running = True
+
+    try:
+        pairs = get_liquid_usdt_pairs()[:8]
+        found = 0
+        diag_lines = []
+        for item in pairs:
+            payload, reasons = scan_symbol_with_diag(item["symbol"], vol_24h_usd=item["vol"])
+            if payload:
+                send_telegram(format_signal_message(item["symbol"], payload), chat_id)
+                found += 1
+            elif len(diag_lines) < 5:
+                diag_lines.append(f"{item['symbol']}: {', '.join(reasons[:2]) or 'WAIT'}")
+            time.
