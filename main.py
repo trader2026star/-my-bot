@@ -93,11 +93,13 @@ def send_telegram(text: str, chat_id: Optional[str] = None) -> None:
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     try:
-        requests.post(
+        r = requests.post(
             url,
             json={"chat_id": cid, "text": text, "parse_mode": "HTML"},
             timeout=15,
         )
+        if not r.ok:
+            logger.warning("Telegram non-200: %s %s", r.status_code, r.text[:200])
     except Exception as e:
         logger.error("Telegram send error: %s", e)
 
@@ -292,13 +294,15 @@ def get_liquid_usdt_pairs() -> List[Dict[str, Any]]:
 
 
 # ====== فحص زوج واحد ======
-def scan_symbol(symbol: str, vol_24h_usd: Optional[float] = None) -> Optional[Dict[str, Any]]:
+def scan_symbol_with_diag(
+    symbol: str, vol_24h_usd: Optional[float] = None
+) -> tuple[Optional[Dict[str, Any]], List[str]]:
     try:
         ohlcv_1h = exchange.fetch_ohlcv(symbol, timeframe="1h", limit=230)
         ohlcv_4h = exchange.fetch_ohlcv(symbol, timeframe="4h", limit=230)
     except Exception as e:
         logger.debug("OHLCV error %s: %s", symbol, e)
-        return None
+        return None, [f"OHLCV error: {e}"]
 
     try:
         direction, _, payload = engine.analyze_multi_timeframe(
@@ -309,11 +313,17 @@ def scan_symbol(symbol: str, vol_24h_usd: Optional[float] = None) -> Optional[Di
         )
     except Exception as e:
         logger.error("Engine error %s: %s", symbol, e)
-        return None
+        return None, [f"Engine error: {e}"]
 
+    reasons = payload.get("reasons") or payload.get("details", {}).get("reasons") or []
     if direction in ("LONG", "SHORT"):
-        return payload
-    return None
+        return payload, [str(r) for r in reasons]
+    return None, [str(r) for r in reasons]
+
+
+def scan_symbol(symbol: str, vol_24h_usd: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    payload, _ = scan_symbol_with_diag(symbol, vol_24h_usd=vol_24h_usd)
+    return payload
 
 
 # ====== حلقة الفحص التلقائي ======
@@ -324,6 +334,7 @@ def scanner_loop() -> None:
         try:
             monitor_open_positions()
             pairs = get_liquid_usdt_pairs()
+            logger.info("Scanner cycle: %d liquid pairs", len(pairs))
             with journal_lock:
                 open_syms = {t["symbol"] for t in _load_journal().get("open", [])}
 
@@ -412,14 +423,22 @@ def handle_command(text: str, chat_id: str) -> None:
     if cmd == "/scan":
         pairs = get_liquid_usdt_pairs()[:15]
         found = 0
+        diag_lines = []
         for item in pairs:
-            payload = scan_symbol(item["symbol"], vol_24h_usd=item["vol"])
+            payload, reasons = scan_symbol_with_diag(item["symbol"], vol_24h_usd=item["vol"])
             if payload:
                 send_telegram(format_signal_message(item["symbol"], payload), chat_id)
                 found += 1
+            elif len(diag_lines) < 5:
+                diag_lines.append(f"{item['symbol']}: {', '.join(reasons[:2]) or 'WAIT'}")
             time.sleep(0.25)
         if found == 0:
-            send_telegram("لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه", chat_id)
+            diag_txt = "\n".join(diag_lines) if diag_lines else "لا توجد أزواج مطابقة"
+            send_telegram(
+                "لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه\n"
+                f"<code>{diag_txt}</code>",
+                chat_id,
+            )
         return
 
     if cmd.startswith("/"):
@@ -439,11 +458,16 @@ def handle_command(text: str, chat_id: str) -> None:
         send_telegram(f"❌ الأصل {sym}: غير متوفر حالياً على BingX Futures.", chat_id)
         return
 
-    payload = scan_symbol(sym, vol_24h_usd=qvol)
+    payload, reasons = scan_symbol_with_diag(sym, vol_24h_usd=qvol)
     if payload:
         send_telegram(format_signal_message(sym, payload), chat_id)
     else:
-        send_telegram("لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه", chat_id)
+        diag = " | ".join(reasons[:4]) if reasons else "شروط الدخول غير مكتملة"
+        send_telegram(
+            "لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه\n"
+            f"<code>تشخيص {base}: {diag}</code>",
+            chat_id,
+        )
 
 
 def telegram_polling_loop() -> None:
