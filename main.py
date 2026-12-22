@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import re
@@ -62,10 +61,10 @@ _http_session.headers.update(
 )
 
 # ------------------------------------------------------------------
-# 4H Confluence Config
+# 4H Confluence Config (Tiered Liquidity: 5M / 10M / 20M)
 # ------------------------------------------------------------------
-BASE_MIN_SCORE = min(max(int(os.environ.get("MIN_SIGNAL_SCORE", "100")), 60), 100)
-AUTO_MIN_SCORE = min(max(int(os.environ.get("AUTO_MIN_SCORE", "100")), 60), 100)
+BASE_MIN_SCORE = min(max(int(os.environ.get("MIN_SIGNAL_SCORE", "85")), 60), 100)
+AUTO_MIN_SCORE = min(max(int(os.environ.get("AUTO_MIN_SCORE", "85")), 60), 100)
 MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "6.5")), 1.0), 12.0)
 MAX_AUTO_RISK_PCT = min(
     max(float(os.environ.get("MAX_AUTO_RISK_PCT", "6.5")), 1.0), 12.0
@@ -75,7 +74,14 @@ BOT_RISK_PER_TRADE = min(
     max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.015")), 0.001), 0.03
 )
 MIN_LIQUIDITY_USD = max(
-    float(os.environ.get("MIN_LIQUIDITY_USD", "20000000")), 20_000_000.0
+    float(os.environ.get("MIN_LIQUIDITY_USD", "5000000")), 5_000_000.0
+)
+ENTRY_MIN_LIQUIDITY_USD = max(
+    float(os.environ.get("ENTRY_MIN_LIQUIDITY_USD", "10000000")), MIN_LIQUIDITY_USD
+)
+PREFERRED_LIQUIDITY_USD = max(
+    float(os.environ.get("PREFERRED_LIQUIDITY_USD", "20000000")),
+    ENTRY_MIN_LIQUIDITY_USD,
 )
 
 engine = StrategyEngine(
@@ -86,6 +92,8 @@ engine = StrategyEngine(
     auto_min_score=AUTO_MIN_SCORE,
     max_auto_risk_pct=MAX_AUTO_RISK_PCT,
     min_liquidity_usd=MIN_LIQUIDITY_USD,
+    entry_min_liquidity_usd=ENTRY_MIN_LIQUIDITY_USD,
+    preferred_liquidity_usd=PREFERRED_LIQUIDITY_USD,
 )
 
 db_lock = threading.RLock()
@@ -278,13 +286,9 @@ def db_init():
             )
             """
         )
-        cols = [
-            r["name"] for r in db_query("PRAGMA table_info(tracked_positions)")
-        ]
+        cols = [r["name"] for r in db_query("PRAGMA table_info(tracked_positions)")]
         if "tp3" not in cols:
-            db_query(
-                "ALTER TABLE tracked_positions ADD COLUMN tp3 REAL DEFAULT 0.0"
-            )
+            db_query("ALTER TABLE tracked_positions ADD COLUMN tp3 REAL DEFAULT 0.0")
         db_query(
             """
             CREATE TABLE IF NOT EXISTS trade_history (
@@ -337,9 +341,7 @@ def save_tracked_position(signal, symbol_raw, resolved):
                 now_ts,
             ),
         )
-        rows = db_query(
-            "SELECT signal_id FROM tracked_positions ORDER BY created_ts DESC"
-        )
+        rows = db_query("SELECT signal_id FROM tracked_positions ORDER BY created_ts DESC")
         if len(rows) > MAX_TRACKED_POSITIONS:
             for r in rows[MAX_TRACKED_POSITIONS:]:
                 db_query(
@@ -486,6 +488,20 @@ def fetch_ticker_info(symbol_raw, use_cache=True):
         except Exception:
             continue
     return {"price": 0.0, "volume_24h_usd": None}
+
+
+def fetch_order_book_info(symbol_raw, limit=15):
+    base = _extract_base_symbol(symbol_raw)
+    if not base:
+        return None
+    for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
+        try:
+            ob = ex_call(bingx.fetch_order_book, c_sym, limit=limit)
+            if isinstance(ob, dict) and ob.get("bids") and ob.get("asks"):
+                return ob
+        except Exception:
+            continue
+    return None
 
 
 def fetch_live_price(symbol_raw, fallback_price=0.0):
@@ -773,9 +789,15 @@ def _build_debug_report(symbols=None):
                 continue
             ticker = fetch_ticker_info(resolved, use_cache=True)
             vol_usd = ticker.get("volume_24h_usd")
+            ob = (
+                fetch_order_book_info(resolved)
+                if (vol_usd is None or float(vol_usd) >= ENTRY_MIN_LIQUIDITY_USD)
+                else None
+            )
             direction, _, sig = engine.analyze_multi_timeframe(
                 ohlcv_4h=h4,
                 asset_type=asset_type,
+                order_book=ob,
                 volume_24h_usd=vol_usd,
             )
             det = (sig or {}).get("details") or {}
@@ -900,7 +922,9 @@ def monitor_tracked_positions(chat_id=None):
 
             if action == "STOP_HIT":
                 outcome = (
-                    "WIN" if (last_action in ("TP1_BE", "TP2_REACHED") or pnl_pct >= 0) else "LOSS"
+                    "WIN"
+                    if (last_action in ("TP1_BE", "TP2_REACHED") or pnl_pct >= 0)
+                    else "LOSS"
                 )
                 _record_closed_trade_and_maybe_report(pos, outcome, pnl_pct, chat_id)
                 db_query(
@@ -952,10 +976,16 @@ def analyze_symbol(
         if vol_24h_usd is not None and float(vol_24h_usd) < MIN_LIQUIDITY_USD:
             if manual and send_wait_report:
                 tg_send(
-                    f"⚪ <code>{resolved}</code>\n<code>WAIT — سيولة 24h أقل من 20M USD ({float(vol_24h_usd):,.0f})</code>",
+                    f"⚪ <code>{resolved}</code>\n<code>مستبعد — سيولة 24h أقل من 5M USD ({float(vol_24h_usd):,.0f})</code>",
                     chat_id,
                 )
             return False, None
+
+        ob = (
+            fetch_order_book_info(resolved)
+            if (vol_24h_usd is None or float(vol_24h_usd) >= ENTRY_MIN_LIQUIDITY_USD)
+            else None
+        )
 
         _inc_stat("scanned_pairs", 1)
         direction, closed_price, signal = engine.analyze_multi_timeframe(
@@ -963,6 +993,7 @@ def analyze_symbol(
             asset_type=asset_type,
             btc_bullish=btc_bullish,
             btc_closes=btc_closes,
+            order_book=ob,
             volume_24h_usd=vol_24h_usd,
         )
 
@@ -1004,7 +1035,7 @@ def analyze_symbol(
                 f"📊 <b>الأصل:</b> <code>{resolved}</code>\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(live_price, d)}</code> | "
                 f"<b>إغلاق 4H:</b> <code>{format_num(closed_price, d)}</code>\n"
-                f"⭐ <b>التقييم:</b> <code>{signal.get('score', 100)}/100</code>\n"
+                f"⭐ <b>التقييم:</b> <code>{signal.get('score', 85)}/100</code>\n"
                 f"🧭 <b>الحالة:</b> <code>{details.get('regime', 'N/A')}</code>\n"
                 f"📍 <b>المنطقة:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code>\n"
                 f"🛑 <b>وقف الخسارة:</b> <code>{format_num(signal.get('stop_loss'), d)}</code> "
