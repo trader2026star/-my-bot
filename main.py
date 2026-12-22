@@ -20,7 +20,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
 )
-logger = logging.getLogger("QuantEmaAdxBot")
+logger = logging.getLogger("ObFvgBot")
 app = Flask(__name__)
 
 # ------------------------------------------------------------------
@@ -34,7 +34,7 @@ ALLOWED_CHAT_IDS = {
 if TELEGRAM_CHAT_ID:
     ALLOWED_CHAT_IDS.add(TELEGRAM_CHAT_ID)
 
-DB_PATH = os.environ.get("DB_PATH", "/tmp/bot_state.db")
+DB_PATH = os.environ.get("DB_PATH", "/tmp/bot_state_ob_fvg.db")
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip().rstrip("/")
 if not WEBHOOK_URL:
     WEBHOOK_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
@@ -59,12 +59,12 @@ _http_session.headers.update(
 )
 
 # ------------------------------------------------------------------
-# QUANT EMA + ADX + RSI Config (Aligned with analysis.py)
+# Order Block + FVG + BOS Config
 # ------------------------------------------------------------------
 BASE_MIN_SCORE = min(max(int(os.environ.get("MIN_SIGNAL_SCORE", "100")), 60), 100)
 AUTO_MIN_SCORE = min(max(int(os.environ.get("AUTO_MIN_SCORE", "100")), 60), 100)
-MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "3.0")), 0.3), 3.0)
-MAX_AUTO_RISK_PCT = min(max(float(os.environ.get("MAX_AUTO_RISK_PCT", "3.0")), 0.1), 3.0)
+MAX_STOP_PCT = min(max(float(os.environ.get("MAX_STOP_PCT", "3.0")), 0.3), 5.0)
+MAX_AUTO_RISK_PCT = min(max(float(os.environ.get("MAX_AUTO_RISK_PCT", "3.0")), 0.1), 5.0)
 BOT_CAPITAL = max(float(os.environ.get("BOT_CAPITAL", "10000.0")), 100.0)
 BOT_RISK_PER_TRADE = min(
     max(float(os.environ.get("BOT_RISK_PER_TRADE", "0.015")), 0.001), 0.03
@@ -72,7 +72,6 @@ BOT_RISK_PER_TRADE = min(
 MIN_LIQUIDITY_USD = max(
     float(os.environ.get("MIN_LIQUIDITY_USD", "20000000")), 20_000_000.0
 )
-MIN_ADX = max(float(os.environ.get("MIN_ADX", "25.0")), 25.0)
 
 engine = StrategyEngine(
     capital=BOT_CAPITAL,
@@ -81,8 +80,6 @@ engine = StrategyEngine(
     max_stop_pct=MAX_STOP_PCT,
     auto_min_score=AUTO_MIN_SCORE,
     max_auto_risk_pct=MAX_AUTO_RISK_PCT,
-    allow_counter_trend=False,
-    min_adx=MIN_ADX,
     min_liquidity_usd=MIN_LIQUIDITY_USD,
 )
 
@@ -119,6 +116,7 @@ MAX_MANUAL_SCAN_SYMBOLS = int(os.environ.get("MAX_MANUAL_SCAN_SYMBOLS", "160"))
 MAX_TRACKED_POSITIONS = 3
 POSITION_TTL_SECONDS = 86400 * 7
 SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "900"))
+BATCH_REPORT_SIZE = 10
 
 EXCLUDED_CRYPTO_PREFIXES = ("NCSK",)
 EXCLUDED_CRYPTO_SUFFIXES = ("2USD", "2CHF", "2EUR", "2GBP", "2JPY")
@@ -185,22 +183,17 @@ def _passes_strategy_filters(direction, signal, details, manual=False):
         score = int(signal.get("score") or 0)
     except Exception:
         score = 0
-
     req_score = BASE_MIN_SCORE if manual else AUTO_MIN_SCORE
     if score < req_score:
         return False
-
     try:
         stop_pct = float(details.get("risk_pct") or 0.0)
     except Exception:
         stop_pct = 999.0
     if stop_pct <= 0 or stop_pct > MAX_STOP_PCT:
         return False
-
     tps = list(signal.get("take_profits") or [])
-    if len(tps) < 2:
-        return False
-    return True
+    return len(tps) >= 2
 
 
 def _is_signal_stale_by_live_price(direction, live_price, signal):
@@ -257,26 +250,6 @@ def db_query(sql, params=(), one=False):
             conn.close()
 
 
-def _set_state_kv(key, value):
-    try:
-        db_query(
-            "INSERT OR REPLACE INTO bot_state (key, value) VALUES (?, ?)",
-            (key, json.dumps(value, ensure_ascii=False)),
-        )
-    except Exception as exc:
-        logger.debug("set_state_kv error for %s: %s", key, exc)
-
-
-def _get_state_kv(key, default=None):
-    try:
-        row = db_query("SELECT value FROM bot_state WHERE key = ?", (key,), one=True)
-        if not row:
-            return default
-        return json.loads(row["value"])
-    except Exception:
-        return default
-
-
 def db_init():
     try:
         db_query(
@@ -299,22 +272,26 @@ def db_init():
             )
             """
         )
+        db_query(
+            """
+            CREATE TABLE IF NOT EXISTS trade_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                signal_id TEXT NOT NULL,
+                resolved TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                pnl_pct REAL NOT NULL,
+                closed_ts REAL NOT NULL
+            )
+            """
+        )
     except Exception as exc:
         logger.error("DB init error: %s", exc)
-
-
-def _sync_positions_snapshot():
-    try:
-        rows = db_query("SELECT * FROM tracked_positions ORDER BY created_ts DESC")
-        _set_state_kv("positions_snapshot", [dict(r) for r in rows])
-    except Exception:
-        pass
 
 
 def _invalidate_positions_cache():
     with cache_lock:
         _active_pos_cache["ts"] = 0.0
-    _sync_positions_snapshot()
 
 
 def save_tracked_position(signal, symbol_raw, resolved):
@@ -357,7 +334,6 @@ def save_tracked_position(signal, symbol_raw, resolved):
 def clear_tracked_positions():
     try:
         db_query("DELETE FROM tracked_positions")
-        _set_state_kv("positions_snapshot", [])
         _invalidate_positions_cache()
         return True
     except Exception as exc:
@@ -400,6 +376,64 @@ def _is_duplicate_active_position(resolved):
 
 def _has_max_open_positions():
     return len(get_active_positions()) >= MAX_TRACKED_POSITIONS
+
+
+def _record_closed_trade_and_maybe_report(pos, outcome, pnl_pct, chat_id=None):
+    try:
+        db_query(
+            """
+            INSERT INTO trade_history (signal_id, resolved, direction, outcome, pnl_pct, closed_ts)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                pos["signal_id"],
+                pos["resolved"],
+                pos["direction"],
+                outcome,
+                float(pnl_pct),
+                time.time(),
+            ),
+        )
+        total_row = db_query("SELECT COUNT(*) AS cnt FROM trade_history", one=True)
+        total_cnt = int(total_row["cnt"] or 0) if total_row else 0
+        if total_cnt > 0 and total_cnt % BATCH_REPORT_SIZE == 0:
+            rows = db_query(
+                "SELECT * FROM trade_history ORDER BY id DESC LIMIT ?",
+                (BATCH_REPORT_SIZE,),
+            )
+            batch = [dict(r) for r in rows]
+            wins = sum(1 for r in batch if r["outcome"] == "WIN")
+            losses = len(batch) - wins
+            win_rate = (wins / len(batch)) * 100.0 if batch else 0.0
+            net_pnl = sum(float(r["pnl_pct"] or 0.0) for r in batch)
+            batch_num = total_cnt // BATCH_REPORT_SIZE
+
+            summary = (
+                f"📊 <b>تقرير كل {BATCH_REPORT_SIZE} صفقات (الدفعة #{batch_num})</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"✅ <b>الناجحة:</b> <code>{wins}</code> | ❌ <b>الخسرانة:</b> <code>{losses}</code>\n"
+                f"🎯 <b>نسبة النجاح:</b> <code>{win_rate:.1f}%</code>\n"
+                f"📈 <b>صافي النقاط المئوية:</b> <code>{net_pnl:+.2f}%</code>"
+            )
+            tg_send(summary, chat_id or TELEGRAM_CHAT_ID)
+    except Exception as exc:
+        logger.debug("record_closed_trade error: %s", exc)
+
+
+def _build_stats_summary():
+    rows = db_query("SELECT * FROM trade_history ORDER BY id DESC LIMIT 100")
+    items = [dict(r) for r in rows]
+    if not items:
+        return "📭 لا توجد صفقات مقفولة مسجلة بعد."
+    wins = sum(1 for r in items if r["outcome"] == "WIN")
+    losses = len(items) - wins
+    win_rate = (wins / len(items)) * 100.0
+    net_pnl = sum(float(r["pnl_pct"] or 0.0) for r in items)
+    return (
+        f"📊 <b>سجل الصفقات (آخر {len(items)})</b>\n"
+        f"✅ ناجحة: <code>{wins}</code> | ❌ خسرانة: <code>{losses}</code>\n"
+        f"🎯 Win Rate: <code>{win_rate:.1f}%</code> | 📈 الصافي: <code>{net_pnl:+.2f}%</code>"
+    )
 
 
 def ex_call(fn, *args, **kwargs):
@@ -555,14 +589,12 @@ def fetch_ohlcv(symbol_raw, timeframe, limit=260, use_cache=True):
         sym = clean_symbol_input(symbol_raw)
         if not sym:
             return None, None, "unknown"
-
         base = _extract_base_symbol(sym)
         cache_key = f"{base}:{timeframe}:{limit}"
         if use_cache:
             cached = _get_cached_ohlcv(cache_key)
             if cached is not None:
                 return cached
-
         for c_sym in (f"{base}/USDT:USDT", f"{base}/USDT"):
             try:
                 bars = ex_call(bingx.fetch_ohlcv, c_sym, timeframe=timeframe, limit=limit)
@@ -703,14 +735,14 @@ def get_macro_long_regime(force=False):
             lines.append(f"{icon} {short_name}: {lbl}")
         except Exception:
             continue
-    title = "⚡ QUANT EMA + ADX + RSI — 4H REGIME"
+    title = "⚡ OB + FVG + BOS — 4H REGIME"
     summary = f"{title}\n" + "\n".join(lines) if lines else f"{title}\nبيانات غير كافية"
     return {"summary": summary, "ready_count": ready_count}
 
 
 def _build_debug_report(symbols=None):
     targets = symbols or LEAD_CRYPTO_SYMBOLS
-    lines = ["🧪 <b>DEBUG — QUANT EMA + ADX + RSI</b>\n"]
+    lines = ["🧪 <b>DEBUG — OB + FVG + BOS</b>\n"]
     for sym in targets:
         try:
             resolved, h4, asset_type = fetch_ohlcv(sym, "4h", 260, use_cache=True)
@@ -792,9 +824,11 @@ def monitor_tracked_positions(chat_id=None):
             if side == "LONG":
                 if current_price <= sl:
                     action = "STOP_HIT"
+                    pnl_pct = ((current_price - entry) / max(entry, 1e-12)) * 100.0
                     msg_note = "🛑 تم ضرب وقف الخسارة."
                 elif current_price >= tp2 and last_action != "TP2_REACHED":
                     action = "TP2_REACHED"
+                    pnl_pct = 3.5
                     msg_note = "🏆 تم الوصول للهدف الثاني TP2 (3.5%)."
                 elif current_price >= tp1 and last_action == "NEW":
                     action = "TP1_BE"
@@ -803,9 +837,11 @@ def monitor_tracked_positions(chat_id=None):
             else:
                 if current_price >= sl:
                     action = "STOP_HIT"
+                    pnl_pct = ((entry - current_price) / max(entry, 1e-12)) * 100.0
                     msg_note = "🛑 تم ضرب وقف الخسارة."
                 elif current_price <= tp2 and last_action != "TP2_REACHED":
                     action = "TP2_REACHED"
+                    pnl_pct = 3.5
                     msg_note = "🏆 تم الوصول للهدف الثاني TP2 (3.5%)."
                 elif current_price <= tp1 and last_action == "NEW":
                     action = "TP1_BE"
@@ -817,7 +853,7 @@ def monitor_tracked_positions(chat_id=None):
 
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — QUANT EMA + ADX + RSI</b>\n"
+                "🛡️ <b>متابعة صفقة — OB + FVG + BOS</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -829,11 +865,13 @@ def monitor_tracked_positions(chat_id=None):
             if tg_send(msg, chat_id or TELEGRAM_CHAT_ID):
                 _inc_stat("guard_alerts_sent", 1)
 
-            if action in ("STOP_HIT", "TP2_REACHED"):
-                db_query(
-                    "DELETE FROM tracked_positions WHERE signal_id = ?",
-                    (pos["signal_id"],),
-                )
+            if action == "STOP_HIT":
+                outcome = "WIN" if (last_action == "TP1_BE" or pnl_pct >= 0) else "LOSS"
+                _record_closed_trade_and_maybe_report(pos, outcome, pnl_pct, chat_id)
+                db_query("DELETE FROM tracked_positions WHERE signal_id = ?", (pos["signal_id"],))
+            elif action == "TP2_REACHED":
+                _record_closed_trade_and_maybe_report(pos, "WIN", pnl_pct, chat_id)
+                db_query("DELETE FROM tracked_positions WHERE signal_id = ?", (pos["signal_id"],))
             else:
                 db_query(
                     "UPDATE tracked_positions SET stop_loss = ?, last_action = ?, updated_ts = ? WHERE signal_id = ?",
@@ -861,10 +899,7 @@ def analyze_symbol(
         resolved, h4, asset_type = fetch_ohlcv(symbol_raw, "4h", 260, use_cache=True)
         if not resolved or not h4:
             if manual and send_wait_report:
-                tg_send(
-                    f"❌ الأصل <code>{sym_label}</code> غير متوفر على BingX Futures.",
-                    chat_id,
-                )
+                tg_send(f"❌ الأصل <code>{sym_label}</code> غير متوفر على BingX Futures.", chat_id)
             return False, None
 
         _, h1, _ = fetch_ohlcv(symbol_raw, "1h", 260, use_cache=True)
@@ -921,13 +956,13 @@ def analyze_symbol(
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"⚡ <b>QUANT EMA + ADX + RSI — {dir_badge}</b>\n"
+                f"⚡ <b>OB + FVG + BOS — {dir_badge}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>الأصل:</b> <code>{resolved}</code>\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(live_price, d)}</code> | <b>إغلاق 1H:</b> <code>{format_num(closed_price, d)}</code>\n"
                 f"⭐ <b>التقييم:</b> <code>{signal.get('score', 100)}/100</code>\n"
                 f"🧭 <b>الحالة:</b> <code>{details.get('regime', 'N/A')}</code>\n"
-                f"📍 <b>الدخول:</b> <code>{format_num(signal.get('entry_price'), d)}</code>\n"
+                f"📍 <b>المنطقة:</b> <code>{format_num(signal.get('entry_low'), d)} - {format_num(signal.get('entry_high'), d)}</code>\n"
                 f"🛑 <b>وقف الخسارة:</b> <code>{format_num(signal.get('stop_loss'), d)}</code> (<code>{details.get('risk_pct', 0)}%</code>)\n"
                 f"🥇 <b>TP1 (1.75%):</b> <code>{format_num(tp1, d)}</code>\n"
                 f"🥈 <b>TP2 (3.50%):</b> <code>{format_num(tp2, d)}</code>\n"
@@ -946,22 +981,16 @@ def analyze_symbol(
             return sent, signal
 
         if manual and send_wait_report:
-            reasons = (
-                details.get("reasons")
-                or signal.get("reasons")
-                or [signal.get("reason", "WAIT")]
+            reasons = details.get("reasons") or signal.get("reasons") or [signal.get("reason", "WAIT")]
+            vol_note = (
+                f"\n💧 <b>سيولة BingX 24h:</b> <code>{float(vol_24h_usd):,.0f} USD</code>"
+                if vol_24h_usd is not None
+                else ""
             )
-            vol_note = ""
-            if vol_24h_usd is not None:
-                vol_note = (
-                    f"\n💧 <b>سيولة BingX 24h:</b> <code>{float(vol_24h_usd):,.0f} USD</code>"
-                )
             tg_send(
                 f"⚪ <code>{resolved}</code>\n"
                 f"<code>{signal.get('reason', 'WAIT')}</code>{vol_note}\n"
-                f"📋 <b>الأسباب:</b>\n<code>"
-                + "\n".join(f"• {r}" for r in reasons[:6])
-                + "</code>",
+                f"📋 <b>الأسباب:</b>\n<code>" + "\n".join(f"• {r}" for r in reasons[:6]) + "</code>",
                 chat_id,
             )
         return False, signal
@@ -969,10 +998,7 @@ def analyze_symbol(
         _inc_stat("errors", 1)
         logger.exception("Analyze %s error: %s", symbol_raw, exc)
         if manual and send_wait_report:
-            tg_send(
-                f"⚪ <code>{sym_label}</code>\n<code>تعذر إتمام الفحص حالياً.</code>",
-                chat_id,
-            )
+            tg_send(f"⚪ <code>{sym_label}</code>\n<code>تعذر إتمام الفحص حالياً.</code>", chat_id)
         return False, None
 
 
@@ -988,7 +1014,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"⚡ جارٍ فحص أزواج BingX Futures...\n{macro_info.get('summary', '')}",
+                f"⚡ جارٍ فحص أزواج BingX Futures (OB + FVG + BOS)...\n{macro_info.get('summary', '')}",
                 chat_id,
             )
         symbols = get_full_market_universe(
@@ -1036,10 +1062,11 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "⚡ QUANT EMA + ADX + RSI BOT\n━━━━━━━━━━━━━━━━━━\n"
+    "⚡ OB + FVG + BOS BOT\n━━━━━━━━━━━━━━━━━━\n"
     "• أرسل رمز عملة (مثل BTC أو SOL) للفحص الفوري.\n"
     "• /scan لفحص السوق ومتابعة الصفقات.\n"
-    "• /debug [BTC ETH...] لعرض أسباب الرفض للعملات القيادية.\n"
+    "• /debug [BTC ETH...] لعرض أسباب الرفض.\n"
+    "• /stats لعرض سجل الناجحة والخسرانة.\n"
     "• /regime لعرض حالة 4H.\n"
     "• /positions لعرض الصفقات، /clearpos لمسحها.\n"
     "• /health للتحقق من الحالة."
@@ -1061,14 +1088,15 @@ def handle_update(data):
     if cmd in ("/start", "/help"):
         tg_send(HELP_TEXT, chat_id)
     elif cmd == "/health":
-        tg_send("🟢 <b>BOT ONLINE</b> — QUANT EMA + ADX + RSI", chat_id)
+        tg_send("🟢 <b>BOT ONLINE</b> — OB + FVG + BOS", chat_id)
     elif cmd == "/regime":
         info = get_macro_long_regime(force=True)
         tg_send(info["summary"], chat_id)
+    elif cmd == "/stats":
+        tg_send(_build_stats_summary(), chat_id)
     elif cmd == "/debug":
         extra_syms = [f"{_extract_base_symbol(s)}/USDT:USDT" for s in parts[1:5]]
-        report = _build_debug_report(extra_syms or LEAD_CRYPTO_SYMBOLS)
-        tg_send(report, chat_id)
+        tg_send(_build_debug_report(extra_syms or LEAD_CRYPTO_SYMBOLS), chat_id)
     elif cmd in ("/scan", "/gainers"):
         threading.Thread(target=run_full_scan, args=(chat_id,), daemon=True).start()
     elif cmd == "/positions":
@@ -1099,7 +1127,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "QUANT_EMA_ADX_RSI_1H",
+            "strategy": "OB_FVG_BOS_1H",
             "min_score": AUTO_MIN_SCORE,
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
             "stats": stats_snap,
