@@ -23,6 +23,9 @@ logging.basicConfig(
 logger = logging.getLogger("ObFvgBot")
 app = Flask(__name__)
 
+STRATEGY_NAME = "OB_FVG_BOS_1H"
+STRATEGY_TITLE = "OB + FVG + BOS"
+
 # ------------------------------------------------------------------
 # Telegram & Connection Tools
 # ------------------------------------------------------------------
@@ -409,7 +412,7 @@ def _record_closed_trade_and_maybe_report(pos, outcome, pnl_pct, chat_id=None):
             batch_num = total_cnt // BATCH_REPORT_SIZE
 
             summary = (
-                f"📊 <b>تقرير كل {BATCH_REPORT_SIZE} صفقات (الدفعة #{batch_num})</b>\n"
+                f"📊 <b>تقرير كل {BATCH_REPORT_SIZE} صفقات — {STRATEGY_TITLE} (الدفعة #{batch_num})</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"✅ <b>الناجحة:</b> <code>{wins}</code> | ❌ <b>الخسرانة:</b> <code>{losses}</code>\n"
                 f"🎯 <b>نسبة النجاح:</b> <code>{win_rate:.1f}%</code>\n"
@@ -430,7 +433,7 @@ def _build_stats_summary():
     win_rate = (wins / len(items)) * 100.0
     net_pnl = sum(float(r["pnl_pct"] or 0.0) for r in items)
     return (
-        f"📊 <b>سجل الصفقات (آخر {len(items)})</b>\n"
+        f"📊 <b>سجل الصفقات — {STRATEGY_TITLE} (آخر {len(items)})</b>\n"
         f"✅ ناجحة: <code>{wins}</code> | ❌ خسرانة: <code>{losses}</code>\n"
         f"🎯 Win Rate: <code>{win_rate:.1f}%</code> | 📈 الصافي: <code>{net_pnl:+.2f}%</code>"
     )
@@ -735,14 +738,14 @@ def get_macro_long_regime(force=False):
             lines.append(f"{icon} {short_name}: {lbl}")
         except Exception:
             continue
-    title = "⚡ OB + FVG + BOS — 4H REGIME"
+    title = f"⚡ {STRATEGY_TITLE} — 4H REGIME"
     summary = f"{title}\n" + "\n".join(lines) if lines else f"{title}\nبيانات غير كافية"
     return {"summary": summary, "ready_count": ready_count}
 
 
 def _build_debug_report(symbols=None):
     targets = symbols or LEAD_CRYPTO_SYMBOLS
-    lines = ["🧪 <b>DEBUG — OB + FVG + BOS</b>\n"]
+    lines = [f"🧪 <b>DEBUG — {STRATEGY_TITLE}</b>\n"]
     for sym in targets:
         try:
             resolved, h4, asset_type = fetch_ohlcv(sym, "4h", 260, use_cache=True)
@@ -853,7 +856,7 @@ def monitor_tracked_positions(chat_id=None):
 
             d = decimals_for(current_price)
             msg = (
-                "🛡️ <b>متابعة صفقة — OB + FVG + BOS</b>\n"
+                f"🛡️ <b>متابعة صفقة — {STRATEGY_TITLE}</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"💎 <b>الأصل:</b> <code>{pos['resolved']}</code> ({side})\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(current_price, d)}</code>\n"
@@ -941,7 +944,7 @@ def analyze_symbol(
                     if direction_counts.get(direction, 0) >= MAX_PER_DIRECTION_PER_SCAN:
                         return False, signal
 
-            key = f"{_extract_base_symbol(resolved)}:{direction}"
+            key = f"{STRATEGY_NAME}:{_extract_base_symbol(resolved)}:{direction}"
             now_ts = time.time()
             with cache_lock:
                 last_sent = _sent_signals_cache.get(key, 0)
@@ -956,7 +959,7 @@ def analyze_symbol(
 
             msg = (
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"⚡ <b>OB + FVG + BOS — {dir_badge}</b>\n"
+                f"⚡ <b>{STRATEGY_TITLE} — {dir_badge}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>الأصل:</b> <code>{resolved}</code>\n"
                 f"💵 <b>السعر اللحظي:</b> <code>{format_num(live_price, d)}</code> | <b>إغلاق 1H:</b> <code>{format_num(closed_price, d)}</code>\n"
@@ -1014,7 +1017,7 @@ def run_full_scan(chat_id=None):
         macro_info = get_macro_long_regime(force=True)
         if is_manual_scan:
             tg_send(
-                f"⚡ جارٍ فحص أزواج BingX Futures (OB + FVG + BOS)...\n{macro_info.get('summary', '')}",
+                f"⚡ جارٍ فحص أزواج BingX Futures ({STRATEGY_TITLE})...\n{macro_info.get('summary', '')}",
                 chat_id,
             )
         symbols = get_full_market_universe(
@@ -1042,7 +1045,7 @@ def run_full_scan(chat_id=None):
 
         if is_manual_scan:
             tg_send(
-                f"✅ انتهى الفحص.\n🔎 المفحوصة: {len(symbols)}\n🔥 المؤهلة: {found} "
+                f"✅ انتهى الفحص ({STRATEGY_TITLE}).\n🔎 المفحوصة: {len(symbols)}\n🔥 المؤهلة: {found} "
                 f"(LONG: {direction_counts['LONG']} | SHORT: {direction_counts['SHORT']})",
                 chat_id,
             )
@@ -1062,7 +1065,7 @@ def background_auto_scheduler():
 
 
 HELP_TEXT = (
-    "⚡ OB + FVG + BOS BOT\n━━━━━━━━━━━━━━━━━━\n"
+    f"⚡ {STRATEGY_TITLE} BOT\n━━━━━━━━━━━━━━━━━━\n"
     "• أرسل رمز عملة (مثل BTC أو SOL) للفحص الفوري.\n"
     "• /scan لفحص السوق ومتابعة الصفقات.\n"
     "• /debug [BTC ETH...] لعرض أسباب الرفض.\n"
@@ -1088,7 +1091,7 @@ def handle_update(data):
     if cmd in ("/start", "/help"):
         tg_send(HELP_TEXT, chat_id)
     elif cmd == "/health":
-        tg_send("🟢 <b>BOT ONLINE</b> — OB + FVG + BOS", chat_id)
+        tg_send(f"🟢 <b>BOT ONLINE</b> — {STRATEGY_TITLE}", chat_id)
     elif cmd == "/regime":
         info = get_macro_long_regime(force=True)
         tg_send(info["summary"], chat_id)
@@ -1127,7 +1130,7 @@ def index():
     return jsonify(
         {
             "status": "running",
-            "strategy": "OB_FVG_BOS_1H",
+            "strategy": STRATEGY_NAME,
             "min_score": AUTO_MIN_SCORE,
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
             "stats": stats_snap,
