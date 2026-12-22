@@ -7,19 +7,21 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger("QuantEmaAdxEngine")
+logger = logging.getLogger("ObFvgBosEngine")
 
 
 class StrategyEngine:
     """
-    محرك استراتيجية EMA + ADX + RSI (معدّل):
+    محرك استراتيجية Order Block + Fair Value Gap (FVG) + BOS:
     - سيولة 24h >= 20,000,000 USD
-    - 1H للدخول مع فريم 4H (يمنع المعاكس تماماً ويسمح بـ NEUTRAL)
-    - ADX(14) > 25
-    - EMA(200), EMA(21) vs EMA(55) + Pullback على EMA 21/55 + شمعة انعكاسية
-    - RSI(14): LONG [45..68], SHORT [30..55]
-    - Volume شمعة الدخول > متوسط آخر 20 شمعة
-    - SL: max(swing, 1.5 * ATR(14)) بحد أقصى 3%
+    - 4H لتحديد التحيز العام (LONG / SHORT / NEUTRAL)
+    - 1H للكشف عن:
+      1) هبوط/صعود سابق (Swing/Trend)
+      2) منطقة Order Block (آخر شمعة معاكسة قبل الحركة الاندفاعية)
+      3) حركة اندفاعية + كسر هيكل (BOS)
+      4) فجوة سعرية (FVG)
+      5) إعادة اختبار (Pullback) إلى OB/FVG مع شمعة رفض (Rejection)
+    - SL أسفل/أعلى الـ OB بحد أقصى max_stop_pct
     - TP1: 1.75% (تأمين Break-Even)، TP2: 3.5%
     """
 
@@ -32,7 +34,7 @@ class StrategyEngine:
         auto_min_score: int = 100,
         max_auto_risk_pct: float = 3.0,
         allow_counter_trend: bool = False,
-        min_adx: float = 25.0,
+        min_adx: float = 20.0,
         min_rvol: float = 1.0,
         max_24h_chase_pct: float = 80.0,
         min_liquidity_usd: float = 20_000_000.0,
@@ -52,30 +54,13 @@ class StrategyEngine:
 
         self.min_score = min(max(int(min_score or 100), 60), 100)
         self.auto_min_score = min(max(int(auto_min_score or 100), 60), 100)
-        self.max_stop_pct = min(max(float(max_stop_pct or 3.0), 0.3), 3.0)
-        self.allow_counter_trend = False
-        self.min_adx = max(float(min_adx or 25.0), 25.0)
-        self.min_rvol = max(float(min_rvol or 1.0), 1.0)
-        self.max_24h_chase_pct = max(float(max_24h_chase_pct or 80.0), 15.0)
+        self.max_stop_pct = min(max(float(max_stop_pct or 3.0), 0.3), 5.0)
+        self.allow_counter_trend = bool(allow_counter_trend)
+        self.min_adx = float(min_adx or 20.0)
+        self.min_rvol = float(min_rvol or 1.0)
+        self.max_24h_chase_pct = float(max_24h_chase_pct or 80.0)
         self.min_liquidity_usd = max(float(min_liquidity_usd or 20_000_000.0), 20_000_000.0)
-        self.max_spread_pct = max(float(max_spread_pct or 0.25), 0.05)
-
-        self.min_funding_rate = -0.0015
-        self.max_funding_rate = 0.0015
-
-    def get_session_status(self, utc_hour: Optional[int] = None) -> Dict[str, Any]:
-        if utc_hour is None:
-            utc_hour = datetime.datetime.now(datetime.timezone.utc).hour
-        h = int(utc_hour) % 24
-        if 7 <= h < 13:
-            return {"name": "جلسة لندن", "code": "LONDON", "active": True}
-        if 13 <= h < 16:
-            return {"name": "تداخل لندن ونيويورك", "code": "LONDON_NY", "active": True}
-        if 16 <= h < 22:
-            return {"name": "جلسة نيويورك", "code": "NY", "active": True}
-        if 22 <= h or h < 2:
-            return {"name": "بعد نيويورك", "code": "POST_NY", "active": False}
-        return {"name": "جلسة آسيا", "code": "ASIA", "active": True}
+        self.max_spread_pct = float(max_spread_pct or 0.25)
 
     def prepare_dataframe(self, bars: Optional[List[Any]]) -> pd.DataFrame:
         cols = ["ts", "open", "high", "low", "close", "volume"]
@@ -109,99 +94,141 @@ class StrategyEngine:
     def _ema(self, s: pd.Series, period: int) -> pd.Series:
         return s.ewm(span=period, adjust=False).mean()
 
-    def _rsi(self, s: pd.Series, period: int = 14) -> float:
-        delta = s.diff()
-        gain = delta.clip(lower=0.0).ewm(alpha=1.0 / period, adjust=False).mean()
-        loss = (-delta.clip(upper=0.0)).ewm(alpha=1.0 / period, adjust=False).mean()
-        rs = gain / loss.replace(0.0, np.nan)
-        rsi = 100.0 - (100.0 / (1.0 + rs))
-        val = float(rsi.iloc[-1]) if not rsi.empty else 50.0
-        return val if math.isfinite(val) else 50.0
-
-    def _atr_series(self, df: pd.DataFrame, period: int = 14) -> pd.Series:
-        h = df["high"].astype(float)
-        l = df["low"].astype(float)
-        c = df["close"].astype(float)
-        prev_c = c.shift(1)
-        tr = pd.concat(
-            [(h - l), (h - prev_c).abs(), (l - prev_c).abs()],
-            axis=1,
-        ).max(axis=1)
-        return tr.ewm(alpha=1.0 / period, adjust=False).mean()
-
-    def _adx(self, df: pd.DataFrame, period: int = 14) -> float:
-        if df is None or len(df) < period + 2:
-            return 0.0
-        h = df["high"].astype(float)
-        l = df["low"].astype(float)
-        c = df["close"].astype(float)
-
-        up_move = h.diff()
-        down_move = -l.diff()
-        plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-        minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-
-        prev_c = c.shift(1)
-        tr = pd.concat(
-            [(h - l), (h - prev_c).abs(), (l - prev_c).abs()],
-            axis=1,
-        ).max(axis=1)
-
-        atr = tr.ewm(alpha=1.0 / period, adjust=False).mean().replace(0.0, np.nan)
-        plus_di = 100.0 * pd.Series(plus_dm, index=df.index).ewm(alpha=1.0 / period, adjust=False).mean() / atr
-        minus_di = 100.0 * pd.Series(minus_dm, index=df.index).ewm(alpha=1.0 / period, adjust=False).mean() / atr
-
-        dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0.0, np.nan)
-        adx = dx.ewm(alpha=1.0 / period, adjust=False).mean()
-        val = float(adx.iloc[-1]) if not adx.empty else 0.0
-        return val if math.isfinite(val) else 0.0
-
     def _htf_bias_4h(self, df_4h: pd.DataFrame) -> str:
         if df_4h is None or len(df_4h) < 56:
             return "UNKNOWN"
         c = df_4h["close"].astype(float)
-        ema21 = self._ema(c, 21)
-        ema55 = self._ema(c, 55)
+        ema21 = float(self._ema(c, 21).iloc[-1])
+        ema55 = float(self._ema(c, 55).iloc[-1])
         px = float(c.iloc[-1])
-        e21 = float(ema21.iloc[-1])
-        e55 = float(ema55.iloc[-1])
         if len(c) >= 200:
             ema200 = float(self._ema(c, 200).iloc[-1])
-            if px > ema200 and e21 > e55:
+            if px > ema200 and ema21 > ema55:
                 return "LONG"
-            if px < ema200 and e21 < e55:
+            if px < ema200 and ema21 < ema55:
                 return "SHORT"
             return "NEUTRAL"
-        if e21 > e55 and px >= e55:
+        if ema21 > ema55 and px >= ema55:
             return "LONG"
-        if e21 < e55 and px <= e55:
+        if ema21 < ema55 and px <= ema55:
             return "SHORT"
         return "NEUTRAL"
 
-    def _is_reversal_candle(self, df: pd.DataFrame, direction: str) -> bool:
+    def _is_rejection_candle(self, df: pd.DataFrame, direction: str) -> bool:
         o = float(df["open"].iloc[-1])
         h = float(df["high"].iloc[-1])
         l = float(df["low"].iloc[-1])
         c = float(df["close"].iloc[-1])
         rng = max(h - l, 1e-12)
         body = abs(c - o)
-
         if direction == "LONG":
             lower_wick = max(min(o, c) - l, 0.0)
-            hammer = (c > o) and (lower_wick >= body * 1.5) and (lower_wick / rng >= 0.35)
-            bull_body = (c > o) and (body / rng >= 0.55)
-            return bool(hammer or bull_body)
-        else:
-            upper_wick = max(h - max(o, c), 0.0)
-            shooting_star = (c < o) and (upper_wick >= body * 1.5) and (upper_wick / rng >= 0.35)
-            bear_body = (c < o) and (body / rng >= 0.55)
-            return bool(shooting_star or bear_body)
+            return bool((c > o and lower_wick >= body * 1.2 and lower_wick / rng >= 0.30) or (c > o and body / rng >= 0.55))
+        upper_wick = max(h - max(o, c), 0.0)
+        return bool((c < o and upper_wick >= body * 1.2 and upper_wick / rng >= 0.30) or (c < o and body / rng >= 0.55))
 
-    def _is_impulse_chase(self, df: pd.DataFrame, atr_val: float) -> bool:
-        if len(df) < 2 or atr_val <= 0:
-            return False
-        prev_rng = abs(float(df["close"].iloc[-2]) - float(df["open"].iloc[-2]))
-        return prev_rng > (atr_val * 2.5)
+    def _find_bullish_ob_fvg_bos(self, df: pd.DataFrame) -> Optional[Dict[str, float]]:
+        n = len(df)
+        if n < 25:
+            return None
+        highs = df["high"].astype(float).values
+        lows = df["low"].astype(float).values
+        opens = df["open"].astype(float).values
+        closes = df["close"].astype(float).values
+
+        # البحث عن آخر FVG صاعد (شمعة i-2 high < شمعة i low) خلال آخر 22 شمعة
+        for i in range(n - 3, max(8, n - 23), -1):
+            fvg_low = highs[i - 2]
+            fvg_high = lows[i]
+            if fvg_high <= fvg_low:
+                continue
+
+            # البحث عن Order Block هابط قبل الفجوة
+            ob_idx = None
+            for j in range(i - 1, max(3, i - 10), -1):
+                if closes[j] < opens[j]:
+                    ob_idx = j
+                    break
+            if ob_idx is None:
+                continue
+
+            ob_low = lows[ob_idx]
+            ob_high = highs[ob_idx]
+
+            # التحقق من وجود هبوط سابق قبل الـ OB وكسر هيكل (BOS) بعده
+            prior_high = float(np.max(highs[max(0, ob_idx - 15) : ob_idx]))
+            prev_low = float(np.min(lows[max(0, ob_idx - 10) : ob_idx]))
+            if ob_low >= prev_low * 1.015:
+                continue
+
+            post_high = float(np.max(highs[ob_idx + 1 : n]))
+            swing_ref = float(np.max(highs[max(0, ob_idx - 12) : max(ob_idx + 1, n - 3)]))
+            if post_high <= swing_ref and post_high < prior_high * 0.995:
+                continue
+
+            # التحقق من أن السعر الحالي في Pullback إلى منطقة OB أو FVG
+            zone_low = min(ob_low, fvg_low)
+            zone_high = max(ob_high, fvg_high)
+            curr_low = lows[-1]
+            curr_close = closes[-1]
+            in_zone = (curr_low <= zone_high * 1.005) and (curr_close >= zone_low * 0.992)
+            if in_zone:
+                return {
+                    "ob_low": float(ob_low),
+                    "ob_high": float(ob_high),
+                    "fvg_low": float(fvg_low),
+                    "fvg_high": float(fvg_high),
+                    "zone_low": float(zone_low),
+                    "zone_high": float(zone_high),
+                }
+        return None
+
+    def _find_bearish_ob_fvg_bos(self, df: pd.DataFrame) -> Optional[Dict[str, float]]:
+        n = len(df)
+        if n < 25:
+            return None
+        highs = df["high"].astype(float).values
+        lows = df["low"].astype(float).values
+        opens = df["open"].astype(float).values
+        closes = df["close"].astype(float).values
+
+        for i in range(n - 3, max(8, n - 23), -1):
+            fvg_high = lows[i - 2]
+            fvg_low = highs[i]
+            if fvg_high <= fvg_low:
+                continue
+
+            ob_idx = None
+            for j in range(i - 1, max(3, i - 10), -1):
+                if closes[j] > opens[j]:
+                    ob_idx = j
+                    break
+            if ob_idx is None:
+                continue
+
+            ob_low = lows[ob_idx]
+            ob_high = highs[ob_idx]
+
+            post_low = float(np.min(lows[ob_idx + 1 : n]))
+            swing_ref = float(np.min(lows[max(0, ob_idx - 12) : max(ob_idx + 1, n - 3)]))
+            if post_low >= swing_ref:
+                continue
+
+            zone_low = min(ob_low, fvg_low)
+            zone_high = max(ob_high, fvg_high)
+            curr_high = highs[-1]
+            curr_close = closes[-1]
+            in_zone = (curr_high >= zone_low * 0.995) and (curr_close <= zone_high * 1.008)
+            if in_zone:
+                return {
+                    "ob_low": float(ob_low),
+                    "ob_high": float(ob_high),
+                    "fvg_low": float(fvg_low),
+                    "fvg_high": float(fvg_high),
+                    "zone_low": float(zone_low),
+                    "zone_high": float(zone_high),
+                }
+        return None
 
     def analyze_multi_timeframe(
         self,
@@ -224,136 +251,77 @@ class StrategyEngine:
         df_1h = self._closed_df(raw_1h)
         df_4h = self._closed_df(raw_4h)
 
-        no_trade_msg = "لا توجد صفقات آمنة حالياً - السوق في حالة تذبذب أو عدم وضوح اتجاه"
+        no_trade_msg = "لا توجد إعدادات OB + FVG + BOS مكتملة حالياً"
 
         if str(asset_type or "crypto").lower() != "crypto":
-            return "WAIT", 0.0, {"direction": "WAIT", "score": 0, "reason": no_trade_msg, "details": {"quality": "WEAK", "reasons": [no_trade_msg]}}
+            return "WAIT", 0.0, {"direction": "WAIT", "score": 0, "reason": no_trade_msg, "reasons": [no_trade_msg], "details": {"quality": "WEAK", "reasons": [no_trade_msg]}}
 
         if volume_24h_usd is not None and float(volume_24h_usd) < self.min_liquidity_usd:
-            return (
-                "WAIT",
-                0.0,
-                {
-                    "direction": "WAIT",
-                    "score": 0,
-                    "reason": no_trade_msg,
-                    "details": {"quality": "WEAK", "reasons": [f"24h Volume < 20M ({float(volume_24h_usd):,.0f})"]},
-                },
-            )
+            r = f"24h Volume < 20M ({float(volume_24h_usd):,.0f})"
+            return "WAIT", 0.0, {"direction": "WAIT", "score": 0, "reason": no_trade_msg, "reasons": [r], "details": {"quality": "WEAK", "reasons": [r]}}
 
-        if len(df_1h) < 205:
-            return (
-                "WAIT",
-                0.0,
-                {
-                    "direction": "WAIT",
-                    "score": 0,
-                    "reason": no_trade_msg,
-                    "details": {"quality": "WEAK", "reasons": [f"1H candles < 205 ({len(df_1h)})"]},
-                },
-            )
+        if len(df_1h) < 40:
+            r = f"1H candles < 40 ({len(df_1h)})"
+            return "WAIT", 0.0, {"direction": "WAIT", "score": 0, "reason": no_trade_msg, "reasons": [r], "details": {"quality": "WEAK", "reasons": [r]}}
 
         htf_bias = self._htf_bias_4h(df_4h)
-        if htf_bias == "UNKNOWN":
+        live_px = float(df_1h["close"].iloc[-1])
+
+        bull_setup = self._find_bullish_ob_fvg_bos(df_1h) if htf_bias != "SHORT" else None
+        bear_setup = self._find_bearish_ob_fvg_bos(df_1h) if htf_bias != "LONG" else None
+
+        rejects: List[str] = []
+        chosen_dir: Optional[str] = None
+        setup: Optional[Dict[str, float]] = None
+
+        if bull_setup and self._is_rejection_candle(df_1h, "LONG"):
+            chosen_dir = "LONG"
+            setup = bull_setup
+        elif bear_setup and self._is_rejection_candle(df_1h, "SHORT"):
+            chosen_dir = "SHORT"
+            setup = bear_setup
+        else:
+            if htf_bias == "LONG" and not bull_setup:
+                rejects.append("No 1H Bullish OB+FVG+BOS pullback")
+            elif htf_bias == "SHORT" and not bear_setup:
+                rejects.append("No 1H Bearish OB+FVG+BOS pullback")
+            else:
+                rejects.append("No OB+FVG+BOS zone or rejection candle")
+
+        if chosen_dir is None or setup is None:
             return (
                 "WAIT",
-                0.0,
+                live_px,
                 {
                     "direction": "WAIT",
                     "score": 0,
+                    "setup_type": "OB-FVG-BOS-1H",
+                    "timeframe": "1H (4H)",
+                    "entry_price": round(live_px, 10),
+                    "reasons": rejects,
                     "reason": no_trade_msg,
-                    "details": {"quality": "WEAK", "reasons": ["4H bias=UNKNOWN"]},
+                    "details": {
+                        "quality": "WEAK",
+                        "regime": f"4H:{htf_bias}",
+                        "risk_pct": 0.0,
+                        "reasons": rejects,
+                    },
                 },
             )
 
-        c = df_1h["close"].astype(float)
-        l = df_1h["low"].astype(float)
-        h = df_1h["high"].astype(float)
-        v = df_1h["volume"].astype(float)
-
-        ema21 = float(self._ema(c, 21).iloc[-1])
-        ema55 = float(self._ema(c, 55).iloc[-1])
-        ema200 = float(self._ema(c, 200).iloc[-1])
-        rsi14 = self._rsi(c, 14)
-        adx14 = self._adx(df_1h, 14)
-        atr14 = float(self._atr_series(df_1h, 14).iloc[-1])
-        live_px = float(c.iloc[-1])
-
-        vol_now = float(v.iloc[-1])
-        vol_avg20 = float(v.iloc[-21:-1].mean()) if len(v) >= 21 else float(v.iloc[:-1].mean())
-        vol_ok = vol_avg20 > 0 and vol_now > vol_avg20
-
-        # تحديد الاتجاه المرشح: يسمح بـ NEUTRAL على 4H ويمنع المعاكس تماماً
-        if htf_bias == "LONG":
-            candidate_dir = "LONG"
-        elif htf_bias == "SHORT":
-            candidate_dir = "SHORT"
-        else:
-            if live_px > ema200 and ema21 > ema55:
-                candidate_dir = "LONG"
-            elif live_px < ema200 and ema21 < ema55:
-                candidate_dir = "SHORT"
-            else:
-                return (
-                    "WAIT",
-                    live_px,
-                    {
-                        "direction": "WAIT",
-                        "score": 0,
-                        "reason": no_trade_msg,
-                        "reasons": ["4H bias=NEUTRAL & 1H EMA unaligned"],
-                        "details": {"quality": "WEAK", "reasons": ["4H bias=NEUTRAL & 1H EMA unaligned"]},
-                    },
-                )
-
-        rejects: List[str] = []
-        if adx14 <= self.min_adx:
-            rejects.append(f"ADX(14)={adx14:.1f} <= {self.min_adx:.0f}")
-        if not vol_ok:
-            rejects.append("Volume <= Avg20")
-        if self._is_impulse_chase(df_1h, atr14):
-            rejects.append("Impulse chase detected")
-
-        is_long = candidate_dir == "LONG"
-        if is_long:
-            if htf_bias == "SHORT":
-                rejects.append("4H bias=SHORT opposes LONG")
-            if not (live_px > ema200 and ema21 > ema55):
-                rejects.append("EMA 1H LONG mismatch")
-            if not (45.0 <= rsi14 <= 68.0):
-                rejects.append(f"RSI(14)={rsi14:.1f} out of [45,68]")
-            near_ema = (abs(live_px - ema21) / ema21 <= 0.015) or (abs(live_px - ema55) / ema55 <= 0.015) or (float(l.iloc[-1]) <= ema21 <= live_px)
-            if not near_ema:
-                rejects.append("No Pullback to EMA 21/55")
-            if not self._is_reversal_candle(df_1h, "LONG"):
-                rejects.append("No bullish reversal candle")
-
-            swing_low = float(l.iloc[-10:].min())
-            raw_sl = min(swing_low, live_px - (1.5 * atr14))
+        if chosen_dir == "LONG":
+            raw_sl = setup["ob_low"] * 0.998
             sl_pct = ((live_px - raw_sl) / max(live_px, 1e-12)) * 100.0
-            if sl_pct > self.max_stop_pct or sl_pct <= 0.0:
-                rejects.append(f"SL%={sl_pct:.2f}% > {self.max_stop_pct:.0f}%")
+            if sl_pct <= 0 or sl_pct > self.max_stop_pct:
+                rejects.append(f"SL%={sl_pct:.2f}% out of (0,{self.max_stop_pct}]")
             sl = live_px * (1.0 - min(max(sl_pct, 0.3), self.max_stop_pct) / 100.0)
             tp1 = live_px * 1.0175
             tp2 = live_px * 1.035
         else:
-            if htf_bias == "LONG":
-                rejects.append("4H bias=LONG opposes SHORT")
-            if not (live_px < ema200 and ema21 < ema55):
-                rejects.append("EMA 1H SHORT mismatch")
-            if not (30.0 <= rsi14 <= 55.0):
-                rejects.append(f"RSI(14)={rsi14:.1f} out of [30,55]")
-            near_ema = (abs(live_px - ema21) / ema21 <= 0.015) or (abs(live_px - ema55) / ema55 <= 0.015) or (live_px <= ema21 <= float(h.iloc[-1]))
-            if not near_ema:
-                rejects.append("No Pullback to EMA 21/55")
-            if not self._is_reversal_candle(df_1h, "SHORT"):
-                rejects.append("No bearish reversal candle")
-
-            swing_high = float(h.iloc[-10:].max())
-            raw_sl = max(swing_high, live_px + (1.5 * atr14))
+            raw_sl = setup["ob_high"] * 1.002
             sl_pct = ((raw_sl - live_px) / max(live_px, 1e-12)) * 100.0
-            if sl_pct > self.max_stop_pct or sl_pct <= 0.0:
-                rejects.append(f"SL%={sl_pct:.2f}% > {self.max_stop_pct:.0f}%")
+            if sl_pct <= 0 or sl_pct > self.max_stop_pct:
+                rejects.append(f"SL%={sl_pct:.2f}% out of (0,{self.max_stop_pct}]")
             sl = live_px * (1.0 + min(max(sl_pct, 0.3), self.max_stop_pct) / 100.0)
             tp1 = live_px * 0.9825
             tp2 = live_px * 0.965
@@ -365,16 +333,14 @@ class StrategyEngine:
                 {
                     "direction": "WAIT",
                     "score": 0,
-                    "setup_type": "QUANT-EMA-ADX-1H",
+                    "setup_type": "OB-FVG-BOS-1H",
                     "timeframe": "1H (4H)",
                     "entry_price": round(live_px, 10),
-                    "stop_loss": round(sl, 10),
-                    "take_profits": [round(tp1, 10), round(tp2, 10)],
                     "reasons": rejects,
                     "reason": no_trade_msg,
                     "details": {
                         "quality": "WEAK",
-                        "regime": f"4H:{htf_bias} | ADX:{adx14:.1f} | RSI:{rsi14:.1f}",
+                        "regime": f"4H:{htf_bias}",
                         "risk_pct": round(sl_pct, 2),
                         "reasons": rejects,
                     },
@@ -382,18 +348,18 @@ class StrategyEngine:
             )
 
         summary_line = (
-            f"EMA(200/55/21) aligned {candidate_dir} (4H:{htf_bias}), RSI(14)={rsi14:.1f}, ADX(14)={adx14:.1f}, "
-            f"Vol={vol_now:.0f} > Avg20={vol_avg20:.0f}"
+            f"1H {chosen_dir} OB+FVG+BOS Rejection (4H:{htf_bias}) | "
+            f"Zone={setup['zone_low']:.6f}-{setup['zone_high']:.6f}"
         )
         payload = {
             "signal_id": uuid.uuid4().hex[:16],
-            "direction": candidate_dir,
+            "direction": chosen_dir,
             "score": 100,
-            "setup_type": "QUANT-EMA-ADX-1H",
-            "signal_label": f"QUANT {candidate_dir} 🎯",
+            "setup_type": "OB-FVG-BOS-1H",
+            "signal_label": f"OB+FVG {chosen_dir} 🎯",
             "timeframe": "1H (4H)",
-            "entry_low": round(live_px, 10),
-            "entry_high": round(live_px, 10),
+            "entry_low": round(setup["zone_low"], 10),
+            "entry_high": round(setup["zone_high"], 10),
             "entry_price": round(live_px, 10),
             "stop_loss": round(sl, 10),
             "take_profits": [round(tp1, 10), round(tp2, 10)],
@@ -402,9 +368,9 @@ class StrategyEngine:
             "reason": summary_line,
             "details": {
                 "quality": "STRONG",
-                "regime": f"4H:{htf_bias} | ADX:{adx14:.1f} | RSI:{rsi14:.1f}",
+                "regime": f"4H:{htf_bias} | OB+FVG+BOS",
                 "risk_pct": round(sl_pct, 2),
                 "reasons": [summary_line],
             },
         }
-        return candidate_dir, live_px, payload
+        return chosen_dir, live_px, payload
