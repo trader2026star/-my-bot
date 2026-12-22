@@ -9,7 +9,7 @@ class StrategyEngine:
     """
     محرك تلاقي 4H (EMA 50 + Rolling VWAP + Fib 0.618):
     - وقف خسارة هيكلي (أسفل/أعلى القاع أو القمة المرجعية مع هامش)
-    - أهداف هيكلية/فيبوناتشي (TP1, TP2, TP3) بدلاً من النسب الثابتة القديمة
+    - أهداف هيكلية/فيبوناتشي (TP1, TP2, TP3)
     """
 
     def __init__(
@@ -33,11 +33,17 @@ class StrategyEngine:
             risk /= 100.0
         self.default_risk_pct = min(max(risk, 0.001), 0.03)
         self.max_stop_pct = min(max(float(max_stop_pct or 6.5), 1.0), 12.0)
+        self.max_auto_risk_pct = min(max(float(max_auto_risk_pct or 6.5), 1.0), 12.0)
         self.min_liquidity_usd = max(
             float(min_liquidity_usd or 20_000_000.0), 20_000_000.0
         )
         self.min_score = min(max(int(min_score or 100), 60), 100)
         self.auto_min_score = min(max(int(auto_min_score or 100), 60), 100)
+        self.allow_counter_trend = bool(allow_counter_trend)
+        self.min_adx = float(min_adx or 20.0)
+        self.min_rvol = float(min_rvol or 1.0)
+        self.max_24h_chase_pct = float(max_24h_chase_pct or 80.0)
+        self.max_spread_pct = float(max_spread_pct or 0.25)
 
     def prepare_dataframe(self, bars: Optional[List[Any]]) -> pd.DataFrame:
         cols = ["ts", "open", "high", "low", "close", "volume"]
@@ -229,7 +235,6 @@ class StrategyEngine:
             )
 
         if chosen_dir == "LONG":
-            # وقف هيكلي أسفل القاع المرجعي (أو fib 0.786 كحد أدنى منطقي)
             fib_786_long = swing_high - (rng * 0.786)
             sl = min(swing_low * 0.995, fib_786_long)
             sl_pct = ((live_px - sl) / max(live_px, 1e-12)) * 100.0
@@ -237,7 +242,6 @@ class StrategyEngine:
                 sl_pct = min(max(sl_pct, 1.5), self.max_stop_pct)
                 sl = live_px * (1.0 - sl_pct / 100.0)
 
-            # أهداف هيكلية/فيبوناتشي متدرجة (مثل خطة ETH: TP1, TP2, TP3)
             tp1 = max(swing_high - (rng * 0.382), live_px * 1.025)
             tp2 = max(swing_high, tp1 * 1.03)
             tp3 = max(swing_low + (rng * 1.272), tp2 * 1.04)
@@ -258,14 +262,14 @@ class StrategyEngine:
             rr_num = live_px - tp3
 
         summary_line = (
-            f"4H {chosen_dir} Confluence (Fib0.618={ref_level:.6f}, EMA50={ema50:.6f}, VWAP={vwap:.6f})"
+            f"4H {chosen_dir} Confluence (Fib0.618={ref_level:.6f}, "
+            f"EMA50={ema50:.6f}, VWAP={vwap:.6f})"
         )
         payload = {
             "signal_id": uuid.uuid4().hex[:16],
             "direction": chosen_dir,
             "score": 100,
             "setup_type": "CONFLUENCE-4H",
-            "signal_label": f"4H CONFLUENCE {chosen_dir} 🎯",
             "timeframe": "4H",
             "entry_low": round(min(live_px, ref_level), 10),
             "entry_high": round(max(live_px, ref_level), 10),
