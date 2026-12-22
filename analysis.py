@@ -2,18 +2,14 @@ import math
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
 import pandas as pd
 
 
 class StrategyEngine:
     """
     محرك تلاقي 4H (EMA 50 + Rolling VWAP + Fib 0.618):
-    - سيولة 24h >= min_liquidity_usd (افتراضي 20M)
-    - موجة دافعة سابقة + تصحيح لمنطقة 0.5 - 0.786 فيبوناتشي (حول 0.618)
-    - توافق مع EMA(50) و VWAP التقريبي على 4H
-    - SL أسفل/أعلى القاع/القمة المرجعية بحد أقصى max_stop_pct
-    - TP1: 1.75% (تأمين Break-Even)، TP2: 3.5%
+    - وقف خسارة هيكلي (أسفل/أعلى القاع أو القمة المرجعية مع هامش)
+    - أهداف هيكلية/فيبوناتشي (TP1, TP2, TP3) بدلاً من النسب الثابتة القديمة
     """
 
     def __init__(
@@ -21,9 +17,9 @@ class StrategyEngine:
         capital: float = 10000.0,
         risk_per_trade: float = 0.015,
         min_score: int = 100,
-        max_stop_pct: float = 3.5,
+        max_stop_pct: float = 6.5,
         auto_min_score: int = 100,
-        max_auto_risk_pct: float = 3.5,
+        max_auto_risk_pct: float = 6.5,
         allow_counter_trend: bool = False,
         min_adx: float = 20.0,
         min_rvol: float = 1.0,
@@ -36,8 +32,10 @@ class StrategyEngine:
         if risk > 1:
             risk /= 100.0
         self.default_risk_pct = min(max(risk, 0.001), 0.03)
-        self.max_stop_pct = min(max(float(max_stop_pct or 3.5), 0.5), 6.0)
-        self.min_liquidity_usd = max(float(min_liquidity_usd or 20_000_000.0), 20_000_000.0)
+        self.max_stop_pct = min(max(float(max_stop_pct or 6.5), 1.0), 12.0)
+        self.min_liquidity_usd = max(
+            float(min_liquidity_usd or 20_000_000.0), 20_000_000.0
+        )
         self.min_score = min(max(int(min_score or 100), 60), 100)
         self.auto_min_score = min(max(int(auto_min_score or 100), 60), 100)
 
@@ -56,19 +54,27 @@ class StrategyEngine:
                     continue
                 if min(op, hi, lo, cl) <= 0:
                     continue
-                rows.append([ts, op, max(hi, op, cl), min(lo, op, cl), cl, max(vol, 0.0)])
+                rows.append(
+                    [ts, op, max(hi, op, cl), min(lo, op, cl), cl, max(vol, 0.0)]
+                )
             except (TypeError, ValueError, OverflowError):
                 continue
         if not rows:
             return pd.DataFrame(columns=cols)
         df = pd.DataFrame(rows, columns=cols)
-        return df.sort_values("ts").drop_duplicates("ts", keep="last").reset_index(drop=True)
+        return (
+            df.sort_values("ts")
+            .drop_duplicates("ts", keep="last")
+            .reset_index(drop=True)
+        )
 
     def _closed_df(self, df: Optional[pd.DataFrame]) -> pd.DataFrame:
         cols = ["ts", "open", "high", "low", "close", "volume"]
         if df is None or df.empty:
             return pd.DataFrame(columns=cols)
-        return df.iloc[:-1].copy().reset_index(drop=True) if len(df) >= 2 else df.copy()
+        return (
+            df.iloc[:-1].copy().reset_index(drop=True) if len(df) >= 2 else df.copy()
+        )
 
     def _ema(self, s: pd.Series, period: int) -> pd.Series:
         return s.ewm(span=period, adjust=False).mean()
@@ -114,15 +120,45 @@ class StrategyEngine:
         no_trade_msg = "لا يوجد تلاقي 4H (EMA50 + VWAP + Fib 0.618) مكتمل حالياً"
 
         if str(asset_type or "crypto").lower() != "crypto":
-            return "WAIT", 0.0, {"direction": "WAIT", "score": 0, "reason": no_trade_msg, "reasons": [no_trade_msg], "details": {"quality": "WEAK", "reasons": [no_trade_msg]}}
+            return (
+                "WAIT",
+                0.0,
+                {
+                    "direction": "WAIT",
+                    "score": 0,
+                    "reason": no_trade_msg,
+                    "reasons": [no_trade_msg],
+                    "details": {"quality": "WEAK", "reasons": [no_trade_msg]},
+                },
+            )
 
         if volume_24h_usd is not None and float(volume_24h_usd) < self.min_liquidity_usd:
             r = f"24h Volume < 20M ({float(volume_24h_usd):,.0f})"
-            return "WAIT", 0.0, {"direction": "WAIT", "score": 0, "reason": no_trade_msg, "reasons": [r], "details": {"quality": "WEAK", "reasons": [r]}}
+            return (
+                "WAIT",
+                0.0,
+                {
+                    "direction": "WAIT",
+                    "score": 0,
+                    "reason": no_trade_msg,
+                    "reasons": [r],
+                    "details": {"quality": "WEAK", "reasons": [r]},
+                },
+            )
 
         if len(df_4h) < 60:
             r = f"4H candles < 60 ({len(df_4h)})"
-            return "WAIT", 0.0, {"direction": "WAIT", "score": 0, "reason": no_trade_msg, "reasons": [r], "details": {"quality": "WEAK", "reasons": [r]}}
+            return (
+                "WAIT",
+                0.0,
+                {
+                    "direction": "WAIT",
+                    "score": 0,
+                    "reason": no_trade_msg,
+                    "reasons": [r],
+                    "details": {"quality": "WEAK", "reasons": [r]},
+                },
+            )
 
         c = df_4h["close"].astype(float)
         h = df_4h["high"].astype(float)
@@ -136,30 +172,39 @@ class StrategyEngine:
         swing_high = float(h.iloc[-35:-3].max())
         rng = max(swing_high - swing_low, 1e-12)
 
-        # مستوى 0.618 فيبوناتشي للتصحيح الصاعد والهابط
         fib_618_long = swing_high - (rng * 0.618)
         fib_618_short = swing_low + (rng * 0.618)
 
         rejects: List[str] = []
         chosen_dir: Optional[str] = None
         ref_level = 0.0
-        raw_sl = 0.0
 
-        # شراء (LONG): صعود سابق + تصحيح قرب 0.618 مع EMA50 وVWAP
         near_long_fib = abs(live_px - fib_618_long) / max(live_px, 1e-12) <= 0.025
-        long_confluence = (live_px >= ema50 * 0.985) and (abs(live_px - vwap) / max(live_px, 1e-12) <= 0.03)
-        if swing_high > swing_low * 1.04 and near_long_fib and long_confluence and float(c.iloc[-1]) >= float(df_4h["open"].iloc[-1]):
+        long_confluence = (live_px >= ema50 * 0.985) and (
+            abs(live_px - vwap) / max(live_px, 1e-12) <= 0.03
+        )
+        if (
+            swing_high > swing_low * 1.04
+            and near_long_fib
+            and long_confluence
+            and float(c.iloc[-1]) >= float(df_4h["open"].iloc[-1])
+        ):
             chosen_dir = "LONG"
             ref_level = fib_618_long
-            raw_sl = min(swing_low, live_px * (1.0 - self.max_stop_pct / 100.0))
 
-        # بيع (SHORT): هبوط سابق + تصحيح قرب 0.618 مع EMA50 وVWAP
         near_short_fib = abs(live_px - fib_618_short) / max(live_px, 1e-12) <= 0.025
-        short_confluence = (live_px <= ema50 * 1.015) and (abs(live_px - vwap) / max(live_px, 1e-12) <= 0.03)
-        if chosen_dir is None and swing_high > swing_low * 1.04 and near_short_fib and short_confluence and float(c.iloc[-1]) <= float(df_4h["open"].iloc[-1]):
+        short_confluence = (live_px <= ema50 * 1.015) and (
+            abs(live_px - vwap) / max(live_px, 1e-12) <= 0.03
+        )
+        if (
+            chosen_dir is None
+            and swing_high > swing_low * 1.04
+            and near_short_fib
+            and short_confluence
+            and float(c.iloc[-1]) <= float(df_4h["open"].iloc[-1])
+        ):
             chosen_dir = "SHORT"
             ref_level = fib_618_short
-            raw_sl = max(swing_high, live_px * (1.0 + self.max_stop_pct / 100.0))
 
         if chosen_dir is None:
             rejects.append("No 4H Fib 0.618 + EMA50 + VWAP confluence")
@@ -184,15 +229,33 @@ class StrategyEngine:
             )
 
         if chosen_dir == "LONG":
-            sl_pct = min(max(((live_px - raw_sl) / max(live_px, 1e-12)) * 100.0, 0.5), self.max_stop_pct)
-            sl = live_px * (1.0 - sl_pct / 100.0)
-            tp1 = live_px * 1.0175
-            tp2 = live_px * 1.035
+            # وقف هيكلي أسفل القاع المرجعي (أو fib 0.786 كحد أدنى منطقي)
+            fib_786_long = swing_high - (rng * 0.786)
+            sl = min(swing_low * 0.995, fib_786_long)
+            sl_pct = ((live_px - sl) / max(live_px, 1e-12)) * 100.0
+            if sl_pct <= 0 or sl_pct > self.max_stop_pct:
+                sl_pct = min(max(sl_pct, 1.5), self.max_stop_pct)
+                sl = live_px * (1.0 - sl_pct / 100.0)
+
+            # أهداف هيكلية/فيبوناتشي متدرجة (مثل خطة ETH: TP1, TP2, TP3)
+            tp1 = max(swing_high - (rng * 0.382), live_px * 1.025)
+            tp2 = max(swing_high, tp1 * 1.03)
+            tp3 = max(swing_low + (rng * 1.272), tp2 * 1.04)
+            rr_denom = max(live_px - sl, 1e-12)
+            rr_num = tp3 - live_px
         else:
-            sl_pct = min(max(((raw_sl - live_px) / max(live_px, 1e-12)) * 100.0, 0.5), self.max_stop_pct)
-            sl = live_px * (1.0 + sl_pct / 100.0)
-            tp1 = live_px * 0.9825
-            tp2 = live_px * 0.965
+            fib_786_short = swing_low + (rng * 0.786)
+            sl = max(swing_high * 1.005, fib_786_short)
+            sl_pct = ((sl - live_px) / max(live_px, 1e-12)) * 100.0
+            if sl_pct <= 0 or sl_pct > self.max_stop_pct:
+                sl_pct = min(max(sl_pct, 1.5), self.max_stop_pct)
+                sl = live_px * (1.0 + sl_pct / 100.0)
+
+            tp1 = min(swing_low + (rng * 0.382), live_px * 0.975)
+            tp2 = min(swing_low, tp1 * 0.97)
+            tp3 = min(swing_high - (rng * 1.272), tp2 * 0.96)
+            rr_denom = max(sl - live_px, 1e-12)
+            rr_num = live_px - tp3
 
         summary_line = (
             f"4H {chosen_dir} Confluence (Fib0.618={ref_level:.6f}, EMA50={ema50:.6f}, VWAP={vwap:.6f})"
@@ -204,12 +267,12 @@ class StrategyEngine:
             "setup_type": "CONFLUENCE-4H",
             "signal_label": f"4H CONFLUENCE {chosen_dir} 🎯",
             "timeframe": "4H",
-            "entry_low": round(live_px * 0.993, 10),
-            "entry_high": round(live_px * 1.007, 10),
+            "entry_low": round(min(live_px, ref_level), 10),
+            "entry_high": round(max(live_px, ref_level), 10),
             "entry_price": round(live_px, 10),
             "stop_loss": round(sl, 10),
-            "take_profits": [round(tp1, 10), round(tp2, 10)],
-            "rr_ratio": f"1 : {abs(tp2 - live_px) / max(abs(sl - live_px), 1e-12):.2f}",
+            "take_profits": [round(tp1, 10), round(tp2, 10), round(tp3, 10)],
+            "rr_ratio": f"1 : {rr_num / rr_denom:.2f}",
             "reasons": [summary_line],
             "reason": summary_line,
             "details": {
