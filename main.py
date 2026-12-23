@@ -35,6 +35,7 @@ MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '5000000'))
 ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000'))
 PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '20000000'))
 WATCHLIST_ALERTS = os.getenv('WATCHLIST_ALERTS', '0') == '1'
+EXCLUDE_NON_CRYPTO = os.getenv('EXCLUDE_NON_CRYPTO', '1') == '1'
 
 engine = StrategyEngine(
     capital=float(os.getenv('BOT_CAPITAL', '10000')),
@@ -74,9 +75,19 @@ PRIORITY = [
     'TIA', 'AVAX', 'TRX', 'TON', 'ARB', 'OP', 'SEI', 'KAS',
 ]
 
+NON_CRYPTO_PREFIXES = ('NCSI', 'SP500', 'NASDAQ', 'DOW', 'DJI', 'NDX', 'US30', 'XAU', 'XAG', 'GOLD', 'OIL', 'WTI', 'BRENT')
+
 
 def base_symbol(s):
     return str(s or '').upper().strip().split(':')[0].split('/')[0].replace('USDT', '')
+
+
+def is_non_crypto_contract(sym):
+    if not EXCLUDE_NON_CRYPTO:
+        return False
+    b = base_symbol(sym)
+    u = str(sym or '').upper()
+    return any(b.startswith(p) or p in u for p in NON_CRYPTO_PREFIXES)
 
 
 def db():
@@ -214,6 +225,8 @@ def markets_ranked():
         out = []
         for s, m in ms.items():
             if m.get('swap') and m.get('active', True) and m.get('quote') == 'USDT' and m.get('settle') == 'USDT':
+                if is_non_crypto_contract(s):
+                    continue
                 out.append(s)
         out.sort(key=lambda s: (0 if base_symbol(s) in PRIORITY else 1, -(tickers.get(base_symbol(s), 0.0))))
         return out
@@ -244,6 +257,8 @@ def _reject(counts, reason, stage=None):
 def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=False):
     try:
         b = base_symbol(sym)
+        if not manual and is_non_crypto_contract(sym):
+            return _reject(counts, 'عقد غير كريبتو مستبعد', 'market_filter')
         t = ticker(b)
         vol = t['volume']
         if counts is not None:
@@ -321,6 +336,8 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
 
         if not sig or direction not in ('LONG', 'SHORT'):
             why = (sig or {}).get('reason', 'لم تتكون إشارة MTF')
+            if counts is not None and not watchlist_only and diag.get('rvol_4h_pass'):
+                counts.setdefault('near_misses', []).append(f'{b}: {why}')
             if notify_reject:
                 tg(f'{b}: WAIT — {why}', chat)
             if not watchlist_only:
@@ -346,11 +363,17 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
         details = sig.get('details') or {}
         score = int(sig.get('score') or 0)
         if score < (BASE_MIN_SCORE if manual else AUTO_MIN_SCORE):
-            return _reject(counts, f'الدرجة {score} أقل من المطلوب', 'score')
+            why = f'الدرجة {score} أقل من المطلوب'
+            if counts is not None and not watchlist_only:
+                counts.setdefault('near_misses', []).append(f'{b}: {why}')
+            return _reject(counts, why, 'score')
 
         risk = float(details.get('risk_pct') or 0)
         if risk <= 0 or risk > MAX_STOP_PCT or len(sig.get('take_profits') or []) < 3:
-            return _reject(counts, 'وقف/مخاطرة أو أهداف غير صالحة', 'risk')
+            why = 'وقف/مخاطرة أو أهداف غير صالحة'
+            if counts is not None and not watchlist_only:
+                counts.setdefault('near_misses', []).append(f'{b}: {why}')
+            return _reject(counts, why, 'risk')
 
         live = t['price'] or closed_px
         sl = float(sig['stop_loss'])
@@ -359,7 +382,10 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
         if (direction == 'LONG' and (live <= sl or live >= entry + (tp[0] - entry) * 0.85)) or (
             direction == 'SHORT' and (live >= sl or live <= entry - (entry - tp[0]) * 0.85)
         ):
-            return _reject(counts, 'السعر خرج من منطقة الدخول/مطاردة', 'entry')
+            why = 'السعر خرج من منطقة الدخول/مطاردة'
+            if counts is not None and not watchlist_only:
+                counts.setdefault('near_misses', []).append(f'{b}: {why}')
+            return _reject(counts, why, 'entry')
 
         if not manual:
             if len(q('SELECT signal_id FROM positions')) >= MAX_POS:
@@ -467,7 +493,7 @@ def run_scan(chat=None):
             'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'seen': 0, 'ticker_ok': 0,
             'liquidity_pass': 0, 'mtf_ready': 0, 'retest_15m_pass': 0,
             'rvol_4h_pass': 0, 'strategy_signal': 0, 'rejected': 0,
-            'reasons': {}, 'stages': {},
+            'reasons': {}, 'stages': {}, 'near_misses': [],
         }
         is_manual_scan = chat is not None
         if is_manual_scan:
@@ -483,6 +509,10 @@ def run_scan(chat=None):
         if is_manual_scan:
             top = sorted(counts['reasons'].items(), key=lambda x: x[1], reverse=True)[:8]
             reason_text = '\n'.join(f'• {k}: {v}' for k, v in top) or '• لا توجد حالات رفض مسجلة'
+            near_text = ''
+            if counts.get('near_misses'):
+                near_items = '\n'.join(f'• {x}' for x in counts['near_misses'][:8])
+                near_text = f'\nقريبة من الإشارة (بعد RVOL):\n{near_items}'
             tg(
                 f'انتهى الفحص — {STRATEGY_TITLE}\n'
                 f'العقود المفحوصة: {counts["seen"]}\n'
@@ -493,7 +523,7 @@ def run_scan(chat=None):
                 f'اجتازت RVOL على 4H: {counts["rvol_4h_pass"]}\n'
                 f'تكوّنت إشارة قبل فلاتر الإرسال: {counts["strategy_signal"]}\n'
                 f'الإشارات المرسلة: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})\n'
-                f'أكثر أسباب الرفض:\n{reason_text}',
+                f'أكثر أسباب الرفض:\n{reason_text}{near_text}',
                 chat,
             )
     finally:
