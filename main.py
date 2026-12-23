@@ -84,11 +84,20 @@ PRIORITY = [
     'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'SUI', 'LINK', 'AAVE', 'DOGE', 'PEPE', 'AVAX',
 ]
 
-NON_CRYPTO_PREFIXES = ('NCSI', 'SP500', 'NASDAQ', 'DOW', 'DJI', 'NDX', 'US30', 'XAU', 'XAG', 'GOLD', 'OIL', 'WTI', 'BRENT')
+NON_CRYPTO_PREFIXES = (
+    'NCSI', 'NCSK', 'SP500', 'NASDAQ', 'DOW', 'DJI', 'NDX', 'US30',
+    'XAU', 'XAG', 'GOLD', 'OIL', 'WTI', 'BRENT', 'STOCK', 'INDEX',
+    'ANTHROPIC', 'NVDA', 'AAPL', 'TSLA', 'MSFT', 'GOOGL', 'AMZN', 'META',
+)
 
 
 def base_symbol(s):
-    return str(s or '').upper().strip().split(':')[0].split('/')[0].replace('USDT', '')
+    raw = str(s or '').upper().strip().split(':')[0].split('/')[0]
+    for suffix in ('USDT', 'USDC', 'USD'):
+        if raw.endswith(suffix) and len(raw) > len(suffix):
+            raw = raw[: -len(suffix)]
+            break
+    return raw
 
 
 def is_non_crypto_contract(sym):
@@ -246,6 +255,8 @@ def markets_ranked():
             raw_tickers = ex(bingx.fetch_tickers) or {}
             now = time.time()
             for sym, t in raw_tickers.items():
+                if is_non_crypto_contract(sym):
+                    continue
                 b = base_symbol(sym)
                 p = float(t.get('last') or t.get('close') or 0)
                 v, source = _extract_quote_volume(t, p)
@@ -331,6 +342,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             return _reject(counts, 'بيانات فريمات MTF غير مكتملة', 'ohlcv')
         if counts is not None and not watchlist_only:
             counts['mtf_ready'] = counts.get('mtf_ready', 0) + 1
+            counts.setdefault('mtf_syms', []).append(b)
 
         ob = orderbook(b)
         bullish, closes = btc if btc is not None else btc_context()
@@ -528,7 +540,8 @@ def run_scan(chat=None):
             'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'seen': 0, 'ticker_ok': 0,
             'liquidity_pass': 0, 'mtf_ready': 0, 'retest_15m_pass': 0,
             'rvol_4h_pass': 0, 'strategy_signal': 0, 'rejected': 0,
-            'reasons': {}, 'stages': {}, 'near_misses': [], 'liq_syms': [],
+            'reasons': {}, 'stages': {}, 'near_misses': [],
+            'liq_syms': [], 'mtf_syms': [],
         }
         is_manual_scan = chat is not None
         if is_manual_scan:
@@ -545,6 +558,7 @@ def run_scan(chat=None):
             top = sorted(counts['reasons'].items(), key=lambda x: x[1], reverse=True)[:8]
             reason_text = '\n'.join(f'• {k}: {v}' for k, v in top) or '• لا توجد حالات رفض مسجلة'
             liq_text = ', '.join(counts.get('liq_syms', [])[:12]) or 'لا يوجد'
+            mtf_text = ', '.join(counts.get('mtf_syms', [])[:12]) or 'لا يوجد'
             near_text = ''
             if counts.get('near_misses'):
                 near_items = '\n'.join(f'• {x}' for x in counts['near_misses'][:8])
@@ -556,6 +570,7 @@ def run_scan(chat=None):
                 f'اجتازت السيولة والدخول: {counts["liquidity_pass"]}\n'
                 f'عينة السيولة المقبولة: {liq_text}\n'
                 f'وصلت لتحليل MTF: {counts["mtf_ready"]}\n'
+                f'عينة MTF: {mtf_text}\n'
                 f'اجتازت إعادة اختبار 15M: {counts["retest_15m_pass"]}\n'
                 f'اجتازت RVOL على 4H: {counts["rvol_4h_pass"]}\n'
                 f'تكوّنت إشارة قبل فلاتر الإرسال: {counts["strategy_signal"]}\n'
