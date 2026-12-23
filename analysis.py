@@ -108,6 +108,9 @@ class StrategyEngine:
         bos=(float(hc.iloc[-1])>ref_hi) if side=='LONG' else (float(hc.iloc[-1])<ref_lo)
         if not bos:return self._wait(px,'لم يتأكد BOS/CHoCH على 1H خلال آخر 5 شمعات مغلقة')
         score+=20; reasons.append('1H BOS confirmation (5-bar structure window)')
+        bos_strength=(float(hc.iloc[-1])-ref_hi)/max(px,1e-12)*100 if side=='LONG' else (ref_lo-float(hc.iloc[-1]))/max(px,1e-12)*100
+        if bos_strength>=0.15:
+            score+=3; reasons.append(f'Strong 1H BOS displacement {bos_strength:.2f}% (+3)')
         # 15m retest / rejection
         mc=m15.close.astype(float); mo=m15.open.astype(float); mh=m15.high.astype(float); ml=m15.low.astype(float)
         ema15=float(self._ema(mc,20).iloc[-1]); recent_range=max(float(mh.iloc[-8:-1].max()-ml.iloc[-8:-1].min()),px*.001)
@@ -115,6 +118,9 @@ class StrategyEngine:
         retest=(float(ml.iloc[-3:].min())<=ema15+recent_range*.25 and float(mc.iloc[-1])>ema15) if side=='LONG' else (float(mh.iloc[-3:].max())>=ema15-recent_range*.25 and float(mc.iloc[-1])<ema15)
         if not (candle_ok and retest):return self._wait(px,'انتظار إعادة اختبار وتأكيد شمعة 15M')
         score+=15; reasons.append('15M retest + directional close')
+        body_strength=abs(float(mc.iloc[-1])-float(mo.iloc[-1]))/max(px,1e-12)*100
+        if body_strength>=0.20:
+            score+=2; reasons.append(f'Strong 15M candle body {body_strength:.2f}% (+2)')
         if counter_trend:
             score+=10; reasons.append('Strong counter-trend confirmation bonus (+10)')
         # Relative volume on 4H
@@ -122,8 +128,12 @@ class StrategyEngine:
         if rv<self.min_rvol:return self._wait(px,f'حجم 4H ضعيف: RVOL {rv:.2f}')
         score+=5; reasons.append(f'4H RVOL {rv:.2f}')
         ob_ok,ob_note=self._orderbook(order_book,side)
-        if not ob_ok:return self._wait(px,ob_note)
-        score+=5; reasons.append(ob_note)
+        if ob_ok:
+            score+=5; reasons.append('Order-book supportive: '+ob_note)
+        else:
+            # Missing/weak order book is common on some BingX contracts; do not
+            # veto an otherwise complete price-action setup. It simply earns no bonus.
+            reasons.append('Order-book unavailable/neutral; not used as an entry veto ('+ob_note+')')
         if vol>=self.preferred_liquidity_usd:score+=5
         elif vol<self.entry_min_liquidity_usd:return self._wait(px,'سيولة 5M-10M: مراقبة فقط وليست مؤهلة للدخول')
         reasons.append(f'24h quote volume {vol/1e6:.1f}M USD')
