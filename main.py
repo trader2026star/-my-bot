@@ -12,6 +12,9 @@ app = Flask(__name__)
 STRATEGY_NAME = 'MY_EXPERT_MTF_SWING'
 STRATEGY_TITLE = 'MY EXPERT MTF SWING (1D/4H/1H/15M)'
 
+# =====================================================================
+# متغيرات البيئة (Environment Variables) مع قيم افتراضية قابلة للتجاوز
+# =====================================================================
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '').strip()
 ALLOWED_CHAT_IDS = {x.strip() for x in os.getenv('ALLOWED_CHAT_IDS', '').split(',') if x.strip()}
@@ -20,9 +23,11 @@ if TELEGRAM_CHAT_ID:
 
 DB_PATH = os.getenv('DB_PATH', '/tmp/my_expert_mtf.db')
 WEBHOOK_URL = (os.getenv('WEBHOOK_URL') or os.getenv('RENDER_EXTERNAL_URL') or '').strip().rstrip('/')
+PORT = int(os.getenv('PORT', '5000'))
+DISABLE_SCHEDULER = os.getenv('DISABLE_SCHEDULER', '0') == '1'
 
-bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
-sess = requests.Session()
+BOT_CAPITAL = float(os.getenv('BOT_CAPITAL', '10000'))
+BOT_RISK_PER_TRADE = float(os.getenv('BOT_RISK_PER_TRADE', '.015'))
 
 BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '80'))
 AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '80'))
@@ -34,13 +39,24 @@ MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '6.5'))
 MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '5000000'))
 ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000'))
 PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '20000000'))
+
 WATCHLIST_ALERTS = os.getenv('WATCHLIST_ALERTS', '0') == '1'
 EXCLUDE_NON_CRYPTO = os.getenv('EXCLUDE_NON_CRYPTO', '1') == '1'
 BYPASS_LIQUIDITY_FOR_PRIORITY = os.getenv('BYPASS_LIQUIDITY_FOR_PRIORITY', '0') == '1'
 
+SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '900'))
+COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
+MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '100'))
+MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
+MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '3'))
+AUTO_MAX_SIGNALS = int(os.getenv('AUTO_MAX_SIGNALS_PER_SCAN', '3'))
+
+bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
+sess = requests.Session()
+
 engine = StrategyEngine(
-    capital=float(os.getenv('BOT_CAPITAL', '10000')),
-    risk_per_trade=float(os.getenv('BOT_RISK_PER_TRADE', '.015')),
+    capital=BOT_CAPITAL,
+    risk_per_trade=BOT_RISK_PER_TRADE,
     min_score=BASE_MIN_SCORE,
     auto_min_score=AUTO_MIN_SCORE,
     counter_trend_min_score=COUNTER_TREND_MIN_SCORE,
@@ -62,12 +78,6 @@ ticker_cache = {}
 sent_cache = {}
 watch_cache = {}
 
-SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '900'))
-COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
-MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '100'))
-MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
-MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '3'))
-AUTO_MAX_SIGNALS = int(os.getenv('AUTO_MAX_SIGNALS_PER_SCAN', '3'))
 stats = {'scanned_pairs': 0, 'signals_sent': 0, 'errors': 0}
 
 PRIORITY = [
@@ -309,6 +319,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
                 return False
         elif counts is not None:
             counts['liquidity_pass'] = counts.get('liquidity_pass', 0) + 1
+            counts.setdefault('liq_syms', []).append(f'{b}({vol/1e6:.1f}M)')
 
         d1 = candles(b, '1d', 120)
         h4 = candles(b, '4h', 180)
@@ -517,7 +528,7 @@ def run_scan(chat=None):
             'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'seen': 0, 'ticker_ok': 0,
             'liquidity_pass': 0, 'mtf_ready': 0, 'retest_15m_pass': 0,
             'rvol_4h_pass': 0, 'strategy_signal': 0, 'rejected': 0,
-            'reasons': {}, 'stages': {}, 'near_misses': [],
+            'reasons': {}, 'stages': {}, 'near_misses': [], 'liq_syms': [],
         }
         is_manual_scan = chat is not None
         if is_manual_scan:
@@ -533,6 +544,7 @@ def run_scan(chat=None):
         if is_manual_scan:
             top = sorted(counts['reasons'].items(), key=lambda x: x[1], reverse=True)[:8]
             reason_text = '\n'.join(f'• {k}: {v}' for k, v in top) or '• لا توجد حالات رفض مسجلة'
+            liq_text = ', '.join(counts.get('liq_syms', [])[:12]) or 'لا يوجد'
             near_text = ''
             if counts.get('near_misses'):
                 near_items = '\n'.join(f'• {x}' for x in counts['near_misses'][:8])
@@ -542,6 +554,7 @@ def run_scan(chat=None):
                 f'العقود المفحوصة: {counts["seen"]}\n'
                 f'بيانات ticker: {counts["ticker_ok"]}\n'
                 f'اجتازت السيولة والدخول: {counts["liquidity_pass"]}\n'
+                f'عينة السيولة المقبولة: {liq_text}\n'
                 f'وصلت لتحليل MTF: {counts["mtf_ready"]}\n'
                 f'اجتازت إعادة اختبار 15M: {counts["retest_15m_pass"]}\n'
                 f'اجتازت RVOL على 4H: {counts["rvol_4h_pass"]}\n'
@@ -639,10 +652,10 @@ def bootstrap():
             ),
             daemon=True,
         ).start()
-    if os.getenv('DISABLE_SCHEDULER', '0') != '1':
+    if not DISABLE_SCHEDULER:
         threading.Thread(target=scheduler, daemon=True).start()
 
 
 bootstrap()
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=int(os.getenv('PORT', '5000')), threaded=True)
+    app.run(host='0.0.0.0', port=PORT, threaded=True)
