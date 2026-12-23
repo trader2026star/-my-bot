@@ -53,9 +53,21 @@ def ticker(sym,force=False):
     if not force and b in ticker_cache and now-ticker_cache[b][0]<25:return ticker_cache[b][1]
     for s in (f'{b}/USDT:USDT',f'{b}/USDT'):
         try:
-            t=ex(bingx.fetch_ticker,s); p=float(t.get('last') or t.get('close') or 0); v=t.get('quoteVolume')
-            # CCXT quoteVolume is quote-currency volume; USDT quote market => USD notional approximation.
-            data={'price':p,'volume':float(v) if v is not None else None}
+            t=ex(bingx.fetch_ticker,s); p=float(t.get('last') or t.get('close') or 0)
+            # For USDT-settled swaps, quoteVolume is USDT notional. If absent,
+            # estimate notional from baseVolume * last; never treat contract count as USD.
+            v=t.get('quoteVolume')
+            source='quoteVolume'
+            if v is None or float(v or 0)<=0:
+                bv=t.get('baseVolume')
+                if bv is not None and p>0:
+                    v=float(bv)*p; source='baseVolume*last'
+                else:
+                    info=t.get('info') or {}
+                    raw=info.get('quoteVolume') or info.get('turnover') or info.get('amount')
+                    if raw is not None and float(raw)>0:
+                        v=float(raw); source='info quote turnover'
+            data={'price':p,'volume':float(v) if v is not None else None,'volume_source':source}
             ticker_cache[b]=(now,data); return data
         except Exception:pass
     return {'price':0,'volume':None}
@@ -88,34 +100,54 @@ def btc_context():
     if not bars:return True,None
     d=engine._closed_df(engine.prepare_dataframe(bars)); bias=engine._htf_bias_4h(d)
     return bias!='SHORT',[float(x) for x in d.close.tolist()]
+def _reject(counts, reason, stage=None):
+    if counts is not None:
+        counts['rejected'] = counts.get('rejected', 0) + 1
+        reasons = counts.setdefault('reasons', {})
+        reasons[reason] = reasons.get(reason, 0) + 1
+        if stage:
+            stages = counts.setdefault('stages', {})
+            stages[stage] = stages.get(stage, 0) + 1
+    return False
+
 def analyze(sym,chat=None,manual=False,counts=None,btc=None):
     try:
         b=base_symbol(sym); t=ticker(b); vol=t['volume']
-        if vol is None:
-            if manual:tg(f'{b}: حجم التداول 24h غير متاح؛ تم إيقاف التوصية احتياطياً.',chat)
-            return False
+        if counts is not None: counts['seen'] = counts.get('seen',0)+1
+        if vol is None or vol <= 0:
+            if manual: tg(f'{b}: حجم تداول 24h غير متاح/غير صالح؛ لم يتم تخمين السيولة.',chat)
+            return _reject(counts,'حجم التداول غير متاح','ticker')
+        if counts is not None: counts['ticker_ok']=counts.get('ticker_ok',0)+1
         if vol<MIN_LIQUIDITY_USD:
-            if manual:tg(f'{b}: مستبعد، السيولة أقل من 5M USD.',chat)
-            return False
-        # Fetch higher timeframes only after liquidity gate; cached per symbol/timeframe.
+            if manual:tg(f'{b}: مستبعد، السيولة {vol/1e6:.2f}M USD أقل من 5M. المصدر: {t.get("volume_source")}.',chat)
+            return _reject(counts,'سيولة أقل من 5M','liquidity')
+        if vol<ENTRY_MIN_LIQUIDITY_USD:
+            return _reject(counts,'سيولة 5M-10M: مراقبة فقط','liquidity')
+        if counts is not None: counts['liquidity_pass']=counts.get('liquidity_pass',0)+1
         d1=candles(b,'1d',120); h4=candles(b,'4h',180); h1=candles(b,'1h',180); m15=candles(b,'15m',120)
         if not all((d1,h4,h1,m15)):
             if manual:tg(f'{b}: بيانات فريمات MTF غير مكتملة.',chat)
-            return False
-        ob=orderbook(b) if vol>=ENTRY_MIN_LIQUIDITY_USD else None
+            return _reject(counts,'بيانات فريمات MTF غير مكتملة','ohlcv')
+        if counts is not None: counts['mtf_ready']=counts.get('mtf_ready',0)+1
+        # Order book is an auxiliary quality input, never a hard entry gate.
+        ob=orderbook(b)
         bullish,closes=btc if btc is not None else btc_context()
         direction,closed_px,sig=engine.analyze_multi_timeframe(ohlcv_daily=d1,ohlcv_4h=h4,ohlcv_1h=h1,ohlcv_15m=m15,asset_type='crypto',btc_bullish=bullish,btc_closes=closes,order_book=ob,volume_24h_usd=vol)
-        stats['scanned_pairs']+=1; details=(sig or {}).get('details') or {}; score=int((sig or {}).get('score') or 0)
-        if direction not in ('LONG','SHORT') or score<(BASE_MIN_SCORE if manual else AUTO_MIN_SCORE) or not sig:return False
+        if not sig or direction not in ('LONG','SHORT'):
+            why=(sig or {}).get('reason','لم تتكون إشارة MTF')
+            return _reject(counts,why,'strategy')
+        if counts is not None: counts['strategy_signal']=counts.get('strategy_signal',0)+1
+        details=sig.get('details') or {}; score=int(sig.get('score') or 0)
+        if score<(BASE_MIN_SCORE if manual else AUTO_MIN_SCORE):return _reject(counts,f'الدرجة {score} أقل من المطلوب','score')
         risk=float(details.get('risk_pct') or 0)
-        if risk<=0 or risk>MAX_STOP_PCT or len(sig.get('take_profits') or [])<3:return False
+        if risk<=0 or risk>MAX_STOP_PCT or len(sig.get('take_profits') or [])<3:return _reject(counts,'وقف/مخاطرة أو أهداف غير صالحة','risk')
         live=t['price'] or closed_px; sl=float(sig['stop_loss']); entry=float(sig['entry_price']); tp=list(sig['take_profits'])
-        if (direction=='LONG' and (live<=sl or live>=entry+(tp[0]-entry)*.85)) or (direction=='SHORT' and (live>=sl or live<=entry-(entry-tp[0])*.85)):return False
+        if (direction=='LONG' and (live<=sl or live>=entry+(tp[0]-entry)*.85)) or (direction=='SHORT' and (live>=sl or live<=entry-(entry-tp[0])*.85)):return _reject(counts,'السعر خرج من منطقة الدخول/مطاردة','entry')
         if not manual:
-            if len(q('SELECT signal_id FROM positions'))>=MAX_POS:return False
-            if q('SELECT signal_id FROM positions WHERE symbol=?',(b,),one=True):return False
+            if len(q('SELECT signal_id FROM positions'))>=MAX_POS:return _reject(counts,'بلغ الحد الأقصى للصفقات المتابعة','position_limit')
+            if q('SELECT signal_id FROM positions WHERE symbol=?',(b,),one=True):return _reject(counts,'هناك صفقة متابعة على العملة','duplicate')
         key=f'{b}:{direction}'; now=time.time()
-        if not manual and now-sent_cache.get(key,0)<COOLDOWN:return False
+        if not manual and now-sent_cache.get(key,0)<COOLDOWN:return _reject(counts,'فترة تهدئة الإشارة','cooldown')
         d=10 if live<.0001 else 8 if live<.01 else 6 if live<1 else 4 if live<100 else 2
         fmt=lambda x:f'{float(x):.{d}f}'
         msg=(f'⚡ <b>{STRATEGY_TITLE} — {direction}</b>\n━━━━━━━━━━━━━━━━━━\n'
@@ -129,9 +161,9 @@ def analyze(sym,chat=None,manual=False,counts=None,btc=None):
             q('INSERT OR REPLACE INTO positions VALUES(?,?,?,?,?,?,?,?,?,?)',(sig.get('signal_id') or uuid.uuid4().hex[:16],b,direction,entry,sl,*tp[:3],'NEW',now))
             if counts is not None:counts['TOTAL']+=1; counts[direction]+=1
             return True
-        return False
+        return _reject(counts,'تعذر إرسال رسالة Telegram','telegram')
     except Exception as e:
-        stats['errors']+=1; log.exception('Analyze %s: %s',sym,e); return False
+        stats['errors']+=1; log.exception('Analyze %s: %s',sym,e); return _reject(counts,'خطأ أثناء التحليل: '+type(e).__name__,'error')
 
 def monitor():
     for p in q('SELECT * FROM positions'):
@@ -163,12 +195,15 @@ def run_scan(chat=None):
     try:
         monitor(); btc=btc_context(); syms=markets(); syms=syms[:MAX_MANUAL if chat else MAX_AUTO]
         syms.sort(key=lambda s:0 if base_symbol(s) in PRIORITY else 1)
-        counts={'TOTAL':0,'LONG':0,'SHORT':0}
+        counts={'TOTAL':0,'LONG':0,'SHORT':0,'seen':0,'ticker_ok':0,'liquidity_pass':0,'mtf_ready':0,'strategy_signal':0,'rejected':0,'reasons':{},'stages':{}}
         if chat:tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}',chat)
         for s in syms:
             if not chat and counts['TOTAL']>=3:break
             analyze(s,chat,chat is not None,counts,btc); time.sleep(.04)
-        if chat:tg(f'انتهى الفحص. المفحوص: {stats["scanned_pairs"]} | الإشارات: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})',chat)
+        if chat:
+            top=sorted(counts['reasons'].items(),key=lambda x:x[1],reverse=True)[:8]
+            reason_text='\n'.join(f'• {k}: {v}' for k,v in top) or '• لا توجد حالات رفض مسجلة'
+            tg(f'انتهى الفحص — {STRATEGY_TITLE}\nالعقود المفحوصة: {counts["seen"]}\nسيولة 5M+ وبيانات ticker: {counts["ticker_ok"]}\nاجتازت سيولة الدخول 10M+: {counts["liquidity_pass"]}\nوصلت لتحليل MTF: {counts["mtf_ready"]}\nتكوّنت إشارة قبل فلاتر الإرسال: {counts["strategy_signal"]}\nالإشارات المرسلة: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})\nأكثر أسباب الرفض:\n{reason_text}',chat)
     finally:scan_lock.release()
 def scheduler():
     time.sleep(15)
