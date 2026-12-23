@@ -36,7 +36,7 @@ ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000')
 PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '20000000'))
 WATCHLIST_ALERTS = os.getenv('WATCHLIST_ALERTS', '0') == '1'
 EXCLUDE_NON_CRYPTO = os.getenv('EXCLUDE_NON_CRYPTO', '1') == '1'
-BYPASS_LIQUIDITY_FOR_PRIORITY = os.getenv('BYPASS_LIQUIDITY_FOR_PRIORITY', '1') == '1'
+BYPASS_LIQUIDITY_FOR_PRIORITY = os.getenv('BYPASS_LIQUIDITY_FOR_PRIORITY', '0') == '1'
 
 engine = StrategyEngine(
     capital=float(os.getenv('BOT_CAPITAL', '10000')),
@@ -71,9 +71,7 @@ AUTO_MAX_SIGNALS = int(os.getenv('AUTO_MAX_SIGNALS_PER_SCAN', '3'))
 stats = {'scanned_pairs': 0, 'signals_sent': 0, 'errors': 0}
 
 PRIORITY = [
-    'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'SUI', 'LINK', 'AAVE', 'ADA', 'LTC',
-    'NEAR', 'RENDER', 'TAO', 'DOGE', 'PEPE', 'WLD', 'ONDO', 'PENDLE', 'INJ',
-    'TIA', 'AVAX', 'TRX', 'TON', 'ARB', 'OP', 'SEI', 'KAS',
+    'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'SUI', 'LINK', 'AAVE', 'DOGE', 'PEPE', 'AVAX',
 ]
 
 NON_CRYPTO_PREFIXES = ('NCSI', 'SP500', 'NASDAQ', 'DOW', 'DJI', 'NDX', 'US30', 'XAU', 'XAG', 'GOLD', 'OIL', 'WTI', 'BRENT')
@@ -189,7 +187,7 @@ def ticker(sym, force=False):
             p = float(t.get('last') or t.get('close') or 0)
             v, source = _extract_quote_volume(t, p)
             if (v is None or v < MIN_LIQUIDITY_USD) and b in PRIORITY and BYPASS_LIQUIDITY_FOR_PRIORITY:
-                log.warning('Ticker volume anomaly for priority %s: vol=%s source=%s info=%s', b, v, source, t.get('info'))
+                log.warning('Ticker volume anomaly for priority %s: vol=%s source=%s', b, v, source)
             data = {'price': p, 'volume': v, 'volume_source': source, 'from_single': True}
             ticker_cache[b] = (now, data)
             return data
@@ -286,27 +284,23 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             return _reject(counts, 'عقد غير كريبتو مستبعد', 'market_filter')
         t = ticker(b, force=manual)
         vol = t['volume']
-        is_priority = b in PRIORITY and BYPASS_LIQUIDITY_FOR_PRIORITY
+        bypass_liq = BYPASS_LIQUIDITY_FOR_PRIORITY and (b in PRIORITY)
         if counts is not None:
             counts['seen'] = counts.get('seen', 0) + 1
 
         if vol is None or vol <= 0:
-            if is_priority:
-                vol = PREFERRED_LIQUIDITY_USD
-                t = {**t, 'volume': vol, 'volume_source': f'{t.get("volume_source")}+priority_fallback'}
-            else:
-                if notify_reject:
-                    tg(f'{b}: حجم تداول 24h غير متاح/غير صالح؛ لم يتم تخمين السيولة.', chat)
-                return _reject(counts, 'حجم التداول غير متاح', 'ticker')
+            if notify_reject:
+                tg(f'{b}: حجم تداول 24h غير متاح/غير صالح؛ لم يتم تخمين السيولة.', chat)
+            return _reject(counts, 'حجم التداول غير متاح', 'ticker')
         if counts is not None:
             counts['ticker_ok'] = counts.get('ticker_ok', 0) + 1
 
-        if vol < MIN_LIQUIDITY_USD and not is_priority:
+        if vol < MIN_LIQUIDITY_USD and not bypass_liq:
             if notify_reject:
                 tg(f'{b}: مستبعد، السيولة {vol/1e6:.2f}M USD أقل من {MIN_LIQUIDITY_USD/1e6:.1f}M. المصدر: {t.get("volume_source")}.', chat)
             return _reject(counts, f'سيولة أقل من {MIN_LIQUIDITY_USD/1e6:.1f}M', 'liquidity')
 
-        watchlist_only = (vol < ENTRY_MIN_LIQUIDITY_USD) and not is_priority
+        watchlist_only = (vol < ENTRY_MIN_LIQUIDITY_USD) and not bypass_liq
         if watchlist_only:
             if notify_reject:
                 tg(f'{b}: السيولة {vol/1e6:.2f}M USD أقل من حد الدخول {ENTRY_MIN_LIQUIDITY_USD/1e6:.1f}M (مراقبة فقط).', chat)
@@ -329,7 +323,6 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
 
         ob = orderbook(b)
         bullish, closes = btc if btc is not None else btc_context()
-        effective_vol = PREFERRED_LIQUIDITY_USD if (is_priority and (vol is None or vol < MIN_LIQUIDITY_USD)) else vol
         eval_engine = (
             engine
             if not watchlist_only
@@ -342,7 +335,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
                 bos_lookback_1h=engine.bos_lookback_1h,
                 min_rvol=engine.min_rvol,
                 max_stop_pct=engine.max_stop_pct,
-                min_liquidity_usd=0 if is_priority else MIN_LIQUIDITY_USD,
+                min_liquidity_usd=0 if bypass_liq else MIN_LIQUIDITY_USD,
                 entry_min_liquidity_usd=0,
                 preferred_liquidity_usd=engine.preferred_liquidity_usd,
             )
@@ -356,7 +349,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             btc_bullish=bullish,
             btc_closes=closes,
             order_book=ob,
-            volume_24h_usd=effective_vol,
+            volume_24h_usd=vol,
         )
         diag = (sig or {}).get('diag') or {}
         if counts is not None and not watchlist_only:
