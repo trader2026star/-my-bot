@@ -90,20 +90,20 @@ class StrategyEngine:
         prior_low=float(lo.iloc[-22:-2].min()); prior_high=float(hi.iloc[-22:-2].max())
         last_low=float(lo.iloc[-1]); last_high=float(hi.iloc[-1]); last_close=float(c.iloc[-1]); last_open=float(o.iloc[-1])
         swept=(last_low<prior_low and last_close>prior_low) if side=='LONG' else (last_high>prior_high and last_close<prior_high)
-        if not swept:return self._wait(px,'لم يحدث سحب سيولة 4H مؤكد ثم إغلاق عكسي')
+        if not swept:return self._wait(px,'لم يحدث سحب سيولة 4H مؤكد ثم إغلاق عكسي',f'1D:{daily} | 4H sweep: absent')
         score+=20; reasons.append('4H liquidity sweep + reclaim')
         # 1H market structure break
         x=h1; hc=x.close.astype(float); hh=x.high.astype(float); hl=x.low.astype(float)
         ref_hi=float(hh.iloc[-12:-2].max()); ref_lo=float(hl.iloc[-12:-2].min())
         bos=(float(hc.iloc[-1])>ref_hi) if side=='LONG' else (float(hc.iloc[-1])<ref_lo)
-        if not bos:return self._wait(px,'لم يتأكد BOS/CHoCH على 1H')
+        if not bos:return self._wait(px,'لم يتأكد BOS/CHoCH على 1H',f'1D:{daily} | 1H BOS: absent')
         score+=20; reasons.append('1H BOS confirmation')
         # 15m retest / rejection
         mc=m15.close.astype(float); mo=m15.open.astype(float); mh=m15.high.astype(float); ml=m15.low.astype(float)
         ema15=float(self._ema(mc,20).iloc[-1]); recent_range=max(float(mh.iloc[-8:-1].max()-ml.iloc[-8:-1].min()),px*.001)
         candle_ok=(mc.iloc[-1]>mo.iloc[-1] and mc.iloc[-1]>=ema15) if side=='LONG' else (mc.iloc[-1]<mo.iloc[-1] and mc.iloc[-1]<=ema15)
         retest=(float(ml.iloc[-3:].min())<=ema15+recent_range*.25 and float(mc.iloc[-1])>ema15) if side=='LONG' else (float(mh.iloc[-3:].max())>=ema15-recent_range*.25 and float(mc.iloc[-1])<ema15)
-        if not (candle_ok and retest):return self._wait(px,'انتظار إعادة اختبار وتأكيد شمعة 15M')
+        if not (candle_ok and retest):return self._wait(px,'انتظار إعادة اختبار وتأكيد شمعة 15M',f'1D:{daily} | 15M retest: pending')
         score+=15; reasons.append('15M retest + directional close')
         # Relative volume on 4H
         avg=float(h4.volume.iloc[-21:-1].mean()); rv=float(h4.volume.iloc[-1])/max(avg,1e-12)
