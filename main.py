@@ -33,6 +33,7 @@ MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '6.5'))
 MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '5000000'))
 ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000'))
 PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '20000000'))
+WATCHLIST_ALERTS = os.getenv('WATCHLIST_ALERTS', '0') == '1'
 
 engine = StrategyEngine(
     capital=float(os.getenv('BOT_CAPITAL', '10000')),
@@ -55,6 +56,7 @@ seen = deque(maxlen=500)
 cache = {}
 ticker_cache = {}
 sent_cache = {}
+watch_cache = {}
 
 SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '900'))
 COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
@@ -127,6 +129,23 @@ def ex(fn, *a, **kw):
         return fn(*a, **kw)
 
 
+def _extract_quote_volume(t, price):
+    v = t.get('quoteVolume')
+    source = 'quoteVolume'
+    if v is None or float(v or 0) <= 0:
+        bv = t.get('baseVolume')
+        if bv is not None and price > 0:
+            v = float(bv) * price
+            source = 'baseVolume*last'
+        else:
+            info = t.get('info') or {}
+            raw = info.get('quoteVolume') or info.get('turnover') or info.get('amount')
+            if raw is not None and float(raw) > 0:
+                v = float(raw)
+                source = 'info quote turnover'
+    return (float(v) if v is not None else None), source
+
+
 def ticker(sym, force=False):
     b = base_symbol(sym)
     now = time.time()
@@ -136,20 +155,8 @@ def ticker(sym, force=False):
         try:
             t = ex(bingx.fetch_ticker, s)
             p = float(t.get('last') or t.get('close') or 0)
-            v = t.get('quoteVolume')
-            source = 'quoteVolume'
-            if v is None or float(v or 0) <= 0:
-                bv = t.get('baseVolume')
-                if bv is not None and p > 0:
-                    v = float(bv) * p
-                    source = 'baseVolume*last'
-                else:
-                    info = t.get('info') or {}
-                    raw = info.get('quoteVolume') or info.get('turnover') or info.get('amount')
-                    if raw is not None and float(raw) > 0:
-                        v = float(raw)
-                        source = 'info quote turnover'
-            data = {'price': p, 'volume': float(v) if v is not None else None, 'volume_source': source}
+            v, source = _extract_quote_volume(t, p)
+            data = {'price': p, 'volume': v, 'volume_source': source}
             ticker_cache[b] = (now, data)
             return data
         except Exception:
@@ -186,13 +193,27 @@ def orderbook(sym):
     return None
 
 
-def markets():
+def markets_ranked():
     try:
         ms = ex(bingx.load_markets)
+        tickers = {}
+        try:
+            raw_tickers = ex(bingx.fetch_tickers) or {}
+            now = time.time()
+            for sym, t in raw_tickers.items():
+                b = base_symbol(sym)
+                p = float(t.get('last') or t.get('close') or 0)
+                v, source = _extract_quote_volume(t, p)
+                tickers[b] = v or 0.0
+                ticker_cache[b] = (now, {'price': p, 'volume': v, 'volume_source': source})
+        except Exception:
+            pass
+
         out = []
         for s, m in ms.items():
             if m.get('swap') and m.get('active', True) and m.get('quote') == 'USDT' and m.get('settle') == 'USDT':
                 out.append(s)
+        out.sort(key=lambda s: (0 if base_symbol(s) in PRIORITY else 1, -(tickers.get(base_symbol(s), 0.0))))
         return out
     except Exception:
         return [f'{x}/USDT:USDT' for x in PRIORITY]
@@ -238,12 +259,14 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
                 tg(f'{b}: مستبعد، السيولة {vol/1e6:.2f}M USD أقل من {MIN_LIQUIDITY_USD/1e6:.1f}M. المصدر: {t.get("volume_source")}.', chat)
             return _reject(counts, f'سيولة أقل من {MIN_LIQUIDITY_USD/1e6:.1f}M', 'liquidity')
 
-        if vol < ENTRY_MIN_LIQUIDITY_USD:
+        watchlist_only = vol < ENTRY_MIN_LIQUIDITY_USD
+        if watchlist_only:
             if notify_reject:
                 tg(f'{b}: السيولة {vol/1e6:.2f}M USD أقل من حد الدخول {ENTRY_MIN_LIQUIDITY_USD/1e6:.1f}M (مراقبة فقط).', chat)
-            return _reject(counts, f'سيولة {MIN_LIQUIDITY_USD/1e6:.0f}M-{ENTRY_MIN_LIQUIDITY_USD/1e6:.0f}M: مراقبة فقط', 'liquidity')
-
-        if counts is not None:
+            _reject(counts, f'سيولة {MIN_LIQUIDITY_USD/1e6:.0f}M-{ENTRY_MIN_LIQUIDITY_USD/1e6:.0f}M: مراقبة فقط', 'liquidity')
+            if not WATCHLIST_ALERTS:
+                return False
+        elif counts is not None:
             counts['liquidity_pass'] = counts.get('liquidity_pass', 0) + 1
 
         d1 = candles(b, '1d', 120)
@@ -254,12 +277,28 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             if notify_reject:
                 tg(f'{b}: بيانات فريمات MTF غير مكتملة.', chat)
             return _reject(counts, 'بيانات فريمات MTF غير مكتملة', 'ohlcv')
-        if counts is not None:
+        if counts is not None and not watchlist_only:
             counts['mtf_ready'] = counts.get('mtf_ready', 0) + 1
 
         ob = orderbook(b)
         bullish, closes = btc if btc is not None else btc_context()
-        direction, closed_px, sig = engine.analyze_multi_timeframe(
+        eval_engine = (
+            engine
+            if not watchlist_only
+            else StrategyEngine(
+                capital=engine.capital,
+                risk_per_trade=engine.default_risk_pct,
+                min_score=engine.min_score,
+                counter_trend_min_score=engine.counter_trend_min_score,
+                sweep_lookback_4h=engine.sweep_lookback_4h,
+                bos_lookback_1h=engine.bos_lookback_1h,
+                max_stop_pct=engine.max_stop_pct,
+                min_liquidity_usd=MIN_LIQUIDITY_USD,
+                entry_min_liquidity_usd=0,
+                preferred_liquidity_usd=engine.preferred_liquidity_usd,
+            )
+        )
+        direction, closed_px, sig = eval_engine.analyze_multi_timeframe(
             ohlcv_daily=d1,
             ohlcv_4h=h4,
             ohlcv_1h=h1,
@@ -270,11 +309,34 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             order_book=ob,
             volume_24h_usd=vol,
         )
+        diag = (sig or {}).get('diag') or {}
+        if counts is not None and not watchlist_only:
+            if diag.get('retest_15m_pass'):
+                counts['retest_15m_pass'] = counts.get('retest_15m_pass', 0) + 1
+            if diag.get('rvol_4h_pass'):
+                counts['rvol_4h_pass'] = counts.get('rvol_4h_pass', 0) + 1
+
         if not sig or direction not in ('LONG', 'SHORT'):
             why = (sig or {}).get('reason', 'لم تتكون إشارة MTF')
             if notify_reject:
                 tg(f'{b}: WAIT — {why}', chat)
-            return _reject(counts, why, 'strategy')
+            if not watchlist_only:
+                return _reject(counts, why, 'strategy')
+            return False
+
+        if watchlist_only:
+            wkey = f'W:{b}:{direction}'
+            now = time.time()
+            if now - watch_cache.get(wkey, 0) >= COOLDOWN:
+                watch_cache[wkey] = now
+                tg(
+                    f'👀 <b>WATCHLIST (5M-10M) — {direction}</b>\n'
+                    f'💎 <b>{b}/USDT</b> | سيولة: <code>{vol/1e6:.2f}M</code> | تقييم: <code>{sig.get("score")}/100</code>\n'
+                    f'📍 الدخول: <code>{sig.get("entry_price")}</code> | R:R: <code>{sig.get("rr_ratio")}</code>',
+                    chat,
+                )
+            return False
+
         if counts is not None:
             counts['strategy_signal'] = counts.get('strategy_signal', 0) + 1
 
@@ -395,18 +457,18 @@ def run_scan(chat=None):
     try:
         monitor()
         btc = btc_context()
-        syms = markets()
-        syms.sort(key=lambda s: (0 if base_symbol(s) in PRIORITY else 1, s))
+        syms = markets_ranked()
         syms = syms[: MAX_MANUAL if chat else MAX_AUTO]
 
         counts = {
             'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'seen': 0, 'ticker_ok': 0,
-            'liquidity_pass': 0, 'mtf_ready': 0, 'strategy_signal': 0,
-            'rejected': 0, 'reasons': {}, 'stages': {},
+            'liquidity_pass': 0, 'mtf_ready': 0, 'retest_15m_pass': 0,
+            'rvol_4h_pass': 0, 'strategy_signal': 0, 'rejected': 0,
+            'reasons': {}, 'stages': {},
         }
         is_manual_scan = chat is not None
         if is_manual_scan:
-            tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}', chat)
+            tg(f'بدأ فحص {len(syms)} عقد Futures (مرتبة بالأولوية والسيولة) — {STRATEGY_TITLE}', chat)
 
         for s in syms:
             if not is_manual_scan and counts['TOTAL'] >= AUTO_MAX_SIGNALS:
@@ -424,6 +486,8 @@ def run_scan(chat=None):
                 f'بيانات ticker: {counts["ticker_ok"]}\n'
                 f'اجتازت السيولة والدخول: {counts["liquidity_pass"]}\n'
                 f'وصلت لتحليل MTF: {counts["mtf_ready"]}\n'
+                f'اجتازت إعادة اختبار 15M: {counts["retest_15m_pass"]}\n'
+                f'اجتازت RVOL على 4H: {counts["rvol_4h_pass"]}\n'
                 f'تكوّنت إشارة قبل فلاتر الإرسال: {counts["strategy_signal"]}\n'
                 f'الإشارات المرسلة: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})\n'
                 f'أكثر أسباب الرفض:\n{reason_text}',
