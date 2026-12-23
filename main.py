@@ -22,8 +22,8 @@ ENTRY_MIN_LIQUIDITY_USD=float(os.getenv('ENTRY_MIN_LIQUIDITY_USD','10000000')); 
 engine=StrategyEngine(capital=float(os.getenv('BOT_CAPITAL','10000')),risk_per_trade=float(os.getenv('BOT_RISK_PER_TRADE','.015')),min_score=BASE_MIN_SCORE,auto_min_score=AUTO_MIN_SCORE,max_stop_pct=MAX_STOP_PCT,min_liquidity_usd=MIN_LIQUIDITY_USD,entry_min_liquidity_usd=ENTRY_MIN_LIQUIDITY_USD,preferred_liquidity_usd=PREFERRED_LIQUIDITY_USD)
 lock=threading.RLock(); scan_lock=threading.Lock(); ex_lock=threading.RLock(); seen=deque(maxlen=500); cache={}; ticker_cache={}; sent_cache={}
 SCAN_INTERVAL=int(os.getenv('SCAN_INTERVAL_SECONDS','900')); COOLDOWN=int(os.getenv('SIGNAL_COOLDOWN_SECONDS','7200'))
-MAX_AUTO=int(os.getenv('MAX_AUTO_SCAN_SYMBOLS','100')); MAX_MANUAL=int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS','140'))
-MAX_POS=int(os.getenv('MAX_TRACKED_POSITIONS','3')); stats={'scanned_pairs':0,'signals_sent':0,'errors':0}
+MAX_AUTO=int(os.getenv('MAX_AUTO_SCAN_SYMBOLS','120')); MAX_MANUAL=int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS','180'))
+MAX_POS=int(os.getenv('MAX_TRACKED_POSITIONS','3')); stats={'scanned_pairs':0,'signals_sent':0,'errors':0,'last_scan':{}}
 PRIORITY=['BTC','ETH','SOL','BNB','XRP','SUI','LINK','AAVE','ADA','LTC','NEAR','RENDER','TAO','DOGE','PEPE','WLD','ONDO','PENDLE','INJ','TIA','AVAX','TRX','TON','ARB','OP','SEI','KAS']
 
 def base_symbol(s): return str(s or '').upper().strip().split(':')[0].split('/')[0].replace('USDT','')
@@ -53,9 +53,12 @@ def ticker(sym,force=False):
     if not force and b in ticker_cache and now-ticker_cache[b][0]<25:return ticker_cache[b][1]
     for s in (f'{b}/USDT:USDT',f'{b}/USDT'):
         try:
-            t=ex(bingx.fetch_ticker,s); p=float(t.get('last') or t.get('close') or 0); v=t.get('quoteVolume')
-            # CCXT quoteVolume is quote-currency volume; USDT quote market => USD notional approximation.
-            data={'price':p,'volume':float(v) if v is not None else None}
+            t=ex(bingx.fetch_ticker,s); p=float(t.get('last') or t.get('close') or 0)
+            info=t.get('info') or {}
+            # BingX SWAP quoteVolume is 24h turnover in USDT (not base-coin units).
+            v=t.get('quoteVolume')
+            if v is None: v=info.get('quoteVolume') or info.get('turnover')
+            data={'price':p,'volume':float(v) if v not in (None,'') else None}
             ticker_cache[b]=(now,data); return data
         except Exception:pass
     return {'price':0,'volume':None}
@@ -83,8 +86,18 @@ def markets():
             if (m.get('swap') and m.get('active',True) and m.get('quote')=='USDT'
                     and m.get('settle')=='USDT' and m.get('base') and m.get('base') not in ('USDT','USDC')):
                 out.append(symbol)
-        # Put liquid, known crypto contracts first BEFORE applying the scan limit.
-        out.sort(key=lambda x:(0 if base_symbol(x) in PRIORITY else 1, x))
+        # Rank using actual BingX 24h USDT turnover; retain priority contracts on top.
+        try:
+            all_tickers=ex(bingx.fetch_tickers, out)
+            def turnover(sym):
+                row=all_tickers.get(sym) or {}; info=row.get('info') or {}
+                raw=row.get('quoteVolume')
+                if raw is None: raw=info.get('quoteVolume') or info.get('turnover')
+                try:return max(0.0,float(raw or 0))
+                except Exception:return 0.0
+            out.sort(key=lambda x:(0 if base_symbol(x) in PRIORITY else 1,-turnover(x),x))
+        except Exception:
+            out.sort(key=lambda x:(0 if base_symbol(x) in PRIORITY else 1,x))
         return out
     except Exception:
         return [f'{x}/USDT:USDT' for x in PRIORITY]
@@ -102,24 +115,29 @@ def fmt_usd(value):
     return f'{value:.0f} USD'
 
 def analyze(sym,chat=None,manual=False,counts=None,btc=None):
+    def reject(reason, stage='other', notify=None):
+        if counts is not None:
+            counts[stage]=counts.get(stage,0)+1
+            counts['reasons'][reason]=counts['reasons'].get(reason,0)+1
+        if manual and notify: tg(notify,chat)
+        return False
     try:
         b=base_symbol(sym)
         if not b or not re.fullmatch(r'[A-Z0-9]{2,20}',b):
-            if manual: tg('اكتب رمز عملة صحيح مثل BTC أو SOL أو ETH.',chat)
-            return False
+            return reject('رمز غير صالح','invalid', 'اكتب رمز عملة صحيح مثل BTC أو SOL أو ETH.')
         t=ticker(b); vol=t.get('volume'); live=float(t.get('price') or 0)
         if vol is None:
-            if manual: tg(f'{b}/USDT: حجم تداول 24 ساعة غير متاح من BingX؛ أوقفت التوصية احتياطياً.',chat)
-            return False
+            return reject('حجم 24h غير متاح','volume_missing',f'{b}/USDT: حجم تداول 24 ساعة غير متاح من BingX؛ أوقفت التوصية احتياطياً.')
         if vol<MIN_LIQUIDITY_USD:
-            if manual:
-                tg(f'🔎 <b>{b}/USDT — لا توجد صفقة</b>\nالسيولة 24h: <code>{fmt_usd(vol)}</code>\nالحد الأدنى للفحص: <code>{fmt_usd(MIN_LIQUIDITY_USD)}</code>\nالسبب: السيولة أقل من الحد المطلوب.',chat)
-            return False
+            return reject('سيولة أقل من 5M','liquidity_below_5m',f'🔎 <b>{b}/USDT — مستبعد</b>\nالسيولة 24h: <code>{fmt_usd(vol)}</code>\nالحد الأدنى: <code>{fmt_usd(MIN_LIQUIDITY_USD)}</code>\nالمصدر: BingX USDT Perpetual.')
+        if vol<ENTRY_MIN_LIQUIDITY_USD:
+            return reject('سيولة 5M-10M: مراقبة فقط','liquidity_watch',f'🔎 <b>{b}/USDT — مراقبة فقط</b>\nالسيولة 24h: <code>{fmt_usd(vol)}</code>\nلا تدخل قبل بلوغ <code>{fmt_usd(ENTRY_MIN_LIQUIDITY_USD)}</code>.')
+        if counts is not None: counts['eligible_liquidity']=counts.get('eligible_liquidity',0)+1
         d1=candles(b,'1d',140); h4=candles(b,'4h',200); h1=candles(b,'1h',200); m15=candles(b,'15m',140)
         if not all((d1,h4,h1,m15)):
-            if manual: tg(f'🔎 <b>{b}/USDT — لا توجد توصية</b>\nبيانات فريمات 1D/4H/1H/15M غير مكتملة.',chat)
-            return False
-        ob=orderbook(b) if vol>=ENTRY_MIN_LIQUIDITY_USD else None
+            return reject('بيانات فريمات ناقصة','data_missing',f'🔎 <b>{b}/USDT — لا توجد توصية</b>\nبيانات فريمات 1D/4H/1H/15M غير مكتملة.')
+        if counts is not None: counts['mtf_analyzed']=counts.get('mtf_analyzed',0)+1
+        ob=orderbook(b)
         bullish,closes=btc if btc is not None else btc_context()
         direction,closed_px,sig=engine.analyze_multi_timeframe(
             ohlcv_daily=d1,ohlcv_4h=h4,ohlcv_1h=h1,ohlcv_15m=m15,
@@ -128,32 +146,27 @@ def analyze(sym,chat=None,manual=False,counts=None,btc=None):
         stats['scanned_pairs']+=1
         details=(sig or {}).get('details') or {}; score=int((sig or {}).get('score') or 0)
         if direction not in ('LONG','SHORT') or not sig:
-            if manual:
-                reason=(sig or {}).get('reason') or 'لم تكتمل شروط الدخول الفنية.'
-                tg(f'🔎 <b>{b}/USDT — WAIT / لا توجد صفقة</b>\nالسعر: <code>{live:.10g}</code>\nالسيولة 24h: <code>{fmt_usd(vol)}</code>\nالسبب: {reason}\nالاستراتيجية: <code>{STRATEGY_NAME}</code>',chat)
-            return False
+            reason=(sig or {}).get('reason') or 'لم تكتمل شروط الدخول الفنية.'
+            return reject(reason,'technical_rejected',f'🔎 <b>{b}/USDT — WAIT / لا توجد صفقة</b>\nالسعر: <code>{live:.10g}</code>\nالسيولة 24h: <code>{fmt_usd(vol)}</code>\nالسبب: {reason}\nالاستراتيجية: <code>{STRATEGY_NAME}</code>')
         min_score=BASE_MIN_SCORE if manual else AUTO_MIN_SCORE
         if score<min_score:
-            if manual: tg(f'🔎 <b>{b}/USDT — لا توجد صفقة</b>\nالتقييم: <code>{score}/100</code> والحد المطلوب: <code>{min_score}</code>.',chat)
-            return False
+            return reject(f'الدرجة {score} أقل من {min_score}','score_rejected',f'🔎 <b>{b}/USDT — لا توجد صفقة</b>\nالتقييم: <code>{score}/100</code> والحد المطلوب: <code>{min_score}</code>.')
         risk=float(details.get('risk_pct') or 0)
         if risk<=0 or risk>MAX_STOP_PCT or len(sig.get('take_profits') or [])<3:
-            if manual: tg(f'{b}: إلغاء الإشارة لأن الوقف أو الأهداف لا تحقق شروط إدارة المخاطر.',chat)
-            return False
+            return reject('وقف أو أهداف غير صالحة','risk_rejected',f'{b}: إلغاء الإشارة لأن الوقف أو الأهداف لا تحقق شروط إدارة المخاطر.')
         live=live or float(closed_px or 0); sl=float(sig['stop_loss']); entry=float(sig['entry_price']); tp=list(sig['take_profits'])
         if (direction=='LONG' and (live<=sl or live>=entry+(tp[0]-entry)*.85)) or (direction=='SHORT' and (live>=sl or live<=entry-(entry-tp[0])*.85)):
-            if manual: tg(f'{b}: الإشارة أصبحت متأخرة أو تم إبطالها عند السعر الحالي؛ لا تطارد الدخول.',chat)
-            return False
+            return reject('السعر متأخر أو الإشارة أُبطلت','late_rejected',f'{b}: الإشارة أصبحت متأخرة أو تم إبطالها عند السعر الحالي؛ لا تطارد الدخول.')
         if not manual:
-            if len(q('SELECT signal_id FROM positions'))>=MAX_POS:return False
-            if q('SELECT signal_id FROM positions WHERE symbol=?',(b,),one=True):return False
+            if len(q('SELECT signal_id FROM positions'))>=MAX_POS:return reject('بلغ الحد الأقصى للصفقات المتابعة','positions_limit')
+            if q('SELECT signal_id FROM positions WHERE symbol=?',(b,),one=True):return reject('هناك صفقة متابعة على العملة','already_tracked')
         key=f'{b}:{direction}'; now=time.time()
-        if not manual and now-sent_cache.get(key,0)<COOLDOWN:return False
+        if not manual and now-sent_cache.get(key,0)<COOLDOWN:return reject('فترة التهدئة لم تنتهِ','cooldown')
         d=10 if live<.0001 else 8 if live<.01 else 6 if live<1 else 4 if live<100 else 2
         fmt=lambda x:f'{float(x):.{d}f}'
         msg=(f'⚡ <b>{STRATEGY_TITLE} — {direction}</b>\n━━━━━━━━━━━━━━━━━━\n'
              f'💎 <b>{b}/USDT</b> | السعر: <code>{fmt(live)}</code>\n⭐ التقييم: <code>{score}/100</code>\n'
-             f'💧 السيولة 24h: <code>{fmt_usd(vol)}</code>\n🧭 <code>{details.get("regime","MTF")}</code>\n'
+             f'💧 السيولة BingX 24h: <code>{fmt_usd(vol)}</code>\n🧭 <code>{details.get("regime","MTF")}</code>\n'
              f'📍 الدخول: <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
              f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
              f'🥇 TP1: <code>{fmt(tp[0])}</code>\n🥈 TP2: <code>{fmt(tp[1])}</code>\n🏆 TP3: <code>{fmt(tp[2])}</code>\n'
@@ -163,11 +176,10 @@ def analyze(sym,chat=None,manual=False,counts=None,btc=None):
             q('INSERT OR REPLACE INTO positions VALUES(?,?,?,?,?,?,?,?,?,?)',(sig.get('signal_id') or uuid.uuid4().hex[:16],b,direction,entry,sl,*tp[:3],'NEW',now))
             if counts is not None: counts['TOTAL']+=1; counts[direction]+=1
             return True
-        return False
+        return reject('فشل إرسال رسالة تيليجرام','telegram_failed')
     except Exception as e:
         stats['errors']+=1; log.exception('Analyze %s: %s',sym,e)
-        if manual: tg(f'حدث خطأ أثناء تحليل {base_symbol(sym)}. راجع سجل Render.',chat)
-        return False
+        return reject('خطأ أثناء التحليل','exception',f'حدث خطأ أثناء تحليل {base_symbol(sym)}. راجع سجل Render.')
 
 def monitor():
     for p in q('SELECT * FROM positions'):
@@ -197,14 +209,22 @@ def run_scan(chat=None):
         if chat:tg('يوجد فحص آخر قيد التشغيل.',chat)
         return
     try:
-        monitor(); btc=btc_context(); syms=markets(); syms=syms[:MAX_MANUAL if chat else MAX_AUTO]
-        counts={'TOTAL':0,'LONG':0,'SHORT':0}
-        if chat:tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}',chat)
+        monitor(); btc=btc_context(); all_syms=markets(); syms=all_syms[:MAX_MANUAL if chat else MAX_AUTO]
+        counts={'TOTAL':0,'LONG':0,'SHORT':0,'reasons':{}}
+        if chat:tg(f'بدأ فحص {len(syms)} عقد BingX USDT Perpetual — {STRATEGY_TITLE}',chat)
         for s in syms:
             if not chat and counts['TOTAL']>=3:break
-            analyze(s,chat,chat is not None,counts,btc); time.sleep(.04)
-        if chat:tg(f'انتهى الفحص. المفحوص: {stats["scanned_pairs"]} | الإشارات: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})',chat)
+            analyze(s,chat,chat is not None,counts,btc); time.sleep(.08)
+        stats['last_scan']={'time':int(time.time()),'symbols_selected':len(syms),'mtf_analyzed':counts.get('mtf_analyzed',0),
+            'eligible_liquidity':counts.get('eligible_liquidity',0),'signals':counts['TOTAL'],
+            'rejections':dict(sorted(counts['reasons'].items(),key=lambda x:x[1],reverse=True)[:12])}
+        if chat:
+            top=sorted(counts['reasons'].items(),key=lambda x:x[1],reverse=True)[:7]
+            reason_lines='\n'.join(f'• {k}: {v}' for k,v in top) or '• لا توجد حالات رفض مسجلة'
+            tg(f'✅ <b>انتهى الفحص</b>\nالعقود المختارة: <code>{len(syms)}</code>\nاجتازت شرط سيولة الدخول 10M+: <code>{counts.get("eligible_liquidity",0)}</code>\nوصلت لتحليل MTF: <code>{counts.get("mtf_analyzed",0)}</code>\nالإشارات: <code>{counts["TOTAL"]}</code> (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})\n<b>أكثر أسباب الاستبعاد:</b>\n{reason_lines}',chat)
+        else:log.info('AUTO SCAN SUMMARY %s',stats['last_scan'])
     finally:scan_lock.release()
+
 def scheduler():
     time.sleep(15)
     while True:
@@ -232,7 +252,7 @@ def handle(data):
         token=token.replace('$','').strip().upper()
         analyze(token,chat,True)
 @app.route('/')
-def index():return jsonify({'status':'running','strategy':STRATEGY_NAME,'strategy_title':STRATEGY_TITLE,'timeframes':['1d','4h','1h','15m'],'min_score':AUTO_MIN_SCORE,'scan_interval_seconds':SCAN_INTERVAL,'stats':stats})
+def index():return jsonify({'status':'running','strategy':STRATEGY_NAME,'strategy_title':STRATEGY_TITLE,'timeframes':['1d','4h','1h','15m'],'min_score':AUTO_MIN_SCORE,'scan_interval_seconds':SCAN_INTERVAL,'stats':stats,'liquidity_rules':{'scan_min_usd':MIN_LIQUIDITY_USD,'entry_min_usd':ENTRY_MIN_LIQUIDITY_USD,'preferred_usd':PREFERRED_LIQUIDITY_USD}})
 @app.route('/health')
 def health():return 'OK',200
 @app.route('/tg-webhook',methods=['POST'])
