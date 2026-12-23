@@ -253,23 +253,30 @@ class StrategyEngine:
             score += 3
             reasons.append(f'Strong 1H BOS displacement {bos_strength:.2f}% (+3)')
 
+        # 15m retest / rejection (relaxed window to catch valid swing pullbacks)
         mc = m15.close.astype(float)
         mo = m15.open.astype(float)
         mh = m15.high.astype(float)
         ml = m15.low.astype(float)
         ema15 = float(self._ema(mc, 20).iloc[-1])
         recent_range = max(float(mh.iloc[-8:-1].max() - ml.iloc[-8:-1].min()), px * 0.001)
-        candle_ok = (mc.iloc[-1] > mo.iloc[-1] and mc.iloc[-1] >= ema15) if side == 'LONG' else (mc.iloc[-1] < mo.iloc[-1] and mc.iloc[-1] <= ema15)
-        retest = (
-            (float(ml.iloc[-3:].min()) <= ema15 + recent_range * 0.25 and float(mc.iloc[-1]) > ema15)
-            if side == 'LONG'
-            else (float(mh.iloc[-3:].max()) >= ema15 - recent_range * 0.25 and float(mc.iloc[-1]) < ema15)
-        )
+        if side == 'LONG':
+            candle_ok = float(mc.iloc[-1]) >= ema15 * 0.996
+            retest = (
+                float(ml.iloc[-5:].min()) <= ema15 + recent_range * 0.40
+                and float(mc.iloc[-1]) >= ema15 * 0.996
+            )
+        else:
+            candle_ok = float(mc.iloc[-1]) <= ema15 * 1.004
+            retest = (
+                float(mh.iloc[-5:].max()) >= ema15 - recent_range * 0.40
+                and float(mc.iloc[-1]) <= ema15 * 1.004
+            )
         if not (candle_ok and retest):
             return self._wait(px, 'انتظار إعادة اختبار وتأكيد شمعة 15M', diag=diag)
         diag['retest_15m_pass'] = True
         score += 15
-        reasons.append('15M retest + directional close')
+        reasons.append('15M retest + directional alignment')
 
         body_strength = abs(float(mc.iloc[-1]) - float(mo.iloc[-1])) / max(px, 1e-12) * 100
         if body_strength >= 0.20:
