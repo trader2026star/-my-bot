@@ -15,7 +15,9 @@ class StrategyEngine:
         auto_min_score=80,
         max_auto_risk_pct=6.5,
         allow_counter_trend=True,
-        counter_trend_min_score=90,
+        counter_trend_min_score=85,
+        sweep_lookback_4h=14,
+        bos_lookback_1h=7,
         min_adx=18,
         min_rvol=1.0,
         max_24h_chase_pct=80,
@@ -32,7 +34,9 @@ class StrategyEngine:
         self.min_score = int(min_score or 80)
         self.auto_min_score = int(auto_min_score or 80)
         self.allow_counter_trend = bool(allow_counter_trend)
-        self.counter_trend_min_score = int(counter_trend_min_score or 90)
+        self.counter_trend_min_score = int(counter_trend_min_score or 85)
+        self.sweep_lookback_4h = max(8, int(sweep_lookback_4h or 14))
+        self.bos_lookback_1h = max(5, int(bos_lookback_1h or 7))
         self.min_adx = float(min_adx or 18)
         self.min_rvol = float(min_rvol or 1)
         self.max_24h_chase_pct = float(max_24h_chase_pct or 80)
@@ -179,7 +183,6 @@ class StrategyEngine:
         daily = 'LONG' if dc.iloc[-1] > de20 and de20 > de50 else 'SHORT' if dc.iloc[-1] < de20 and de20 < de50 else 'NEUTRAL'
 
         c = h4.close.astype(float)
-        o = h4.open.astype(float)
         hi = h4.high.astype(float)
         lo = h4.low.astype(float)
         ema = float(self._ema(c, 50).iloc[-1])
@@ -204,7 +207,8 @@ class StrategyEngine:
 
         swept = False
         sweep_idx = None
-        for j in range(len(h4) - 1, max(19, len(h4) - 8) - 1, -1):
+        start_j = max(19, len(h4) - self.sweep_lookback_4h)
+        for j in range(len(h4) - 1, start_j - 1, -1):
             prior_l = float(lo.iloc[max(0, j - 20) : j].min())
             prior_h = float(hi.iloc[max(0, j - 20) : j].max())
             cl = float(c.iloc[j])
@@ -220,7 +224,7 @@ class StrategyEngine:
         last_low = float(lo.iloc[-1])
         last_high = float(hi.iloc[-1])
         if not swept:
-            return self._wait(px, 'لم يظهر سحب سيولة 4H مؤكد خلال آخر 8 شمعات مغلقة')
+            return self._wait(px, f'لم يظهر سحب سيولة 4H مؤكد خلال آخر {self.sweep_lookback_4h} شمعات مغلقة')
         score += 20
         reasons.append(f'4H liquidity sweep + reclaim (closed candle {len(h4)-1-sweep_idx} bars ago)')
 
@@ -228,13 +232,15 @@ class StrategyEngine:
         hc = x.close.astype(float)
         hh = x.high.astype(float)
         hl = x.low.astype(float)
-        ref_hi = float(hh.iloc[-7:-2].max())
-        ref_lo = float(hl.iloc[-7:-2].min())
+        win_end = -2 if len(hh) > self.bos_lookback_1h + 2 else -1
+        win_start = -(self.bos_lookback_1h + 2)
+        ref_hi = float(hh.iloc[win_start:win_end].max())
+        ref_lo = float(hl.iloc[win_start:win_end].min())
         bos = (float(hc.iloc[-1]) > ref_hi) if side == 'LONG' else (float(hc.iloc[-1]) < ref_lo)
         if not bos:
-            return self._wait(px, 'لم يتأكد BOS/CHoCH على 1H خلال آخر 5 شمعات مغلقة')
+            return self._wait(px, f'لم يتأكد BOS/CHoCH على 1H خلال آخر {self.bos_lookback_1h} شمعات مغلقة')
         score += 20
-        reasons.append('1H BOS confirmation (5-bar structure window)')
+        reasons.append(f'1H BOS confirmation ({self.bos_lookback_1h}-bar structure window)')
         bos_strength = (
             (float(hc.iloc[-1]) - ref_hi) / max(px, 1e-12) * 100
             if side == 'LONG'
