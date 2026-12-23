@@ -68,78 +68,82 @@ class StrategyEngine:
         if volume_24h_usd is None: return self._wait(0,'حجم تداول 24 ساعة غير متاح؛ لا يمكن إثبات السيولة')
         try: vol=float(volume_24h_usd)
         except Exception:return self._wait(0,'بيانات السيولة غير صالحة')
-        if not math.isfinite(vol) or vol<self.min_liquidity_usd:return self._wait(0,'مستبعد: سيولة أقل من 5M USD')
+        if not math.isfinite(vol) or vol<self.min_liquidity_usd:return self._wait(0,f'مستبعد: سيولة أقل من {self.min_liquidity_usd/1e6:.0f}M USD')
+        if vol<self.entry_min_liquidity_usd:
+            return self._wait(0,'سيولة 5M-10M: مراقبة فقط؛ لا تدخل قبل بلوغ 10M USD')
         frames={k:self._closed_df(self.prepare_dataframe(v)) for k,v in [('1D',ohlcv_daily),('4H',ohlcv_4h),('1H',ohlcv_1h),('15M',ohlcv_15m)]}
         need={'1D':60,'4H':60,'1H':50,'15M':35}
         for k,n in need.items():
             if len(frames[k])<n:return self._wait(float(frames['4H'].close.iloc[-1]) if len(frames['4H']) else 0,f'بيانات {k} غير كافية ({len(frames[k])}/{n})')
         d,h4,h1,m15=[frames[k] for k in ('1D','4H','1H','15M')]
         px=float(h4.close.iloc[-1]); reasons=[]; score=0
-        # 1D directional bias
+        # 1D directional bias: preserve the higher-timeframe trend filter.
         dc=d.close.astype(float); de20=float(self._ema(dc,20).iloc[-1]); de50=float(self._ema(dc,50).iloc[-1])
         daily='LONG' if dc.iloc[-1]>de20 and de20>de50 else 'SHORT' if dc.iloc[-1]<de20 and de20<de50 else 'NEUTRAL'
-        if daily=='NEUTRAL':return self._wait(px,'اتجاه 1D غير واضح')
-        score+=20; reasons.append(f'1D bias {daily}')
-        # 4H EMA/VWAP alignment and liquidity sweep
+        if daily=='NEUTRAL':return self._wait(px,'اتجاه 1D غير واضح؛ لا يوجد انحياز رئيسي')
+        side=daily; score+=20; reasons.append(f'1D bias {daily} (+20)')
+        # 4H alignment has a small tolerance to avoid rejecting ordinary pullbacks.
         c=h4.close.astype(float); o=h4.open.astype(float); hi=h4.high.astype(float); lo=h4.low.astype(float)
         ema=float(self._ema(c,50).iloc[-1]); vwap=self._rolling_vwap(h4,30)
-        side=daily
-        if side=='LONG' and not (px>ema*.985 and px>vwap*.985):return self._wait(px,'4H لا يؤكد اتجاه LONG',f'1D:{daily} EMA50:{ema:.6g} VWAP:{vwap:.6g}')
-        if side=='SHORT' and not (px<ema*1.015 and px<vwap*1.015):return self._wait(px,'4H لا يؤكد اتجاه SHORT',f'1D:{daily} EMA50:{ema:.6g} VWAP:{vwap:.6g}')
-        score+=15; reasons.append('4H EMA50/VWAP alignment')
-        prior_low=float(lo.iloc[-22:-2].min()); prior_high=float(hi.iloc[-22:-2].max())
-        last_low=float(lo.iloc[-1]); last_high=float(hi.iloc[-1]); last_close=float(c.iloc[-1]); last_open=float(o.iloc[-1])
-        swept=(last_low<prior_low and last_close>prior_low) if side=='LONG' else (last_high>prior_high and last_close<prior_high)
-        if not swept:return self._wait(px,'لم يحدث سحب سيولة 4H مؤكد ثم إغلاق عكسي',f'1D:{daily} | 4H sweep: absent')
-        score+=20; reasons.append('4H liquidity sweep + reclaim')
-        # 1H market structure break
-        x=h1; hc=x.close.astype(float); hh=x.high.astype(float); hl=x.low.astype(float)
-        ref_hi=float(hh.iloc[-12:-2].max()); ref_lo=float(hl.iloc[-12:-2].min())
-        bos=(float(hc.iloc[-1])>ref_hi) if side=='LONG' else (float(hc.iloc[-1])<ref_lo)
-        if not bos:return self._wait(px,'لم يتأكد BOS/CHoCH على 1H',f'1D:{daily} | 1H BOS: absent')
-        score+=20; reasons.append('1H BOS confirmation')
-        # 15m retest / rejection
+        aligned=(px>ema*.985 and px>vwap*.985) if side=='LONG' else (px<ema*1.015 and px<vwap*1.015)
+        if not aligned:return self._wait(px,f'4H لا يؤكد اتجاه {side} بالنسبة إلى EMA50/VWAP',f'1D:{daily} EMA50:{ema:.6g} VWAP:{vwap:.6g}')
+        score+=15; reasons.append('4H EMA50/VWAP alignment (+15)')
+        # A valid sweep may occur in any of the latest 6 CLOSED 4H candles.
+        sweep_found=False; sweep_low=None; sweep_high=None
+        for i in range(max(20,len(h4)-6),len(h4)):
+            prev_lo=float(lo.iloc[max(0,i-20):i].min()); prev_hi=float(hi.iloc[max(0,i-20):i].max())
+            cl=float(c.iloc[i]); low_i=float(lo.iloc[i]); high_i=float(hi.iloc[i])
+            if side=='LONG' and low_i<prev_lo and cl>prev_lo:
+                sweep_found=True; sweep_low=low_i; sweep_high=high_i
+            elif side=='SHORT' and high_i>prev_hi and cl<prev_hi:
+                sweep_found=True; sweep_low=low_i; sweep_high=high_i
+        if not sweep_found:return self._wait(px,'لم يظهر سحب سيولة 4H مؤكد خلال آخر 6 شمعات مغلقة')
+        score+=20; reasons.append('4H liquidity sweep + reclaim (+20)')
+        # BOS can be confirmed in any of the latest 4 CLOSED 1H candles.
+        x=h1; hc=x.close.astype(float); hh=x.high.astype(float); hl=x.low.astype(float); bos_found=False
+        for i in range(max(12,len(x)-4),len(x)):
+            ref_hi=float(hh.iloc[max(0,i-12):i].max()); ref_lo=float(hl.iloc[max(0,i-12):i].min())
+            if (side=='LONG' and float(hc.iloc[i])>ref_hi) or (side=='SHORT' and float(hc.iloc[i])<ref_lo):
+                bos_found=True
+        if not bos_found:return self._wait(px,'لم يتأكد BOS/CHoCH على 1H خلال آخر 4 شمعات مغلقة')
+        score+=20; reasons.append('1H BOS confirmation (+20)')
+        # 15m pullback: permit a retest of EMA20 or recent broken micro-structure.
         mc=m15.close.astype(float); mo=m15.open.astype(float); mh=m15.high.astype(float); ml=m15.low.astype(float)
-        ema15=float(self._ema(mc,20).iloc[-1]); recent_range=max(float(mh.iloc[-8:-1].max()-ml.iloc[-8:-1].min()),px*.001)
+        ema15=float(self._ema(mc,20).iloc[-1]); recent_range=max(float(mh.iloc[-8:].max()-ml.iloc[-8:].min()),px*.001)
         candle_ok=(mc.iloc[-1]>mo.iloc[-1] and mc.iloc[-1]>=ema15) if side=='LONG' else (mc.iloc[-1]<mo.iloc[-1] and mc.iloc[-1]<=ema15)
-        retest=(float(ml.iloc[-3:].min())<=ema15+recent_range*.25 and float(mc.iloc[-1])>ema15) if side=='LONG' else (float(mh.iloc[-3:].max())>=ema15-recent_range*.25 and float(mc.iloc[-1])<ema15)
-        if not (candle_ok and retest):return self._wait(px,'انتظار إعادة اختبار وتأكيد شمعة 15M',f'1D:{daily} | 15M retest: pending')
-        score+=15; reasons.append('15M retest + directional close')
-        # Relative volume on 4H
+        if side=='LONG': retest=float(ml.iloc[-4:].min())<=ema15+recent_range*.35 and float(mc.iloc[-1])>ema15
+        else: retest=float(mh.iloc[-4:].max())>=ema15-recent_range*.35 and float(mc.iloc[-1])<ema15
+        if not (candle_ok and retest):return self._wait(px,'انتظار إعادة اختبار وتأكيد شمعة 15M؛ لا مطاردة للسعر')
+        score+=15; reasons.append('15M retest + directional close (+15)')
+        # RVOL is a confirmation, not an independent hard blocker unless extremely weak.
         avg=float(h4.volume.iloc[-21:-1].mean()); rv=float(h4.volume.iloc[-1])/max(avg,1e-12)
-        if rv<self.min_rvol:return self._wait(px,f'حجم 4H ضعيف: RVOL {rv:.2f}')
-        score+=5; reasons.append(f'4H RVOL {rv:.2f}')
+        if rv<0.65:return self._wait(px,f'حجم 4H ضعيف جدًا: RVOL {rv:.2f} أقل من 0.65')
+        if rv>=0.85: score+=5; reasons.append(f'4H RVOL {rv:.2f} (+5)')
+        else: reasons.append(f'4H RVOL {rv:.2f} (بدون نقاط إضافية)')
         ob_ok,ob_note=self._orderbook(order_book,side)
         if not ob_ok:return self._wait(px,ob_note)
-        score+=5; reasons.append(ob_note)
-        if vol>=self.preferred_liquidity_usd:score+=5
-        elif vol<self.entry_min_liquidity_usd:return self._wait(px,'سيولة 5M-10M: مراقبة فقط وليست مؤهلة للدخول')
-        reasons.append(f'24h quote volume {vol/1e6:.1f}M USD')
+        score+=5; reasons.append(f'{ob_note} (+5)')
+        if vol>=self.preferred_liquidity_usd:score+=5; reasons.append('Liquidity >=20M (+5)')
+        else: reasons.append(f'Liquidity {vol/1e6:.1f}M (eligible >=10M)')
         if btc_bullish is not None and ((side=='LONG' and not btc_bullish) or (side=='SHORT' and btc_bullish)):
             score-=5; reasons.append('BTC context counter-direction (-5)')
         score=min(100,max(0,score))
-        if score<self.min_score:return self._wait(px,f'الدرجة {score} أقل من الحد {self.min_score}')
-        # Structural invalidation; never fabricate a percentage stop.
+        if score<self.min_score:return self._wait(px,f'الدرجة {score} أقل من الحد المطلوب {self.min_score}/100')
+        # Structural invalidation anchored beyond the recent sweep; reject wide stops.
         if side=='LONG':
-            structure=min(prior_low,last_low,float(hl.iloc[-8:].min())); sl=structure-px*.002
+            structure=min(float(sweep_low),float(hl.iloc[-8:].min())); sl=structure-px*.002
             risk=(px-sl)/px*100
             if sl>=px or risk<=0 or risk>self.max_stop_pct:return self._wait(px,f'وقف هيكلي غير صالح أو واسع ({risk:.2f}%)')
-            r=px-sl; tp1=px+r*1.0; tp2=px+r*2.0; tp3=max(float(hh.iloc[-30:-1].max()),px+r*3.0)
-            if tp3<=tp2:tp3=px+r*3.0
-            rr=(tp2-px)/r
+            r=px-sl; tp1=px+r; tp2=px+2*r; tp3=px+3*r; rr=(tp2-px)/r
         else:
-            structure=max(prior_high,last_high,float(hh.iloc[-8:].max())); sl=structure+px*.002
+            structure=max(float(sweep_high),float(hh.iloc[-8:].max())); sl=structure+px*.002
             risk=(sl-px)/px*100
             if sl<=px or risk<=0 or risk>self.max_stop_pct:return self._wait(px,f'وقف هيكلي غير صالح أو واسع ({risk:.2f}%)')
-            r=sl-px; tp1=px-r; tp2=px-r*2.0; tp3=min(float(hl.iloc[-30:-1].min()),px-r*3.0)
-            if tp3>=tp2:tp3=px-r*3.0
-            rr=(px-tp2)/r
+            r=sl-px; tp1=px-r; tp2=px-2*r; tp3=px-3*r; rr=(px-tp2)/r
         if rr<2:return self._wait(px,'العائد إلى المخاطرة عند TP2 أقل من 1:2')
-        # Keep targets strictly ordered and positive.
         if min(tp1,tp2,tp3)<=0:return self._wait(px,'حساب الأهداف غير صالح')
-        zone_pad=px*.003
-        entry_low=px-zone_pad; entry_high=px+zone_pad
-        summary=f'MTF {side} | 1D trend + 4H sweep + 1H BOS + 15M retest | {ob_note}'
+        zone_pad=px*.0025; entry_low=px-zone_pad; entry_high=px+zone_pad
+        summary=f'MTF {side} | 1D trend + recent 4H sweep + recent 1H BOS + 15M retest | {ob_note}'
         payload={'signal_id':uuid.uuid4().hex[:16],'direction':side,'score':score,'setup_type':'MTF_SWING_SWEEP_BOS_RETEST','timeframe':'1D/4H/1H/15M','entry_low':round(entry_low,10),'entry_high':round(entry_high,10),'entry_price':round(px,10),'stop_loss':round(sl,10),'take_profits':[round(tp1,10),round(tp2,10),round(tp3,10)],'rr_ratio':f'1 : {rr:.2f}','reason':summary,'reasons':reasons,'details':{'quality':'STRONG' if score>=90 else 'GOOD','regime':f'1D:{daily} | 4H:EMA50/VWAP aligned | {vol/1e6:.1f}M','risk_pct':round(risk,2),'reasons':reasons,'rvol':round(rv,2),'liquidity_usd':vol}}
         return side,px,payload
 
