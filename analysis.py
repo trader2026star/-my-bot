@@ -120,7 +120,7 @@ class StrategyEngine:
         except Exception:
             return False, 'بيانات دفتر الأوامر غير متاحة'
 
-    def _wait(self, px, why, regime='MTF'):
+    def _wait(self, px, why, regime='MTF', diag=None):
         return (
             'WAIT',
             float(px or 0),
@@ -129,6 +129,7 @@ class StrategyEngine:
                 'score': 0,
                 'reason': why,
                 'reasons': [why],
+                'diag': diag or {},
                 'details': {'quality': 'WEAK', 'regime': regime, 'risk_pct': 0, 'reasons': [why]},
             },
         )
@@ -149,16 +150,17 @@ class StrategyEngine:
         change_24h_pct=None,
         volume_24h_usd=None,
     ):
+        diag = {'retest_15m_pass': False, 'rvol_4h_pass': False}
         if str(asset_type).lower() != 'crypto':
-            return self._wait(0, 'الأصل ليس عقد كريبتو USDT مؤهل')
+            return self._wait(0, 'الأصل ليس عقد كريبتو USDT مؤهل', diag=diag)
         if volume_24h_usd is None:
-            return self._wait(0, 'حجم تداول 24 ساعة غير متاح؛ لا يمكن إثبات السيولة')
+            return self._wait(0, 'حجم تداول 24 ساعة غير متاح؛ لا يمكن إثبات السيولة', diag=diag)
         try:
             vol = float(volume_24h_usd)
         except Exception:
-            return self._wait(0, 'بيانات السيولة غير صالحة')
+            return self._wait(0, 'بيانات السيولة غير صالحة', diag=diag)
         if not math.isfinite(vol) or vol < self.min_liquidity_usd:
-            return self._wait(0, f'مستبعد: سيولة أقل من {self.min_liquidity_usd/1e6:.1f}M USD')
+            return self._wait(0, f'مستبعد: سيولة أقل من {self.min_liquidity_usd/1e6:.1f}M USD', diag=diag)
 
         frames = {
             k: self._closed_df(self.prepare_dataframe(v))
@@ -170,6 +172,7 @@ class StrategyEngine:
                 return self._wait(
                     float(frames['4H'].close.iloc[-1]) if len(frames['4H']) else 0,
                     f'بيانات {k} غير كافية ({len(frames[k])}/{n})',
+                    diag=diag,
                 )
 
         d, h4, h1, m15 = [frames[k] for k in ('1D', '4H', '1H', '15M')]
@@ -190,18 +193,18 @@ class StrategyEngine:
         h4_bias = 'LONG' if px > ema and px > vwap else 'SHORT' if px < ema and px < vwap else 'NEUTRAL'
         side = h4_bias if h4_bias in ('LONG', 'SHORT') else daily
         if side not in ('LONG', 'SHORT'):
-            return self._wait(px, 'اتجاه 1D و4H محايد؛ لا يوجد انحياز قابل للتداول')
+            return self._wait(px, 'اتجاه 1D و4H محايد؛ لا يوجد انحياز قابل للتداول', diag=diag)
 
         counter_trend = daily in ('LONG', 'SHORT') and side != daily
         if counter_trend and not self.allow_counter_trend:
-            return self._wait(px, 'اتجاه 4H عكس 1D؛ تداول الانعكاس غير مفعّل')
+            return self._wait(px, 'اتجاه 4H عكس 1D؛ تداول الانعكاس غير مفعّل', diag=diag)
         score += 20 if daily == side else 5 if daily == 'NEUTRAL' else 0
         reasons.append(f'1D bias {daily}; execution side {side}' + (' (COUNTER-TREND)' if counter_trend else ''))
 
         if side == 'LONG' and not (px > ema and px > vwap):
-            return self._wait(px, '4H لا يؤكد اتجاه LONG بالنسبة إلى EMA50/VWAP', f'1D:{daily} EMA50:{ema:.6g} VWAP:{vwap:.6g}')
+            return self._wait(px, '4H لا يؤكد اتجاه LONG بالنسبة إلى EMA50/VWAP', f'1D:{daily} EMA50:{ema:.6g} VWAP:{vwap:.6g}', diag=diag)
         if side == 'SHORT' and not (px < ema and px < vwap):
-            return self._wait(px, '4H لا يؤكد اتجاه SHORT بالنسبة إلى EMA50/VWAP', f'1D:{daily} EMA50:{ema:.6g} VWAP:{vwap:.6g}')
+            return self._wait(px, '4H لا يؤكد اتجاه SHORT بالنسبة إلى EMA50/VWAP', f'1D:{daily} EMA50:{ema:.6g} VWAP:{vwap:.6g}', diag=diag)
         score += 15
         reasons.append('4H EMA50/VWAP alignment')
 
@@ -224,7 +227,7 @@ class StrategyEngine:
         last_low = float(lo.iloc[-1])
         last_high = float(hi.iloc[-1])
         if not swept:
-            return self._wait(px, f'لم يظهر سحب سيولة 4H مؤكد خلال آخر {self.sweep_lookback_4h} شمعات مغلقة')
+            return self._wait(px, f'لم يظهر سحب سيولة 4H مؤكد خلال آخر {self.sweep_lookback_4h} شمعات مغلقة', diag=diag)
         score += 20
         reasons.append(f'4H liquidity sweep + reclaim (closed candle {len(h4)-1-sweep_idx} bars ago)')
 
@@ -238,7 +241,7 @@ class StrategyEngine:
         ref_lo = float(hl.iloc[win_start:win_end].min())
         bos = (float(hc.iloc[-1]) > ref_hi) if side == 'LONG' else (float(hc.iloc[-1]) < ref_lo)
         if not bos:
-            return self._wait(px, f'لم يتأكد BOS/CHoCH على 1H خلال آخر {self.bos_lookback_1h} شمعات مغلقة')
+            return self._wait(px, f'لم يتأكد BOS/CHoCH على 1H خلال آخر {self.bos_lookback_1h} شمعات مغلقة', diag=diag)
         score += 20
         reasons.append(f'1H BOS confirmation ({self.bos_lookback_1h}-bar structure window)')
         bos_strength = (
@@ -263,7 +266,8 @@ class StrategyEngine:
             else (float(mh.iloc[-3:].max()) >= ema15 - recent_range * 0.25 and float(mc.iloc[-1]) < ema15)
         )
         if not (candle_ok and retest):
-            return self._wait(px, 'انتظار إعادة اختبار وتأكيد شمعة 15M')
+            return self._wait(px, 'انتظار إعادة اختبار وتأكيد شمعة 15M', diag=diag)
+        diag['retest_15m_pass'] = True
         score += 15
         reasons.append('15M retest + directional close')
 
@@ -278,7 +282,8 @@ class StrategyEngine:
         avg = float(h4.volume.iloc[-21:-1].mean())
         rv = float(h4.volume.iloc[-1]) / max(avg, 1e-12)
         if rv < self.min_rvol:
-            return self._wait(px, f'حجم 4H ضعيف: RVOL {rv:.2f}')
+            return self._wait(px, f'حجم 4H ضعيف: RVOL {rv:.2f}', diag=diag)
+        diag['rvol_4h_pass'] = True
         score += 5
         reasons.append(f'4H RVOL {rv:.2f}')
 
@@ -292,7 +297,7 @@ class StrategyEngine:
         if vol >= self.preferred_liquidity_usd:
             score += 5
         elif self.entry_min_liquidity_usd > 0 and vol < self.entry_min_liquidity_usd:
-            return self._wait(px, f'سيولة أقل من حد الدخول ({self.entry_min_liquidity_usd/1e6:.1f}M): مراقبة فقط')
+            return self._wait(px, f'سيولة أقل من حد الدخول ({self.entry_min_liquidity_usd/1e6:.1f}M): مراقبة فقط', diag=diag)
         reasons.append(f'24h quote volume {vol/1e6:.1f}M USD')
 
         if btc_bullish is not None and ((side == 'LONG' and not btc_bullish) or (side == 'SHORT' and btc_bullish)):
@@ -305,6 +310,7 @@ class StrategyEngine:
             return self._wait(
                 px,
                 f'الدرجة {score} أقل من الحد المطلوب {required_score}' + (' للانعكاس عكس 1D' if counter_trend else ''),
+                diag=diag,
             )
 
         if side == 'LONG':
@@ -312,7 +318,7 @@ class StrategyEngine:
             sl = structure - px * 0.002
             risk = (px - sl) / px * 100
             if sl >= px or risk <= 0 or risk > self.max_stop_pct:
-                return self._wait(px, f'وقف هيكلي غير صالح أو واسع ({risk:.2f}%)')
+                return self._wait(px, f'وقف هيكلي غير صالح أو واسع ({risk:.2f}%)', diag=diag)
             r = px - sl
             tp1 = px + r * 1.0
             tp2 = px + r * 2.0
@@ -325,7 +331,7 @@ class StrategyEngine:
             sl = structure + px * 0.002
             risk = (sl - px) / px * 100
             if sl <= px or risk <= 0 or risk > self.max_stop_pct:
-                return self._wait(px, f'وقف هيكلي غير صالح أو واسع ({risk:.2f}%)')
+                return self._wait(px, f'وقف هيكلي غير صالح أو واسع ({risk:.2f}%)', diag=diag)
             r = sl - px
             tp1 = px - r
             tp2 = px - r * 2.0
@@ -335,9 +341,9 @@ class StrategyEngine:
             rr = (px - tp2) / r
 
         if rr < 2:
-            return self._wait(px, 'العائد إلى المخاطرة عند TP2 أقل من 1:2')
+            return self._wait(px, 'العائد إلى المخاطرة عند TP2 أقل من 1:2', diag=diag)
         if min(tp1, tp2, tp3) <= 0:
-            return self._wait(px, 'حساب الأهداف غير صالح')
+            return self._wait(px, 'حساب الأهداف غير صالح', diag=diag)
 
         zone_pad = px * 0.003
         entry_low = px - zone_pad
@@ -361,6 +367,7 @@ class StrategyEngine:
             'rr_ratio': f'1 : {rr:.2f}',
             'reason': summary,
             'reasons': reasons,
+            'diag': diag,
             'details': {
                 'quality': 'STRONG' if score >= 90 else 'GOOD',
                 'regime': f'1D:{daily} | 4H:{side} EMA50/VWAP aligned'
