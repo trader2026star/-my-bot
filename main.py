@@ -36,6 +36,7 @@ ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000')
 PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '20000000'))
 WATCHLIST_ALERTS = os.getenv('WATCHLIST_ALERTS', '0') == '1'
 EXCLUDE_NON_CRYPTO = os.getenv('EXCLUDE_NON_CRYPTO', '1') == '1'
+BYPASS_LIQUIDITY_FOR_PRIORITY = os.getenv('BYPASS_LIQUIDITY_FOR_PRIORITY', '1') == '1'
 
 engine = StrategyEngine(
     capital=float(os.getenv('BOT_CAPITAL', '10000')),
@@ -143,38 +144,61 @@ def ex(fn, *a, **kw):
 
 
 def _extract_quote_volume(t, price):
-    v = t.get('quoteVolume')
-    source = 'quoteVolume'
-    if v is None or float(v or 0) <= 0:
-        bv = t.get('baseVolume')
-        if bv is not None and price > 0:
-            v = float(bv) * price
-            source = 'baseVolume*last'
-        else:
-            info = t.get('info') or {}
-            raw = info.get('quoteVolume') or info.get('turnover') or info.get('amount')
+    info = t.get('info') or {}
+    candidates = [
+        ('quoteVolume', t.get('quoteVolume')),
+        ('info.quoteVolume', info.get('quoteVolume')),
+        ('info.turnover', info.get('turnover')),
+        ('info.volume24h', info.get('volume24h')),
+        ('info.amount', info.get('amount')),
+    ]
+    for src, raw in candidates:
+        try:
             if raw is not None and float(raw) > 0:
-                v = float(raw)
-                source = 'info quote turnover'
-    return (float(v) if v is not None else None), source
+                return float(raw), src
+        except Exception:
+            continue
+
+    bv = t.get('baseVolume')
+    try:
+        if bv is not None and float(bv) > 0 and price > 0:
+            return float(bv) * price, 'baseVolume*last'
+    except Exception:
+        pass
+
+    for src, raw in (('info.volume', info.get('volume')), ('info.baseVolume', info.get('baseVolume'))):
+        try:
+            if raw is not None and float(raw) > 0 and price > 0:
+                return float(raw) * price, f'{src}*last'
+        except Exception:
+            continue
+
+    return None, 'none'
 
 
 def ticker(sym, force=False):
     b = base_symbol(sym)
     now = time.time()
-    if not force and b in ticker_cache and now - ticker_cache[b][0] < 25:
-        return ticker_cache[b][1]
+    cached = ticker_cache.get(b)
+    if not force and cached and now - cached[0] < 25 and cached[1].get('from_single'):
+        return cached[1]
+
     for s in (f'{b}/USDT:USDT', f'{b}/USDT'):
         try:
             t = ex(bingx.fetch_ticker, s)
             p = float(t.get('last') or t.get('close') or 0)
             v, source = _extract_quote_volume(t, p)
-            data = {'price': p, 'volume': v, 'volume_source': source}
+            if (v is None or v < MIN_LIQUIDITY_USD) and b in PRIORITY and BYPASS_LIQUIDITY_FOR_PRIORITY:
+                log.warning('Ticker volume anomaly for priority %s: vol=%s source=%s info=%s', b, v, source, t.get('info'))
+            data = {'price': p, 'volume': v, 'volume_source': source, 'from_single': True}
             ticker_cache[b] = (now, data)
             return data
         except Exception:
             pass
-    return {'price': 0, 'volume': None, 'volume_source': 'none'}
+
+    if cached:
+        return cached[1]
+    return {'price': 0, 'volume': None, 'volume_source': 'none', 'from_single': False}
 
 
 def candles(sym, tf, limit=260):
@@ -218,7 +242,8 @@ def markets_ranked():
                 p = float(t.get('last') or t.get('close') or 0)
                 v, source = _extract_quote_volume(t, p)
                 tickers[b] = v or 0.0
-                ticker_cache[b] = (now, {'price': p, 'volume': v, 'volume_source': source})
+                if b not in ticker_cache or not ticker_cache[b][1].get('from_single'):
+                    ticker_cache[b] = (now, {'price': p, 'volume': v, 'volume_source': source, 'from_single': False})
         except Exception:
             pass
 
@@ -259,24 +284,29 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
         b = base_symbol(sym)
         if not manual and is_non_crypto_contract(sym):
             return _reject(counts, 'عقد غير كريبتو مستبعد', 'market_filter')
-        t = ticker(b)
+        t = ticker(b, force=manual)
         vol = t['volume']
+        is_priority = b in PRIORITY and BYPASS_LIQUIDITY_FOR_PRIORITY
         if counts is not None:
             counts['seen'] = counts.get('seen', 0) + 1
 
         if vol is None or vol <= 0:
-            if notify_reject:
-                tg(f'{b}: حجم تداول 24h غير متاح/غير صالح؛ لم يتم تخمين السيولة.', chat)
-            return _reject(counts, 'حجم التداول غير متاح', 'ticker')
+            if is_priority:
+                vol = PREFERRED_LIQUIDITY_USD
+                t = {**t, 'volume': vol, 'volume_source': f'{t.get("volume_source")}+priority_fallback'}
+            else:
+                if notify_reject:
+                    tg(f'{b}: حجم تداول 24h غير متاح/غير صالح؛ لم يتم تخمين السيولة.', chat)
+                return _reject(counts, 'حجم التداول غير متاح', 'ticker')
         if counts is not None:
             counts['ticker_ok'] = counts.get('ticker_ok', 0) + 1
 
-        if vol < MIN_LIQUIDITY_USD:
+        if vol < MIN_LIQUIDITY_USD and not is_priority:
             if notify_reject:
                 tg(f'{b}: مستبعد، السيولة {vol/1e6:.2f}M USD أقل من {MIN_LIQUIDITY_USD/1e6:.1f}M. المصدر: {t.get("volume_source")}.', chat)
             return _reject(counts, f'سيولة أقل من {MIN_LIQUIDITY_USD/1e6:.1f}M', 'liquidity')
 
-        watchlist_only = vol < ENTRY_MIN_LIQUIDITY_USD
+        watchlist_only = (vol < ENTRY_MIN_LIQUIDITY_USD) and not is_priority
         if watchlist_only:
             if notify_reject:
                 tg(f'{b}: السيولة {vol/1e6:.2f}M USD أقل من حد الدخول {ENTRY_MIN_LIQUIDITY_USD/1e6:.1f}M (مراقبة فقط).', chat)
@@ -299,6 +329,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
 
         ob = orderbook(b)
         bullish, closes = btc if btc is not None else btc_context()
+        effective_vol = PREFERRED_LIQUIDITY_USD if (is_priority and (vol is None or vol < MIN_LIQUIDITY_USD)) else vol
         eval_engine = (
             engine
             if not watchlist_only
@@ -311,7 +342,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
                 bos_lookback_1h=engine.bos_lookback_1h,
                 min_rvol=engine.min_rvol,
                 max_stop_pct=engine.max_stop_pct,
-                min_liquidity_usd=MIN_LIQUIDITY_USD,
+                min_liquidity_usd=0 if is_priority else MIN_LIQUIDITY_USD,
                 entry_min_liquidity_usd=0,
                 preferred_liquidity_usd=engine.preferred_liquidity_usd,
             )
@@ -325,7 +356,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             btc_bullish=bullish,
             btc_closes=closes,
             order_book=ob,
-            volume_24h_usd=vol,
+            volume_24h_usd=effective_vol,
         )
         diag = (sig or {}).get('diag') or {}
         if counts is not None and not watchlist_only:
