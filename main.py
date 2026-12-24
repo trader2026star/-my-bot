@@ -29,9 +29,9 @@ DISABLE_SCHEDULER = os.getenv('DISABLE_SCHEDULER', '0') == '1'
 BOT_CAPITAL = float(os.getenv('BOT_CAPITAL', '10000'))
 BOT_RISK_PER_TRADE = float(os.getenv('BOT_RISK_PER_TRADE', '.015'))
 
-BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '80'))
-AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '80'))
-COUNTER_TREND_MIN_SCORE = int(os.getenv('COUNTER_TREND_MIN_SCORE', '80'))
+BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '75'))
+AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '75'))
+COUNTER_TREND_MIN_SCORE = int(os.getenv('COUNTER_TREND_MIN_SCORE', '75'))
 SWEEP_LOOKBACK_4H = int(os.getenv('SWEEP_LOOKBACK_4H', '18'))
 BOS_LOOKBACK_1H = int(os.getenv('BOS_LOOKBACK_1H', '9'))
 MIN_RVOL = float(os.getenv('MIN_RVOL', '0.60'))
@@ -50,8 +50,9 @@ SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '900'))
 COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
 MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '100'))
 MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
-MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '3'))
-AUTO_MAX_SIGNALS = int(os.getenv('AUTO_MAX_SIGNALS_PER_SCAN', '3'))
+# 0 أو قيمة سالبة تعني بدون سقف (مفتوح)
+MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '0'))
+AUTO_MAX_SIGNALS = int(os.getenv('AUTO_MAX_SIGNALS_PER_SCAN', '0'))
 
 bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
 sess = requests.Session()
@@ -459,7 +460,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             return _reject(counts, why, 'entry')
 
         if not manual:
-            if len(q('SELECT signal_id FROM positions')) >= MAX_POS:
+            if MAX_POS > 0 and len(q('SELECT signal_id FROM positions')) >= MAX_POS:
                 return _reject(counts, 'بلغ الحد الأقصى للصفقات المتابعة', 'position_limit')
             if q('SELECT signal_id FROM positions WHERE symbol=?', (b,), one=True):
                 return _reject(counts, 'هناك صفقة متابعة على العملة', 'duplicate')
@@ -570,7 +571,7 @@ def run_scan(chat=None):
             tg(f'بدأ فحص {len(syms)} عقد Futures (مرتبة بالأولوية والسيولة) — {STRATEGY_TITLE}', chat)
 
         for s in syms:
-            if not is_manual_scan and counts['TOTAL'] >= AUTO_MAX_SIGNALS:
+            if not is_manual_scan and AUTO_MAX_SIGNALS > 0 and counts['TOTAL'] >= AUTO_MAX_SIGNALS:
                 break
             analyze(s, chat, manual=False, counts=counts, btc=btc, notify_reject=False)
             stats['scanned_pairs'] += 1
