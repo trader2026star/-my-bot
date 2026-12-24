@@ -54,6 +54,31 @@ MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
 MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '0'))
 AUTO_MAX_SIGNALS = int(os.getenv('AUTO_MAX_SIGNALS_PER_SCAN', '0'))
 
+ENV_CONFIG = {
+    'MIN_SIGNAL_SCORE': BASE_MIN_SCORE,
+    'AUTO_MIN_SCORE': AUTO_MIN_SCORE,
+    'COUNTER_TREND_MIN_SCORE': COUNTER_TREND_MIN_SCORE,
+    'SWEEP_LOOKBACK_4H': SWEEP_LOOKBACK_4H,
+    'BOS_LOOKBACK_1H': BOS_LOOKBACK_1H,
+    'MIN_RVOL': MIN_RVOL,
+    'MAX_STOP_PCT': MAX_STOP_PCT,
+    'MIN_LIQUIDITY_USD': MIN_LIQUIDITY_USD,
+    'ENTRY_MIN_LIQUIDITY_USD': ENTRY_MIN_LIQUIDITY_USD,
+    'PREFERRED_LIQUIDITY_USD': PREFERRED_LIQUIDITY_USD,
+    'WATCHLIST_ALERTS': int(WATCHLIST_ALERTS),
+    'WATCH_COOLDOWN_SECONDS': WATCH_COOLDOWN_SECONDS,
+    'WATCH_PRICE_DELTA_PCT': WATCH_PRICE_DELTA_PCT,
+    'EXCLUDE_NON_CRYPTO': int(EXCLUDE_NON_CRYPTO),
+    'BYPASS_LIQUIDITY_FOR_PRIORITY': int(BYPASS_LIQUIDITY_FOR_PRIORITY),
+    'SCAN_INTERVAL_SECONDS': SCAN_INTERVAL,
+    'SIGNAL_COOLDOWN_SECONDS': COOLDOWN,
+    'MAX_AUTO_SCAN_SYMBOLS': MAX_AUTO,
+    'MAX_MANUAL_SCAN_SYMBOLS': MAX_MANUAL,
+    'MAX_TRACKED_POSITIONS': MAX_POS,
+    'AUTO_MAX_SIGNALS_PER_SCAN': AUTO_MAX_SIGNALS,
+    'DISABLE_SCHEDULER': int(DISABLE_SCHEDULER),
+}
+
 bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
 sess = requests.Session()
 
@@ -659,7 +684,13 @@ def handle(data):
 
 @app.route('/')
 def index():
-    return jsonify({'status': 'running', 'strategy': STRATEGY_NAME, 'min_score': AUTO_MIN_SCORE, 'stats': stats})
+    return jsonify({
+        'status': 'running',
+        'strategy': STRATEGY_NAME,
+        'min_score': AUTO_MIN_SCORE,
+        'config': ENV_CONFIG,
+        'stats': stats,
+    })
 
 
 @app.route('/health')
