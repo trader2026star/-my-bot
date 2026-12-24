@@ -45,6 +45,11 @@ WATCH_COOLDOWN_SECONDS = int(os.getenv('WATCH_COOLDOWN_SECONDS', '14400'))
 WATCH_PRICE_DELTA_PCT = float(os.getenv('WATCH_PRICE_DELTA_PCT', '1.5'))
 EXCLUDE_NON_CRYPTO = os.getenv('EXCLUDE_NON_CRYPTO', '1') == '1'
 BYPASS_LIQUIDITY_FOR_PRIORITY = os.getenv('BYPASS_LIQUIDITY_FOR_PRIORITY', '0') == '1'
+PRIORITY_ONLY_MODE = os.getenv('PRIORITY_ONLY_MODE', '0') == '1'
+SCAN_ALL_USDT_MARKETS = os.getenv('SCAN_ALL_USDT_MARKETS', '1') == '1'
+
+TP_ALERTS = os.getenv('TP_ALERTS', '1') == '1'
+MILESTONE_REPORT_EVERY = int(os.getenv('MILESTONE_REPORT_EVERY', '10'))
 
 SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '900'))
 COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
@@ -70,6 +75,10 @@ ENV_CONFIG = {
     'WATCH_PRICE_DELTA_PCT': WATCH_PRICE_DELTA_PCT,
     'EXCLUDE_NON_CRYPTO': int(EXCLUDE_NON_CRYPTO),
     'BYPASS_LIQUIDITY_FOR_PRIORITY': int(BYPASS_LIQUIDITY_FOR_PRIORITY),
+    'PRIORITY_ONLY_MODE': int(PRIORITY_ONLY_MODE),
+    'SCAN_ALL_USDT_MARKETS': int(SCAN_ALL_USDT_MARKETS),
+    'TP_ALERTS': int(TP_ALERTS),
+    'MILESTONE_REPORT_EVERY': MILESTONE_REPORT_EVERY,
     'SCAN_INTERVAL_SECONDS': SCAN_INTERVAL,
     'SIGNAL_COOLDOWN_SECONDS': COOLDOWN,
     'MAX_AUTO_SCAN_SYMBOLS': MAX_AUTO,
@@ -162,6 +171,9 @@ def init_db():
     )
     q(
         'CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY AUTOINCREMENT,symbol TEXT,direction TEXT,outcome TEXT,pnl REAL,ts REAL)'
+    )
+    q(
+        'CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT)'
     )
 
 
@@ -299,8 +311,14 @@ def markets_ranked():
             if m.get('swap') and m.get('active', True) and m.get('quote') == 'USDT' and m.get('settle') == 'USDT':
                 if is_non_crypto_contract(s):
                     continue
+                if PRIORITY_ONLY_MODE and base_symbol(s) not in PRIORITY:
+                    continue
                 out.append(s)
-        out.sort(key=lambda s: (0 if base_symbol(s) in PRIORITY else 1, -(tickers.get(base_symbol(s), 0.0))))
+
+        if PRIORITY_ONLY_MODE:
+            out.sort(key=lambda s: (0 if base_symbol(s) in PRIORITY else 1, -(tickers.get(base_symbol(s), 0.0))))
+        else:
+            out.sort(key=lambda s: -(tickers.get(base_symbol(s), 0.0)))
         return out
     except Exception:
         return [f'{x}/USDT:USDT' for x in PRIORITY]
@@ -333,6 +351,60 @@ def _fmt_price(val):
         return '-'
     prec = 10 if x < 0.0001 else 8 if x < 0.01 else 6 if x < 1 else 4 if x < 100 else 2
     return f'{x:.{prec}f}'
+
+
+def build_batch_report(n=10):
+    rows = q('SELECT id,symbol,direction,outcome,pnl,ts FROM history ORDER BY id DESC LIMIT ?', (n,))
+    rows = list(reversed(rows))
+    if not rows:
+        return 'لا توجد صفقات مغلقة بعد للتحليل.'
+    wins = [r for r in rows if r['outcome'] == 'WIN']
+    losses = [r for r in rows if r['outcome'] != 'WIN']
+    total_pnl = sum(float(r['pnl'] or 0) for r in rows)
+    avg_win = (sum(float(r['pnl'] or 0) for r in wins) / len(wins)) if wins else 0.0
+    avg_loss = (sum(float(r['pnl'] or 0) for r in losses) / len(losses)) if losses else 0.0
+    win_rate = (len(wins) / len(rows) * 100.0) if rows else 0.0
+
+    best = max(rows, key=lambda r: float(r['pnl'] or 0))
+    worst = min(rows, key=lambda r: float(r['pnl'] or 0))
+
+    long_rows = [r for r in rows if r['direction'] == 'LONG']
+    short_rows = [r for r in rows if r['direction'] == 'SHORT']
+    long_wins = sum(1 for r in long_rows if r['outcome'] == 'WIN')
+    short_wins = sum(1 for r in short_rows if r['outcome'] == 'WIN')
+
+    lines = [
+        f'📊 <b>تحليل شامل لآخر {len(rows)} صفقات مغلقة</b>',
+        '━━━━━━━━━━━━━━━━━━',
+        f'✅ الناجحة: <code>{len(wins)}</code> | ❌ الخاسرة: <code>{len(losses)}</code> | 🎯 النسبة: <code>{win_rate:.1f}%</code>',
+        f'📈 صافي PnL: <code>{total_pnl:+.2f}%</code>',
+        f'💚 متوسط الربح: <code>{avg_win:+.2f}%</code> | ❤️ متوسط الخسارة: <code>{avg_loss:+.2f}%</code>',
+        f'🏆 الأفضل: <code>{best["symbol"]} {best["direction"]} ({float(best["pnl"] or 0):+.2f}%)</code>',
+        f'⚠️ الأسوأ: <code>{worst["symbol"]} {worst["direction"]} ({float(worst["pnl"] or 0):+.2f}%)</code>',
+        f'🧭 LONG: <code>{long_wins}/{len(long_rows)}</code> | SHORT: <code>{short_wins}/{len(short_rows)}</code>',
+        '— تفاصيل الصفقات —',
+    ]
+    for r in rows:
+        icon = '✅' if r['outcome'] == 'WIN' else '❌'
+        lines.append(f'{icon} <code>#{r["id"]} {r["symbol"]} {r["direction"]} {float(r["pnl"] or 0):+.2f}%</code>')
+    return '\n'.join(lines)
+
+
+def maybe_send_milestone_report():
+    if MILESTONE_REPORT_EVERY <= 0:
+        return
+    total_row = q('SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id FROM history', one=True)
+    cnt = int(total_row['cnt'] or 0)
+    max_id = int(total_row['max_id'] or 0)
+    if cnt < MILESTONE_REPORT_EVERY or cnt % MILESTONE_REPORT_EVERY != 0:
+        return
+    last_row = q("SELECT v FROM meta WHERE k='last_milestone_id'", one=True)
+    last_id = int(last_row['v']) if last_row and str(last_row['v']).isdigit() else 0
+    if max_id <= last_id:
+        return
+    report = build_batch_report(MILESTONE_REPORT_EVERY)
+    if tg(report):
+        q("INSERT OR REPLACE INTO meta(k,v) VALUES('last_milestone_id',?)", (str(max_id),))
 
 
 def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=False):
@@ -522,6 +594,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
 
 
 def monitor():
+    closed_any = False
     for p in q('SELECT * FROM positions'):
         try:
             px = ticker(p['symbol'], True)['price']
@@ -532,12 +605,12 @@ def monitor():
             action = None
             newsl = sl
             pnl = 0.0
-            if not px:
+            if not px or not entry:
                 continue
             if side == 'LONG':
+                pnl = (px - entry) / entry * 100
                 if px <= sl:
                     action = 'STOP'
-                    pnl = (px - entry) / entry * 100
                 elif px >= p['tp3']:
                     action = 'TP3'
                     pnl = (p['tp3'] - entry) / entry * 100
@@ -548,9 +621,9 @@ def monitor():
                     action = 'TP1'
                     newsl = max(sl, entry)
             else:
+                pnl = (entry - px) / entry * 100
                 if px >= sl:
                     action = 'STOP'
-                    pnl = (entry - px) / entry * 100
                 elif px <= p['tp3']:
                     action = 'TP3'
                     pnl = (entry - p['tp3']) / entry * 100
@@ -562,15 +635,24 @@ def monitor():
                     newsl = min(sl, entry)
             if not action:
                 continue
-            tg(f'🛡️ {p["symbol"]} {side}: {action} | السعر {px:.8g} | الوقف {newsl:.8g}')
+            if TP_ALERTS or action == 'STOP':
+                badge = '🏆' if action == 'TP3' else '🥇' if action == 'TP1' else '🥈' if action == 'TP2' else '🛑'
+                tg(
+                    f'{badge} <b>{p["symbol"]}/USDT — {side} ({action})</b>\n'
+                    f'💰 السعر: <code>{_fmt_price(px)}</code> | PnL: <code>{pnl:+.2f}%</code>\n'
+                    f'🛡️ الوقف الجديد: <code>{_fmt_price(newsl)}</code>'
+                )
             if action in ('STOP', 'TP3'):
                 result = 'WIN' if action == 'TP3' or a in ('TP1', 'TP2') else 'LOSS'
                 q('INSERT INTO history(symbol,direction,outcome,pnl,ts) VALUES(?,?,?,?,?)', (p['symbol'], side, result, pnl, time.time()))
                 q('DELETE FROM positions WHERE signal_id=?', (p['signal_id'],))
+                closed_any = True
             else:
                 q('UPDATE positions SET sl=?,stage=? WHERE signal_id=?', (newsl, action, p['signal_id']))
         except Exception:
             log.exception('Monitor position')
+    if closed_any:
+        maybe_send_milestone_report()
 
 
 def run_scan(chat=None):
@@ -582,7 +664,9 @@ def run_scan(chat=None):
         monitor()
         btc = btc_context()
         syms = markets_ranked()
-        syms = syms[: MAX_MANUAL if chat else MAX_AUTO]
+        cap = MAX_MANUAL if chat else MAX_AUTO
+        if not SCAN_ALL_USDT_MARKETS or cap > 0:
+            syms = syms[: (cap if cap > 0 else 140)]
 
         counts = {
             'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'seen': 0, 'ticker_ok': 0,
@@ -593,7 +677,7 @@ def run_scan(chat=None):
         }
         is_manual_scan = chat is not None
         if is_manual_scan:
-            tg(f'بدأ فحص {len(syms)} عقد Futures (مرتبة بالأولوية والسيولة) — {STRATEGY_TITLE}', chat)
+            tg(f'بدأ فحص {len(syms)} عقد USDT Futures (مرتبة بالسيولة) — {STRATEGY_TITLE}', chat)
 
         for s in syms:
             if not is_manual_scan and AUTO_MAX_SIGNALS > 0 and counts['TOTAL'] >= AUTO_MAX_SIGNALS:
@@ -647,6 +731,7 @@ HELP = (
     '/scan فحص السوق\n'
     '/positions الصفقات المتابعة\n'
     '/stats سجل النتائج\n'
+    '/batch تحليل آخر 10 صفقات\n'
     '/health حالة البوت'
 )
 
@@ -675,6 +760,8 @@ def handle(data):
         hs = q('SELECT outcome,pnl FROM history ORDER BY id DESC LIMIT 100')
         wins = sum(x['outcome'] == 'WIN' for x in hs)
         tg(f'آخر {len(hs)} صفقة | نجاح {wins} | خسارة {len(hs)-wins} | صافي {sum(x["pnl"] for x in hs):.2f}%', chat)
+    elif cmd == '/batch':
+        tg(build_batch_report(max(1, MILESTONE_REPORT_EVERY)), chat)
     elif cmd == '/clearpos':
         q('DELETE FROM positions')
         tg('تم مسح الصفقات المتابعة.', chat)
