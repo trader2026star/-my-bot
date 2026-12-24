@@ -48,6 +48,15 @@ BYPASS_LIQUIDITY_FOR_PRIORITY = os.getenv('BYPASS_LIQUIDITY_FOR_PRIORITY', '0') 
 PRIORITY_ONLY_MODE = os.getenv('PRIORITY_ONLY_MODE', '0') == '1'
 SCAN_ALL_USDT_MARKETS = os.getenv('SCAN_ALL_USDT_MARKETS', '1') == '1'
 
+# فلتر ماسح ما قبل البامب (Pre-Pump Scanner)
+PRE_PUMP_SCANNER = os.getenv('PRE_PUMP_SCANNER', '1') == '1'
+PRE_PUMP_ALERTS = os.getenv('PRE_PUMP_ALERTS', '1') == '1'
+PUMP_VOL_MULT = float(os.getenv('PUMP_VOL_MULT', '2.5'))
+PUMP_SQUEEZE_MAX_PCT = float(os.getenv('PUMP_SQUEEZE_MAX_PCT', '3.2'))
+PUMP_MAX_EXT_PCT = float(os.getenv('PUMP_MAX_EXT_PCT', '12.0'))
+PUMP_COOLDOWN_SECONDS = int(os.getenv('PUMP_COOLDOWN_SECONDS', '7200'))
+PUMP_REQUIRE_FULL_SIGNAL = os.getenv('PUMP_REQUIRE_FULL_SIGNAL', '0') == '1'
+
 TP_ALERTS = os.getenv('TP_ALERTS', '1') == '1'
 MILESTONE_REPORT_EVERY = int(os.getenv('MILESTONE_REPORT_EVERY', '10'))
 
@@ -77,6 +86,13 @@ ENV_CONFIG = {
     'BYPASS_LIQUIDITY_FOR_PRIORITY': int(BYPASS_LIQUIDITY_FOR_PRIORITY),
     'PRIORITY_ONLY_MODE': int(PRIORITY_ONLY_MODE),
     'SCAN_ALL_USDT_MARKETS': int(SCAN_ALL_USDT_MARKETS),
+    'PRE_PUMP_SCANNER': int(PRE_PUMP_SCANNER),
+    'PRE_PUMP_ALERTS': int(PRE_PUMP_ALERTS),
+    'PUMP_VOL_MULT': PUMP_VOL_MULT,
+    'PUMP_SQUEEZE_MAX_PCT': PUMP_SQUEEZE_MAX_PCT,
+    'PUMP_MAX_EXT_PCT': PUMP_MAX_EXT_PCT,
+    'PUMP_COOLDOWN_SECONDS': PUMP_COOLDOWN_SECONDS,
+    'PUMP_REQUIRE_FULL_SIGNAL': int(PUMP_REQUIRE_FULL_SIGNAL),
     'TP_ALERTS': int(TP_ALERTS),
     'MILESTONE_REPORT_EVERY': MILESTONE_REPORT_EVERY,
     'SCAN_INTERVAL_SECONDS': SCAN_INTERVAL,
@@ -114,8 +130,9 @@ cache = {}
 ticker_cache = {}
 sent_cache = {}
 watch_cache = {}
+pump_cache = {}
 
-stats = {'scanned_pairs': 0, 'signals_sent': 0, 'errors': 0}
+stats = {'scanned_pairs': 0, 'signals_sent': 0, 'pre_pump_hits': 0, 'errors': 0}
 
 PRIORITY = [
     'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'SUI', 'LINK', 'AAVE', 'DOGE', 'PEPE', 'AVAX',
@@ -333,6 +350,61 @@ def btc_context():
     return bias != 'SHORT', [float(x) for x in d.close.tolist()]
 
 
+def detect_pre_pump(m15, h1):
+    """يكتشف تجمّع/ضغط سعري مع انفجار حجم مبكر قبل امتداد البامب."""
+    if not PRE_PUMP_SCANNER or not m15 or len(m15) < 28:
+        return None
+    closed = m15[:-1]
+    last = closed[-1]
+    prev_20 = closed[-21:-1]
+    vols = [float(b[5] or 0) for b in prev_20 if float(b[5] or 0) > 0]
+    if not vols:
+        return None
+    avg_vol = sum(vols) / len(vols)
+    last_vol = float(last[5] or 0)
+    vol_mult = (last_vol / avg_vol) if avg_vol > 0 else 0.0
+
+    last_open = float(last[1] or 0)
+    last_high = float(last[2] or 0)
+    last_low = float(last[3] or 0)
+    last_close = float(last[4] or 0)
+    if last_open <= 0 or last_close <= last_open:
+        return None
+
+    # ضغط نطاق التجميع قبل الانفجار (آخر 8 شمعات مغلقة باستثناء الأخيرة)
+    sq_slice = closed[-9:-1]
+    sq_high = max(float(b[2] or 0) for b in sq_slice)
+    sq_low = min(float(b[3] or 0) for b in sq_slice)
+    squeeze_pct = ((sq_high - sq_low) / sq_low * 100.0) if sq_low > 0 else 999.0
+
+    # حساب امتداد الحركة خلال آخر 6 ساعات (24 شمعة 15m) لتجنب مطاردة بامب منتهٍ
+    base_24 = float(closed[-24][4] or last_open)
+    ext_pct = ((last_close - base_24) / base_24 * 100.0) if base_24 > 0 else 0.0
+
+    # إغلاق قوي قرب القمة
+    rng = max(last_high - last_low, 1e-12)
+    close_pos = (last_close - last_low) / rng
+
+    breakout_sq = last_close > sq_high
+    if vol_mult >= PUMP_VOL_MULT and squeeze_pct <= PUMP_SQUEEZE_MAX_PCT and ext_pct <= PUMP_MAX_EXT_PCT and close_pos >= 0.72:
+        h1_ext = 0.0
+        if h1 and len(h1) >= 8:
+            h1_base = float(h1[-7][4] or 0)
+            h1_last = float(h1[-2][4] or 0)
+            if h1_base > 0:
+                h1_ext = (h1_last - h1_base) / h1_base * 100.0
+        return {
+            'vol_mult': vol_mult,
+            'squeeze_pct': squeeze_pct,
+            'ext_pct': ext_pct,
+            'h1_ext': h1_ext,
+            'breakout_sq': breakout_sq,
+            'price': last_close,
+            'sl': last_low * 0.995,
+        }
+    return None
+
+
 def _reject(counts, reason, stage=None):
     if counts is not None:
         counts['rejected'] = counts.get('rejected', 0) + 1
@@ -453,6 +525,24 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             counts['mtf_ready'] = counts.get('mtf_ready', 0) + 1
             counts.setdefault('mtf_syms', []).append(b)
 
+        pump_hit = detect_pre_pump(m15, h1)
+        if pump_hit:
+            stats['pre_pump_hits'] += 1
+            if counts is not None:
+                counts['pre_pump_hits'] = counts.get('pre_pump_hits', 0) + 1
+            pkey = f'P:{b}'
+            now_p = time.time()
+            if PRE_PUMP_ALERTS and (manual or now_p - pump_cache.get(pkey, 0) >= PUMP_COOLDOWN_SECONDS):
+                pump_cache[pkey] = now_p
+                brk_txt = 'اختراق تجميع ✅' if pump_hit['breakout_sq'] else 'ضغط قبل الاختراق'
+                tg(
+                    f'🚀 <b>PRE-PUMP RADAR — {b}/USDT</b>\n'
+                    f'💧 سيولة: <code>{vol/1e6:.2f}M</code> | {brk_txt}\n'
+                    f'📊 حجم 15M: <code>{pump_hit["vol_mult"]:.2f}x</code> | ضغط: <code>{pump_hit["squeeze_pct"]:.2f}%</code>\n'
+                    f'📈 امتداد 6H: <code>{pump_hit["ext_pct"]:+.2f}%</code> | وقف مقترح: <code>{_fmt_price(pump_hit["sl"])}</code>',
+                    chat,
+                )
+
         ob = orderbook(b)
         bullish, closes = btc if btc is not None else btc_context()
         eval_engine = (
@@ -501,6 +591,8 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             return False
 
         if watchlist_only:
+            if PUMP_REQUIRE_FULL_SIGNAL and not pump_hit:
+                return False
             entry_val = float(sig.get('entry_price') or t['price'] or closed_px or 0)
             sl_val = sig.get('stop_loss')
             tps = list(sig.get('take_profits') or [])
@@ -525,6 +617,9 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
                 chat,
             )
             return False
+
+        if PUMP_REQUIRE_FULL_SIGNAL and not pump_hit:
+            return _reject(counts, 'بانتظار تأكيد ماسح ما قبل البامب', 'pre_pump')
 
         if counts is not None:
             counts['strategy_signal'] = counts.get('strategy_signal', 0) + 1
@@ -567,13 +662,14 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
         if not manual and now - sent_cache.get(key, 0) < COOLDOWN:
             return _reject(counts, 'فترة تهدئة الإشارة', 'cooldown')
 
+        pump_tag = f'\n🚀 Pre-Pump: <code>{pump_hit["vol_mult"]:.2f}x</code> vol / <code>{pump_hit["squeeze_pct"]:.2f}%</code> sq' if pump_hit else ''
         msg = (
             f'⚡ <b>{STRATEGY_TITLE} — {direction}</b>\n━━━━━━━━━━━━━━━━━━\n'
             f'💎 <b>{b}/USDT</b> | السعر: <code>{_fmt_price(live)}</code>\n⭐ التقييم: <code>{score}/100</code>\n'
             f'🧭 <code>{details.get("regime","MTF")}</code>\n📍 الدخول: <code>{_fmt_price(sig["entry_low"])} - {_fmt_price(sig["entry_high"])}</code>\n'
             f'🛑 الوقف: <code>{_fmt_price(sl)}</code> ({risk:.2f}%)\n'
             f'🥇 TP1: <code>{_fmt_price(tp[0])}</code>\n🥈 TP2: <code>{_fmt_price(tp[1])}</code>\n🏆 TP3: <code>{_fmt_price(tp[2])}</code>\n'
-            f'⚖️ R:R: <code>{sig.get("rr_ratio")}</code>\n🧠 {sig.get("reason","")}'
+            f'⚖️ R:R: <code>{sig.get("rr_ratio")}</code>{pump_tag}\n🧠 {sig.get("reason","")}'
         )
         if tg(msg, chat):
             stats['signals_sent'] += 1
@@ -671,8 +767,8 @@ def run_scan(chat=None):
         counts = {
             'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'seen': 0, 'ticker_ok': 0,
             'liquidity_pass': 0, 'mtf_ready': 0, 'retest_15m_pass': 0,
-            'rvol_4h_pass': 0, 'strategy_signal': 0, 'rejected': 0,
-            'reasons': {}, 'stages': {}, 'near_misses': [],
+            'rvol_4h_pass': 0, 'strategy_signal': 0, 'pre_pump_hits': 0,
+            'rejected': 0, 'reasons': {}, 'stages': {}, 'near_misses': [],
             'liq_syms': [], 'mtf_syms': [],
         }
         is_manual_scan = chat is not None
@@ -705,6 +801,7 @@ def run_scan(chat=None):
                 f'عينة MTF: {mtf_text}\n'
                 f'اجتازت إعادة اختبار 15M: {counts["retest_15m_pass"]}\n'
                 f'اجتازت RVOL على 4H: {counts["rvol_4h_pass"]}\n'
+                f'رصدات ما قبل البامب: {counts["pre_pump_hits"]}\n'
                 f'تكوّنت إشارة قبل فلاتر الإرسال: {counts["strategy_signal"]}\n'
                 f'الإشارات المرسلة: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})\n'
                 f'أكثر أسباب الرفض:\n{reason_text}{near_text}',
