@@ -41,6 +41,8 @@ ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000')
 PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '20000000'))
 
 WATCHLIST_ALERTS = os.getenv('WATCHLIST_ALERTS', '1') == '1'
+WATCH_COOLDOWN_SECONDS = int(os.getenv('WATCH_COOLDOWN_SECONDS', '14400'))
+WATCH_PRICE_DELTA_PCT = float(os.getenv('WATCH_PRICE_DELTA_PCT', '1.5'))
 EXCLUDE_NON_CRYPTO = os.getenv('EXCLUDE_NON_CRYPTO', '1') == '1'
 BYPASS_LIQUIDITY_FOR_PRIORITY = os.getenv('BYPASS_LIQUIDITY_FOR_PRIORITY', '0') == '1'
 
@@ -298,6 +300,15 @@ def _reject(counts, reason, stage=None):
     return False
 
 
+def _fmt_price(val):
+    try:
+        x = float(val)
+    except Exception:
+        return '-'
+    prec = 10 if x < 0.0001 else 8 if x < 0.01 else 6 if x < 1 else 4 if x < 100 else 2
+    return f'{x:.{prec}f}'
+
+
 def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=False):
     try:
         b = base_symbol(sym)
@@ -392,16 +403,29 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             return False
 
         if watchlist_only:
+            entry_val = float(sig.get('entry_price') or t['price'] or closed_px or 0)
+            sl_val = sig.get('stop_loss')
+            tps = list(sig.get('take_profits') or [])
             wkey = f'W:{b}:{direction}'
             now = time.time()
-            if now - watch_cache.get(wkey, 0) >= COOLDOWN:
-                watch_cache[wkey] = now
-                tg(
-                    f'👀 <b>WATCHLIST (5M-10M) — {direction}</b>\n'
-                    f'💎 <b>{b}/USDT</b> | سيولة: <code>{vol/1e6:.2f}M</code> | تقييم: <code>{sig.get("score")}/100</code>\n'
-                    f'📍 الدخول: <code>{sig.get("entry_price")}</code> | R:R: <code>{sig.get("rr_ratio")}</code>',
-                    chat,
-                )
+            prev = watch_cache.get(wkey)
+            if not manual and prev:
+                prev_ts, prev_entry = prev
+                delta_pct = abs(entry_val - prev_entry) / prev_entry * 100 if prev_entry > 0 else 999.0
+                if (now - prev_ts < WATCH_COOLDOWN_SECONDS) and (delta_pct < WATCH_PRICE_DELTA_PCT):
+                    return False
+            watch_cache[wkey] = (now, entry_val)
+            tp1_txt = _fmt_price(tps[0]) if len(tps) > 0 else '-'
+            tp2_txt = _fmt_price(tps[1]) if len(tps) > 1 else '-'
+            tp3_txt = _fmt_price(tps[2]) if len(tps) > 2 else '-'
+            tg(
+                f'👀 <b>WATCHLIST (5M-10M) — {direction}</b>\n'
+                f'💎 <b>{b}/USDT</b> | سيولة: <code>{vol/1e6:.2f}M</code> | تقييم: <code>{sig.get("score")}/100</code>\n'
+                f'📍 الدخول: <code>{_fmt_price(entry_val)}</code> | 🛑 الوقف: <code>{_fmt_price(sl_val)}</code>\n'
+                f'🥇 TP1: <code>{tp1_txt}</code> | 🥈 TP2: <code>{tp2_txt}</code> | 🏆 TP3: <code>{tp3_txt}</code>\n'
+                f'⚖️ R:R: <code>{sig.get("rr_ratio")}</code>',
+                chat,
+            )
             return False
 
         if counts is not None:
@@ -445,14 +469,12 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
         if not manual and now - sent_cache.get(key, 0) < COOLDOWN:
             return _reject(counts, 'فترة تهدئة الإشارة', 'cooldown')
 
-        d_prec = 10 if live < 0.0001 else 8 if live < 0.01 else 6 if live < 1 else 4 if live < 100 else 2
-        fmt = lambda x: f'{float(x):.{d_prec}f}'
         msg = (
             f'⚡ <b>{STRATEGY_TITLE} — {direction}</b>\n━━━━━━━━━━━━━━━━━━\n'
-            f'💎 <b>{b}/USDT</b> | السعر: <code>{fmt(live)}</code>\n⭐ التقييم: <code>{score}/100</code>\n'
-            f'🧭 <code>{details.get("regime","MTF")}</code>\n📍 الدخول: <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
-            f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
-            f'🥇 TP1: <code>{fmt(tp[0])}</code>\n🥈 TP2: <code>{fmt(tp[1])}</code>\n🏆 TP3: <code>{fmt(tp[2])}</code>\n'
+            f'💎 <b>{b}/USDT</b> | السعر: <code>{_fmt_price(live)}</code>\n⭐ التقييم: <code>{score}/100</code>\n'
+            f'🧭 <code>{details.get("regime","MTF")}</code>\n📍 الدخول: <code>{_fmt_price(sig["entry_low"])} - {_fmt_price(sig["entry_high"])}</code>\n'
+            f'🛑 الوقف: <code>{_fmt_price(sl)}</code> ({risk:.2f}%)\n'
+            f'🥇 TP1: <code>{_fmt_price(tp[0])}</code>\n🥈 TP2: <code>{_fmt_price(tp[1])}</code>\n🏆 TP3: <code>{_fmt_price(tp[2])}</code>\n'
             f'⚖️ R:R: <code>{sig.get("rr_ratio")}</code>\n🧠 {sig.get("reason","")}'
         )
         if tg(msg, chat):
