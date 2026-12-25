@@ -56,8 +56,9 @@ BYPASS_LIQUIDITY_FOR_PRIORITY = os.getenv('BYPASS_LIQUIDITY_FOR_PRIORITY', '0') 
 PRIORITY_ONLY_MODE = os.getenv('PRIORITY_ONLY_MODE', '0') == '1'
 SCAN_ALL_USDT_MARKETS = os.getenv('SCAN_ALL_USDT_MARKETS', '1') == '1'
 
+# ماسح ما قبل البامب يُستخدم كإشارة داعمة داخل التحليل فقط (بدون رسائل مستقلة)
 PRE_PUMP_SCANNER = os.getenv('PRE_PUMP_SCANNER', '1') == '1'
-PRE_PUMP_ALERTS = os.getenv('PRE_PUMP_ALERTS', '1') == '1'
+PRE_PUMP_ALERTS = os.getenv('PRE_PUMP_ALERTS', '0') == '1'
 PUMP_VOL_MULT = float(os.getenv('PUMP_VOL_MULT', '2.5'))
 PUMP_SQUEEZE_MAX_PCT = float(os.getenv('PUMP_SQUEEZE_MAX_PCT', '3.2'))
 PUMP_MAX_EXT_PCT = float(os.getenv('PUMP_MAX_EXT_PCT', '12.0'))
@@ -88,6 +89,7 @@ ENV_CONFIG = {
     'WATCHLIST_ALERTS': int(WATCHLIST_ALERTS),
     'SCAN_ALL_USDT_MARKETS': int(SCAN_ALL_USDT_MARKETS),
     'PRE_PUMP_SCANNER': int(PRE_PUMP_SCANNER),
+    'PRE_PUMP_ALERTS': int(PRE_PUMP_ALERTS),
     'TP_ALERTS': int(TP_ALERTS),
     'DISABLE_SCHEDULER': int(DISABLE_SCHEDULER),
 }
@@ -394,13 +396,13 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             counts['seen'] = counts.get('seen', 0) + 1
         if vol is None or vol <= 0:
             if notify_reject:
-                tg(f'{b}: حجم تداول 24h غير متاح.', chat)
+                tg(f'<b>{b}/USDT</b>\nحجم تداول 24h غير متاح.', chat)
             return _reject(counts, 'حجم التداول غير متاح', 'ticker')
         if counts is not None:
             counts['ticker_ok'] = counts.get('ticker_ok', 0) + 1
         if vol < MIN_LIQUIDITY_USD and not bypass_liq:
             if notify_reject:
-                tg(f'{b}: سيولة {vol/1e6:.2f}M أقل من الحد الأدنى.', chat)
+                tg(f'<b>{b}/USDT</b>\nسيولة {vol/1e6:.2f}M أقل من الحد الأدنى.', chat)
             return _reject(counts, f'سيولة أقل من {MIN_LIQUIDITY_USD/1e6:.1f}M', 'liquidity')
 
         watchlist_only = (vol < ENTRY_MIN_LIQUIDITY_USD) and not bypass_liq
@@ -415,7 +417,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
         d1, h4, h1, m15 = candles(b, '1d', 120), candles(b, '4h', 180), candles(b, '1h', 180), candles(b, '15m', 120)
         if not all((d1, h4, h1, m15)):
             if notify_reject:
-                tg(f'{b}: بيانات MTF غير مكتملة.', chat)
+                tg(f'<b>{b}/USDT</b>\nبيانات MTF غير مكتملة.', chat)
             return _reject(counts, 'بيانات فريمات MTF غير مكتملة', 'ohlcv')
         if counts is not None and not watchlist_only:
             counts['mtf_ready'] = counts.get('mtf_ready', 0) + 1
@@ -423,16 +425,11 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
 
         pump_hit = detect_pre_pump(m15, h1)
         if pump_hit:
-            now_p = time.time()
             with lock:
                 stats['pre_pump_hits'] += 1
-                last_p = pump_cache.get(f'P:{b}', 0)
+                pump_cache[f'P:{b}'] = time.time()
             if counts is not None:
                 counts['pre_pump_hits'] = counts.get('pre_pump_hits', 0) + 1
-            if PRE_PUMP_ALERTS and (manual or now_p - last_p >= PUMP_COOLDOWN_SECONDS):
-                with lock:
-                    pump_cache[f'P:{b}'] = now_p
-                tg(f'🚀 <b>PRE-PUMP — {b}/USDT</b> | حجم <code>{pump_hit["vol_mult"]:.2f}x</code> | ضغط <code>{pump_hit["squeeze_pct"]:.2f}%</code>', chat)
 
         ob = orderbook(b)
         bullish, closes = btc if btc is not None else btc_context()
@@ -459,7 +456,8 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
         if not sig or direction not in ('LONG', 'SHORT'):
             why = (sig or {}).get('reason', 'لم تتكون إشارة')
             if notify_reject:
-                tg(f'{b}: WAIT — {why}', chat)
+                pump_note = f'\n🚀 Pre-Pump رُصد: حجم {pump_hit["vol_mult"]:.2f}x | ضغط {pump_hit["squeeze_pct"]:.2f}%' if pump_hit else ''
+                tg(f'<b>{b}/USDT</b> — WAIT\n{why}{pump_note}', chat)
             return _reject(counts, why, 'strategy') if not watchlist_only else False
 
         if watchlist_only:
@@ -489,6 +487,8 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
 
         details = sig.get('details') or {}
         score = int(sig.get('score') or 0)
+        if pump_hit and direction == 'LONG':
+            score = min(100, score + 5)
         if score < (BASE_MIN_SCORE if manual else AUTO_MIN_SCORE):
             return _reject(counts, f'الدرجة {score} أقل من المطلوب', 'score')
 
@@ -518,6 +518,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
                 return _reject(counts, 'فترة تهدئة الإشارة', 'cooldown')
 
         rm = engine.calculate_risk_management(entry, sl)
+        pump_tag = f'\n🚀 Pre-Pump: <code>{pump_hit["vol_mult"]:.2f}x</code> vol / <code>{pump_hit["squeeze_pct"]:.2f}%</code> sq (+5)' if (pump_hit and direction == 'LONG') else ''
         msg = (
             f'⚡ <b>{STRATEGY_TITLE} — {direction}</b>\n━━━━━━━━━━━━━━━━━━\n'
             f'💎 <b>{b}/USDT</b> | السعر: <code>{_fmt_price(live)}</code> | ⭐ <code>{score}/100</code>\n'
@@ -525,7 +526,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             f'📍 الدخول: <code>{_fmt_price(sig["entry_low"])} - {_fmt_price(sig["entry_high"])}</code>\n'
             f'🛑 الوقف: <code>{_fmt_price(sl)}</code> ({risk:.2f}%) | مخاطرة: <code>${rm.get("risk_amount_usd", 0)}</code>\n'
             f'🥇 TP1: <code>{_fmt_price(tp[0])}</code> | 🥈 TP2: <code>{_fmt_price(tp[1])}</code> | 🏆 TP3: <code>{_fmt_price(tp[2])}</code>\n'
-            f'⚖️ R:R: <code>{sig.get("rr_ratio")}</code>\n🧠 {sig.get("reason","")}'
+            f'⚖️ R:R: <code>{sig.get("rr_ratio")}</code>{pump_tag}\n🧠 {sig.get("reason","")}'
         )
         if tg(msg, chat):
             now = time.time()
