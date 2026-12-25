@@ -177,7 +177,7 @@ class StrategyEngine:
         daily_bias = 'LONG' if dc.iloc[-1] > de50 else 'SHORT'
         counter_trend = daily_bias != side
         if counter_trend and not self.allow_counter_trend:
-            return None, f'اتجاه 1D يعاكس {side} والانعكاس غير مفعّل'
+            return None, f'اتجاه 1D يعاكس {side} والانعكاس غير مفعّل', 0
 
         h4_c = h4.close.astype(float)
         h4_h = h4.high.astype(float)
@@ -195,19 +195,23 @@ class StrategyEngine:
         mc = m15.close.astype(float)
         ema20_15 = float(self._ema(mc, 20).iloc[-1])
 
-        # 1) منطقة HTF (دعم/تجميع لـ LONG، مقاومة/توزيع لـ SHORT)
+        # 1) منطقة HTF موسّعة (دعم/تجميع لـ LONG، مقاومة/توزيع لـ SHORT)
         if side == 'LONG':
             d_zone = float(d.low.iloc[-30:-1].min())
-            near_htf = (float(h4_l.iloc[-self.sweep_lookback_4h:].min()) <= d_zone * 1.03) or (
-                float(h4_c.iloc[-1]) >= ema50_4h * 0.995 and float(h4_c.iloc[-1]) >= vwap_4h * 0.995
+            near_htf = (
+                float(h4_l.iloc[-self.sweep_lookback_4h:].min()) <= d_zone * 1.05
+                or float(h4_c.iloc[-1]) >= ema50_4h * 0.99
+                or float(h4_c.iloc[-1]) >= vwap_4h * 0.99
             )
         else:
             d_zone = float(d.high.iloc[-30:-1].max())
-            near_htf = (float(h4_h.iloc[-self.sweep_lookback_4h:].max()) >= d_zone * 0.97) or (
-                float(h4_c.iloc[-1]) <= ema50_4h * 1.005 and float(h4_c.iloc[-1]) <= vwap_4h * 1.005
+            near_htf = (
+                float(h4_h.iloc[-self.sweep_lookback_4h:].max()) >= d_zone * 0.95
+                or float(h4_c.iloc[-1]) <= ema50_4h * 1.01
+                or float(h4_c.iloc[-1]) <= vwap_4h * 1.01
             )
         if not near_htf:
-            return None, f'لا توجد منطقة HTF واضحة لـ {side}'
+            return None, f'لا توجد منطقة HTF واضحة لـ {side}', 0
         score += 20
         reasons.append(f'HTF zone ({side})')
 
@@ -234,7 +238,7 @@ class StrategyEngine:
             bos_1h = float(hc.iloc[-1]) < ref_1h
 
         if swept_idx is None and not bos_1h:
-            return None, f'انتظار سحب سيولة 4H أو BOS 1H لـ {side}'
+            return None, f'انتظار سحب سيولة 4H أو BOS 1H لـ {side}', score
         score += 20
         reasons.append('4H sweep' if swept_idx is not None else '1H BOS')
 
@@ -248,7 +252,7 @@ class StrategyEngine:
             retest_ok = (float(mh.iloc[-5:].max()) >= ema20_15 * 0.995) and (float(mc.iloc[-1]) <= ema20_15 * 1.004)
 
         if not (rev_ok and retest_ok):
-            return None, f'انتظار شمعة انعكاس وإعادة اختبار 15M لـ {side}'
+            return None, f'انتظار شمعة انعكاس وإعادة اختبار 15M لـ {side}', score
         diag['reversal_candle'] = True
         diag['retest_15m_pass'] = True
         score += 20
@@ -269,7 +273,7 @@ class StrategyEngine:
         avg_vol_15 = float(m15.volume.iloc[-21:-1].mean())
         rv_15 = float(m15.volume.iloc[-1]) / max(avg_vol_15, 1e-12)
         if rv < self.min_rvol and rv_15 < 1.3:
-            return None, f'حجم ضعيف لـ {side} (4H {rv:.2f}x / 15M {rv_15:.2f}x)'
+            return None, f'حجم ضعيف لـ {side} (4H {rv:.2f}x / 15M {rv_15:.2f}x)', score
         diag['rvol_4h_pass'] = True
         score += 10
         reasons.append(f'Volume {rv:.2f}x/{rv_15:.2f}x')
@@ -282,7 +286,7 @@ class StrategyEngine:
         if vol >= self.preferred_liquidity_usd:
             score += 5
         elif self.entry_min_liquidity_usd > 0 and vol < self.entry_min_liquidity_usd:
-            return None, f'سيولة أقل من حد الدخول ({self.entry_min_liquidity_usd/1e6:.1f}M): مراقبة فقط'
+            return None, f'سيولة أقل من حد الدخول ({self.entry_min_liquidity_usd/1e6:.1f}M): مراقبة فقط', score
 
         if btc_bullish is not None and ((side == 'LONG' and not btc_bullish) or (side == 'SHORT' and btc_bullish)):
             score -= 5
@@ -291,7 +295,7 @@ class StrategyEngine:
         score = min(100, max(0, score))
         required = max(self.min_score, self.counter_trend_min_score) if counter_trend else self.min_score
         if score < required:
-            return None, f'الدرجة {score} أقل من المطلوب {required} لـ {side}'
+            return None, f'الدرجة {score} أقل من المطلوب {required} لـ {side}', score
 
         # 7) وقف هيكلي + أهداف
         if side == 'LONG':
@@ -299,7 +303,7 @@ class StrategyEngine:
             sl = min(swing_low, float(ml.iloc[-6:].min())) * 0.998
             risk = (px - sl) / px * 100.0
             if sl >= px or risk <= 0 or risk > self.max_stop_pct:
-                return None, f'وقف LONG غير صالح ({risk:.2f}%)'
+                return None, f'وقف LONG غير صالح ({risk:.2f}%)', score
             r_dist = px - sl
             tp1 = px + r_dist * 1.0
             tp2 = px + r_dist * 2.0
@@ -310,7 +314,7 @@ class StrategyEngine:
             sl = max(swing_high, float(mh.iloc[-6:].max())) * 1.002
             risk = (sl - px) / px * 100.0
             if sl <= px or risk <= 0 or risk > self.max_stop_pct:
-                return None, f'وقف SHORT غير صالح ({risk:.2f}%)'
+                return None, f'وقف SHORT غير صالح ({risk:.2f}%)', score
             r_dist = sl - px
             tp1 = px - r_dist * 1.0
             tp2 = px - r_dist * 2.0
@@ -318,7 +322,7 @@ class StrategyEngine:
             rr = (px - tp2) / r_dist
 
         if rr < 2.0 or min(tp1, tp2, tp3) <= 0:
-            return None, f'R:R أو أهداف غير صالحة لـ {side}'
+            return None, f'R:R أو أهداف غير صالحة لـ {side}', score
 
         zone_pad = px * 0.003
         regime = f'REVERSAL_{side}_COUNTER_1D' if counter_trend else f'REVERSAL_{side}_ALIGNED'
@@ -346,7 +350,7 @@ class StrategyEngine:
                 'liquidity_usd': vol,
             },
         }
-        return payload, None
+        return payload, None, score
 
     def analyze_multi_timeframe(
         self,
@@ -392,24 +396,26 @@ class StrategyEngine:
         d, h4, h1, m15 = [frames[k] for k in ('1D', '4H', '1H', '15M')]
         px = float(m15.close.iloc[-1])
 
-        # ترتيب الأولوية حسب BTC لتقليل الإشارات المعاكسة
         order = ('LONG', 'SHORT') if btc_bullish is not False else ('SHORT', 'LONG')
-        last_why = 'لم تتكون إشارة'
         best_payload = None
+        best_why = 'لم تتكون إشارة'
+        best_stage_score = -1
 
         for side in order:
             side_diag = dict(diag)
-            payload, why = self._eval_side(side, d, h4, h1, m15, vol, order_book, btc_bullish, side_diag)
+            payload, why, stage_score = self._eval_side(side, d, h4, h1, m15, vol, order_book, btc_bullish, side_diag)
             if payload:
                 diag.update(side_diag)
                 if best_payload is None or payload['score'] > best_payload['score']:
                     best_payload = payload
-            elif why:
-                last_why = why
+            elif why and stage_score >= best_stage_score:
+                best_stage_score = stage_score
+                best_why = why
+                diag.update(side_diag)
 
         if best_payload:
             return best_payload['direction'], px, best_payload
-        return self._wait(px, last_why, diag=diag)
+        return self._wait(px, best_why, diag=diag)
 
     def calculate_risk_management(self, entry_price=None, stop_loss=None):
         risk_amount = self.capital * self.default_risk_pct
