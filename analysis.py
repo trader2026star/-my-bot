@@ -315,3 +315,78 @@ class StrategyEngine:
         order_book=None,
         change_24h_pct=None,
         volume_24h_usd=None,
+    ):
+        diag = {'retest_15m_pass': False, 'rvol_4h_pass': False}
+        if str(asset_type).lower() != 'crypto':
+            return self._wait(0, 'الأصل ليس عقد كريبتو USDT مؤهل', diag=diag)
+        if volume_24h_usd is None:
+            return self._wait(0, 'حجم تداول 24 ساعة غير متاح', diag=diag)
+        try:
+            vol = float(volume_24h_usd)
+        except Exception:
+            return self._wait(0, 'بيانات السيولة غير صالحة', diag=diag)
+        if not math.isfinite(vol) or vol < self.min_liquidity_usd:
+            return self._wait(0, f'مستبعد: سيولة أقل من {self.min_liquidity_usd/1e6:.1f}M USD', diag=diag)
+
+        frames = {
+            k: self._closed_df(self.prepare_dataframe(v))
+            for k, v in [('1D', ohlcv_daily), ('4H', ohlcv_4h), ('1H', ohlcv_1h), ('15M', ohlcv_15m)]
+        }
+        need = {'1D': 60, '4H': 60, '1H': 50, '15M': 35}
+        for k, n in need.items():
+            if len(frames[k]) < n:
+                return self._wait(
+                    float(frames['4H'].close.iloc[-1]) if len(frames['4H']) else 0,
+                    f'بيانات {k} غير كافية ({len(frames[k])}/{n})',
+                    diag=diag,
+                )
+
+        d, h4, h1, m15 = [frames[k] for k in ('1D', '4H', '1H', '15M')]
+        px = float(m15.close.iloc[-1])
+        order = ('LONG', 'SHORT') if btc_bullish is not False else ('SHORT', 'LONG')
+        best_payload = None
+        best_why = 'لم تتكون إشارة'
+        best_stage_score = -1
+
+        for side in order:
+            side_diag = dict(diag)
+            payload, why, stage_score = self._eval_side(
+                side, d, h4, h1, m15, vol, btc_bullish, change_24h_pct, side_diag
+            )
+            if payload:
+                diag.update(side_diag)
+                if best_payload is None or payload['score'] > best_payload['score']:
+                    best_payload = payload
+            elif why and stage_score >= best_stage_score:
+                best_stage_score = stage_score
+                best_why = why
+                diag.update(side_diag)
+
+        if best_payload:
+            return best_payload['direction'], px, best_payload
+        return self._wait(px, best_why, diag=diag)
+
+    def calculate_risk_management(self, entry_price=None, stop_loss=None):
+        risk_amount = self.capital * self.default_risk_pct
+        out = {
+            'capital': round(self.capital, 2),
+            'risk_pct': round(self.default_risk_pct * 100, 2),
+            'risk_amount_usd': round(risk_amount, 2),
+            'max_stop_pct': self.max_stop_pct,
+        }
+        if entry_price and stop_loss:
+            dist = abs(float(entry_price) - float(stop_loss))
+            if dist > 0:
+                qty = risk_amount / dist
+                out['position_qty'] = round(qty, 6)
+                out['notional_usd'] = round(qty * float(entry_price), 2)
+        return out
+
+
+def _fmt_ref(val):
+    try:
+        x = float(val)
+    except Exception:
+        return '-'
+    prec = 6 if x < 0.01 else 4 if x < 100 else 2
+    return f'{x:.{prec}f}'
