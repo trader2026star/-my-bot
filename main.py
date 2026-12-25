@@ -678,7 +678,7 @@ def handle(data):
         return
     cmd = txt.split()[0].split('@')[0].lower()
     if cmd in ('/start', '/help'):
-        tg(f'{STRATEGY_TITLE}\n/scan /positions /stats /batch /first10 /health', chat)
+        tg(f'{STRATEGY_TITLE}\n/scan /positions /stats /batch /first10 /tp /clearpos /health', chat)
     elif cmd == '/health':
         tg('🟢 BOT ONLINE — ' + STRATEGY_TITLE, chat)
     elif cmd in ('/scan', '/gainers'):
@@ -692,9 +692,22 @@ def handle(data):
         tg(f'آخر {len(hs)} | نجاح {wins} | خسارة {len(hs)-wins} | صافي {sum(x["pnl"] for x in hs):.2f}%', chat)
     elif cmd in ('/batch', '/first10'):
         tg(build_batch_report(max(1, MILESTONE_REPORT_EVERY)), chat)
+    elif cmd == '/tp':
+        ps = q("SELECT * FROM positions WHERE stage IN ('TP1','TP2','TP3')")
+        hs = q("SELECT * FROM history WHERE outcome='WIN' ORDER BY id DESC LIMIT 20")
+        lines = []
+        if ps:
+            lines.append('<b>نشطة على الأهداف:</b>')
+            lines.extend([f'• {p["symbol"]} {p["direction"]} [{p["stage"]}]' for p in ps])
+        if hs:
+            lines.append('<b>مغلقة رابحة:</b>')
+            lines.extend([f'• #{h["id"]} {h["symbol"]} {h["direction"]} {float(h["pnl"] or 0):+.2f}%' for h in hs])
+        tg('\n'.join(lines) or 'لا توجد صفقات حققت أهدافاً بعد.', chat)
     elif cmd == '/clearpos':
         q('DELETE FROM positions')
         tg('تم مسح الصفقات المتابعة.', chat)
+    elif cmd.startswith('/'):
+        tg(f'أمر غير معروف: {cmd}\nاستخدم /positions /stats /first10 /tp /scan', chat)
     else:
         analyze(txt.split()[0], chat, manual=True, notify_reject=True)
 
