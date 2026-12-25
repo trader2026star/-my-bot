@@ -20,8 +20,12 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger('MY_EXPERT_MTF')
 app = Flask(__name__)
 
-STRATEGY_NAME = 'MY_EXPERT_MTF_SWING'
-STRATEGY_TITLE = 'MY EXPERT MTF SWING (1D/4H/1H/15M)'
+STRATEGY_NAME = 'MY_EXPERT_MTF_PIVOT_FIB'
+STRATEGY_TITLE = 'MY EXPERT PIVOT+FIB (1D/4H/1H/15M)'
+
+# =====================================================================
+# متغيرات البيئة (Environment Variables) مع قيم افتراضية قابلة للتجاوز
+# =====================================================================
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '').strip()
@@ -91,6 +95,7 @@ ENV_CONFIG = {
     'PRE_PUMP_SCANNER': int(PRE_PUMP_SCANNER),
     'PRE_PUMP_ALERTS': int(PRE_PUMP_ALERTS),
     'TP_ALERTS': int(TP_ALERTS),
+    'MILESTONE_REPORT_EVERY': MILESTONE_REPORT_EVERY,
     'DISABLE_SCHEDULER': int(DISABLE_SCHEDULER),
 }
 
@@ -332,7 +337,13 @@ def detect_pre_pump(m15, h1):
     ext_pct = ((last_close - base_24) / base_24 * 100.0) if base_24 > 0 else 0.0
     close_pos = (last_close - last_low) / max(last_high - last_low, 1e-12)
     if vol_mult >= PUMP_VOL_MULT and squeeze_pct <= PUMP_SQUEEZE_MAX_PCT and ext_pct <= PUMP_MAX_EXT_PCT and close_pos >= 0.72:
-        return {'vol_mult': vol_mult, 'squeeze_pct': squeeze_pct, 'ext_pct': ext_pct, 'breakout_sq': last_close > sq_high, 'sl': last_low * 0.995}
+        return {
+            'vol_mult': vol_mult,
+            'squeeze_pct': squeeze_pct,
+            'ext_pct': ext_pct,
+            'breakout_sq': last_close > sq_high,
+            'sl': last_low * 0.995,
+        }
     return None
 
 
@@ -355,7 +366,7 @@ def _fmt_price(val):
 
 
 def build_batch_report(n=10):
-    rows = list(reversed(q('SELECT id,symbol,direction,outcome,pnl,ts FROM history ORDER BY id DESC LIMIT ?', (n,))))
+    rows = q('SELECT id,symbol,direction,outcome,pnl,ts FROM history ORDER BY id ASC LIMIT ?', (n,))
     if not rows:
         return 'لا توجد صفقات مغلقة بعد للتحليل.'
     wins = [r for r in rows if r['outcome'] == 'WIN']
@@ -363,7 +374,7 @@ def build_batch_report(n=10):
     total_pnl = sum(float(r['pnl'] or 0) for r in rows)
     win_rate = len(wins) / len(rows) * 100.0
     lines = [
-        f'📊 <b>تحليل آخر {len(rows)} صفقات</b> | ✅ {len(wins)} | ❌ {len(losses)} | 🎯 {win_rate:.1f}% | 📈 <code>{total_pnl:+.2f}%</code>',
+        f'📊 <b>تقرير أول {len(rows)} صفقات مغلقة</b> | ✅ {len(wins)} | ❌ {len(losses)} | 🎯 {win_rate:.1f}% | 📈 <code>{total_pnl:+.2f}%</code>',
     ]
     for r in rows:
         icon = '✅' if r['outcome'] == 'WIN' else '❌'
@@ -372,16 +383,14 @@ def build_batch_report(n=10):
 
 
 def maybe_send_milestone_report():
-    if MILESTONE_REPORT_EVERY <= 0:
+    target_n = MILESTONE_REPORT_EVERY if MILESTONE_REPORT_EVERY > 0 else 10
+    already = q("SELECT v FROM meta WHERE k='first_10_sent'", one=True)
+    if already and str(already['v']) == '1':
         return
-    row = q('SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id FROM history', one=True)
-    cnt, max_id = int(row['cnt'] or 0), int(row['max_id'] or 0)
-    if cnt < MILESTONE_REPORT_EVERY or cnt % MILESTONE_REPORT_EVERY != 0:
-        return
-    last_row = q("SELECT v FROM meta WHERE k='last_milestone_id'", one=True)
-    last_id = int(last_row['v']) if last_row and str(last_row['v']).isdigit() else 0
-    if max_id > last_id and tg(build_batch_report(MILESTONE_REPORT_EVERY)):
-        q("INSERT OR REPLACE INTO meta(k,v) VALUES('last_milestone_id',?)", (str(max_id),))
+    row = q('SELECT COUNT(*) AS cnt FROM history', one=True)
+    cnt = int(row['cnt'] or 0)
+    if cnt >= target_n and tg(build_batch_report(target_n)):
+        q("INSERT OR REPLACE INTO meta(k,v) VALUES('first_10_sent','1')")
 
 
 def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=False):
@@ -434,17 +443,28 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
         ob = orderbook(b)
         bullish, closes = btc if btc is not None else btc_context()
         eval_engine = engine if not watchlist_only else StrategyEngine(
-            capital=engine.capital, risk_per_trade=engine.default_risk_pct,
-            min_score=engine.min_score, counter_trend_min_score=engine.counter_trend_min_score,
-            sweep_lookback_4h=engine.sweep_lookback_4h, bos_lookback_1h=engine.bos_lookback_1h,
-            min_rvol=engine.min_rvol, max_stop_pct=engine.max_stop_pct,
-            min_liquidity_usd=0 if bypass_liq else MIN_LIQUIDITY_USD, entry_min_liquidity_usd=0,
+            capital=engine.capital,
+            risk_per_trade=engine.default_risk_pct,
+            min_score=engine.min_score,
+            counter_trend_min_score=engine.counter_trend_min_score,
+            sweep_lookback_4h=engine.sweep_lookback_4h,
+            bos_lookback_1h=engine.bos_lookback_1h,
+            min_rvol=engine.min_rvol,
+            max_stop_pct=engine.max_stop_pct,
+            min_liquidity_usd=0 if bypass_liq else MIN_LIQUIDITY_USD,
+            entry_min_liquidity_usd=0,
             preferred_liquidity_usd=engine.preferred_liquidity_usd,
         )
         direction, closed_px, sig = eval_engine.analyze_multi_timeframe(
-            ohlcv_daily=d1, ohlcv_4h=h4, ohlcv_1h=h1, ohlcv_15m=m15,
-            asset_type='crypto', btc_bullish=bullish, btc_closes=closes,
-            order_book=ob, volume_24h_usd=vol,
+            ohlcv_daily=d1,
+            ohlcv_4h=h4,
+            ohlcv_1h=h1,
+            ohlcv_15m=m15,
+            asset_type='crypto',
+            btc_bullish=bullish,
+            btc_closes=closes,
+            order_book=ob,
+            volume_24h_usd=vol,
         )
         diag = (sig or {}).get('diag') or {}
         if counts is not None and not watchlist_only:
@@ -456,7 +476,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
         if not sig or direction not in ('LONG', 'SHORT'):
             why = (sig or {}).get('reason', 'لم تتكون إشارة')
             if notify_reject:
-                pump_note = f'\n🚀 Pre-Pump رُصد: حجم {pump_hit["vol_mult"]:.2f}x | ضغط {pump_hit["squeeze_pct"]:.2f}%' if pump_hit else ''
+                pump_note = f'\nPre-Pump داعم: حجم {pump_hit["vol_mult"]:.2f}x | ضغط {pump_hit["squeeze_pct"]:.2f}%' if pump_hit else ''
                 tg(f'<b>{b}/USDT</b> — WAIT\n{why}{pump_note}', chat)
             return _reject(counts, why, 'strategy') if not watchlist_only else False
 
@@ -518,11 +538,11 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
                 return _reject(counts, 'فترة تهدئة الإشارة', 'cooldown')
 
         rm = engine.calculate_risk_management(entry, sl)
-        pump_tag = f'\n🚀 Pre-Pump: <code>{pump_hit["vol_mult"]:.2f}x</code> vol / <code>{pump_hit["squeeze_pct"]:.2f}%</code> sq (+5)' if (pump_hit and direction == 'LONG') else ''
+        pump_tag = f'\nPre-Pump: <code>{pump_hit["vol_mult"]:.2f}x</code> vol / <code>{pump_hit["squeeze_pct"]:.2f}%</code> sq (+5)' if (pump_hit and direction == 'LONG') else ''
         msg = (
             f'⚡ <b>{STRATEGY_TITLE} — {direction}</b>\n━━━━━━━━━━━━━━━━━━\n'
             f'💎 <b>{b}/USDT</b> | السعر: <code>{_fmt_price(live)}</code> | ⭐ <code>{score}/100</code>\n'
-            f'🧭 <code>{details.get("regime","MTF")}</code>\n'
+            f'🧭 <code>{details.get("regime","PIVOT_FIB")}</code>\n'
             f'📍 الدخول: <code>{_fmt_price(sig["entry_low"])} - {_fmt_price(sig["entry_high"])}</code>\n'
             f'🛑 الوقف: <code>{_fmt_price(sl)}</code> ({risk:.2f}%) | مخاطرة: <code>${rm.get("risk_amount_usd", 0)}</code>\n'
             f'🥇 TP1: <code>{_fmt_price(tp[0])}</code> | 🥈 TP2: <code>{_fmt_price(tp[1])}</code> | 🏆 TP3: <code>{_fmt_price(tp[2])}</code>\n'
@@ -702,7 +722,11 @@ def bootstrap():
     init_db()
     if TELEGRAM_BOT_TOKEN and WEBHOOK_URL:
         threading.Thread(
-            target=lambda: sess.post(f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook', json={'url': WEBHOOK_URL + '/tg-webhook', 'drop_pending_updates': False}, timeout=15),
+            target=lambda: sess.post(
+                f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook',
+                json={'url': WEBHOOK_URL + '/tg-webhook', 'drop_pending_updates': False},
+                timeout=15,
+            ),
             daemon=True,
         ).start()
     if not DISABLE_SCHEDULER:
