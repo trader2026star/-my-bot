@@ -4,22 +4,22 @@ import pandas as pd
 
 
 class StrategyEngine:
-    """محرك استراتيجية هجينة: مستويات محورية (Pivot S1/R1/P) + فيبوناتشي + اختراق/انعكاس."""
+    """محرك ارتداد جذري: رفض عند Pivot (S1/S2/P/R1/R2) + فيبوناتشي + انحراف/زخم بدون اشتراط BOS."""
 
     def __init__(
         self,
         capital=10000.0,
         risk_per_trade=0.015,
-        min_score=75,
+        min_score=70,
         max_stop_pct=6.5,
-        auto_min_score=75,
+        auto_min_score=70,
         max_auto_risk_pct=6.5,
         allow_counter_trend=True,
-        counter_trend_min_score=80,
+        counter_trend_min_score=72,
         sweep_lookback_4h=18,
         bos_lookback_1h=9,
         min_adx=18,
-        min_rvol=0.60,
+        min_rvol=0.50,
         max_24h_chase_pct=80,
         min_liquidity_usd=5e6,
         entry_min_liquidity_usd=10e6,
@@ -31,14 +31,14 @@ class StrategyEngine:
         self.default_risk_pct = r / 100 if r > 1 else r
         self.max_stop_pct = float(max_stop_pct or 6.5)
         self.max_auto_risk_pct = float(max_auto_risk_pct or 6.5)
-        self.min_score = int(min_score or 75)
-        self.auto_min_score = int(auto_min_score or 75)
+        self.min_score = int(min_score or 70)
+        self.auto_min_score = int(auto_min_score or 70)
         self.allow_counter_trend = bool(allow_counter_trend)
-        self.counter_trend_min_score = int(counter_trend_min_score or 80)
+        self.counter_trend_min_score = int(counter_trend_min_score or 72)
         self.sweep_lookback_4h = max(8, int(sweep_lookback_4h or 18))
         self.bos_lookback_1h = max(5, int(bos_lookback_1h or 9))
         self.min_adx = float(min_adx or 18)
-        self.min_rvol = float(min_rvol or 0.6)
+        self.min_rvol = float(min_rvol or 0.5)
         self.max_24h_chase_pct = float(max_24h_chase_pct or 80)
         self.min_liquidity_usd = float(min_liquidity_usd or 0)
         self.entry_min_liquidity_usd = float(entry_min_liquidity_usd or 0)
@@ -87,6 +87,13 @@ class StrategyEngine:
     def _ema(self, s, n):
         return s.ewm(span=n, adjust=False).mean()
 
+    def _rsi(self, s, period=14):
+        delta = s.diff()
+        gain = delta.clip(lower=0.0).ewm(alpha=1 / period, adjust=False).mean()
+        loss = (-delta.clip(upper=0.0)).ewm(alpha=1 / period, adjust=False).mean()
+        rs = gain / loss.replace(0.0, 1e-12)
+        return 100.0 - (100.0 / (1.0 + rs))
+
     def _htf_bias_4h(self, df):
         if df is None or len(df) < 55:
             return 'UNKNOWN'
@@ -98,13 +105,15 @@ class StrategyEngine:
         prev = d.iloc[-2]
         h, l, c = float(prev.high), float(prev.low), float(prev.close)
         p = (h + l + c) / 3.0
-        r1 = 2.0 * p - l
-        s1 = 2.0 * p - h
-        r2 = p + (h - l)
-        s2 = p - (h - l)
-        return {'P': p, 'R1': r1, 'S1': s1, 'R2': r2, 'S2': s2}
+        return {
+            'P': p,
+            'R1': 2.0 * p - l,
+            'S1': 2.0 * p - h,
+            'R2': p + (h - l),
+            'S2': p - (h - l),
+        }
 
-    def _fib_levels(self, df, lookback=40):
+    def _fib_levels(self, df, lookback=48):
         sub = df.tail(lookback)
         hi = float(sub.high.max())
         lo = float(sub.low.min())
@@ -118,7 +127,16 @@ class StrategyEngine:
             'f786': lo + rng * 0.786,
         }
 
-    def _wait(self, px, why, regime='PIVOT_FIB', diag=None):
+    def _wick_rejection(self, o, h, l, c, side):
+        rng = max(h - l, 1e-12)
+        body = abs(c - o)
+        if side == 'LONG':
+            lower_wick = min(o, c) - l
+            return (lower_wick / rng >= 0.42) and (lower_wick >= body * 1.1) and (c >= l + rng * 0.55)
+        upper_wick = h - max(o, c)
+        return (upper_wick / rng >= 0.42) and (upper_wick >= body * 1.1) and (c <= h - rng * 0.55)
+
+    def _wait(self, px, why, regime='REJECTION_PIVOT_FIB', diag=None):
         return (
             'WAIT',
             float(px or 0),
@@ -135,77 +153,69 @@ class StrategyEngine:
     def _eval_side(self, side, d, h4, h1, m15, vol, btc_bullish, diag):
         px = float(m15.close.iloc[-1])
         piv = self._pivots_from_daily(d)
-        fib = self._fib_levels(h4, lookback=40)
-
-        h4_c = h4.close.astype(float)
-        ema21_4h = float(self._ema(h4_c, 21).iloc[-1])
-        ema55_4h = float(self._ema(h4_c, 55).iloc[-1])
-
-        hc = h1.close.astype(float)
-        hh = h1.high.astype(float)
-        hl = h1.low.astype(float)
+        fib = self._fib_levels(h4, lookback=48)
 
         mc = m15.close.astype(float)
         mo = m15.open.astype(float)
         mh = m15.high.astype(float)
         ml = m15.low.astype(float)
+        rsi_15 = self._rsi(mc, 14)
+        rsi_val = float(rsi_15.iloc[-1])
 
         score = 0
         reasons = []
 
-        # 1) اتجاه/توازن المتوسطات على 4H
+        # 1) ملامسة مستوى محوري أو نطاق فيبوناتشي (تسامح أوسع 2.5%)
+        tol = px * 0.025
         if side == 'LONG':
-            trend_ok = (px >= ema21_4h * 0.985) or (float(h4_c.iloc[-1]) >= piv['S1'] * 0.99)
+            hit_lvl = next((k for k in ('S2', 'S1', 'P') if abs(px - piv[k]) <= tol), None)
+            in_fib = (fib['f382'] - tol) <= px <= (fib['f786'] + tol)
         else:
-            trend_ok = (px <= ema21_4h * 1.015) or (float(h4_c.iloc[-1]) <= piv['R1'] * 1.01)
-        if not trend_ok:
-            return None, f'4H لا يدعم {side} قرب EMA21/Pivot', 0
-        score += 20
-        reasons.append('4H EMA/Pivot alignment')
+            hit_lvl = next((k for k in ('R2', 'R1', 'P') if abs(px - piv[k]) <= tol), None)
+            in_fib = (fib['f382'] - tol) <= px <= (fib['hi'] + tol)
 
-        # 2) تفاعل مع Pivot (S1/P/R1) أو منطقة فيبوناتشي (0.382 - 0.618)
-        tol = px * 0.018
-        if side == 'LONG':
-            near_pivot = any(abs(px - piv[k]) <= tol for k in ('S2', 'S1', 'P'))
-            near_fib = (fib['f382'] - tol) <= px <= (fib['f618'] + tol)
-        else:
-            near_pivot = any(abs(px - piv[k]) <= tol for k in ('P', 'R1', 'R2'))
-            near_fib = (fib['f382'] - tol) <= px <= (fib['f786'] + tol)
-
-        if not (near_pivot or near_fib):
-            return None, f'السعر خارج مناطق Pivot/Fib لـ {side}', score
+        if not hit_lvl and not in_fib:
+            return None, f'بعيد عن مستويات Pivot/Fib لـ {side}', 0
         score += 25
-        reasons.append('Pivot+Fib zone')
+        reasons.append(f'Level {hit_lvl or "FIB"}')
 
-        # 3) تأكيد اختراق/كسر على 1H
-        ref_hi = float(hh.iloc[-(self.bos_lookback_1h + 2) : -2].max())
-        ref_lo = float(hl.iloc[-(self.bos_lookback_1h + 2) : -2].min())
-        breakout_1h = (float(hc.iloc[-1]) > ref_hi) if side == 'LONG' else (float(hc.iloc[-1]) < ref_lo)
-        if not breakout_1h:
-            return None, f'انتظار اختراق/كسر 1H لـ {side}', score
-        score += 20
-        reasons.append('1H breakout')
-
-        # 4) زخم وإغلاق شمعة 15M
-        candle_ok = (float(mc.iloc[-1]) > float(mo.iloc[-1])) if side == 'LONG' else (float(mc.iloc[-1]) < float(mo.iloc[-1]))
-        if not candle_ok:
-            return None, f'شمعة 15M لا تؤكد {side}', score
+        # 2) رفض سعري (ذيل انعكاسي أو إغلاق عكسي على آخر شمعتين 15M)
+        rej_now = self._wick_rejection(
+            float(mo.iloc[-1]), float(mh.iloc[-1]), float(ml.iloc[-1]), float(mc.iloc[-1]), side
+        )
+        rej_prev = self._wick_rejection(
+            float(mo.iloc[-2]), float(mh.iloc[-2]), float(ml.iloc[-2]), float(mc.iloc[-2]), side
+        )
+        if not (rej_now or rej_prev):
+            return None, f'لا يوجد ذيل رفض واضح على 15M لـ {side}', score
         diag['retest_15m_pass'] = True
+        score += 25
+        reasons.append('15M wick rejection')
+
+        # 3) تشبع/انحراف RSI (بديل عن انتظار BOS)
+        if side == 'LONG':
+            osc_ok = (rsi_val <= 44) or (float(rsi_15.iloc[-1]) > float(rsi_15.iloc[-4]) and float(mc.iloc[-1]) < float(mc.iloc[-4]))
+        else:
+            osc_ok = (rsi_val >= 56) or (float(rsi_15.iloc[-1]) < float(rsi_15.iloc[-4]) and float(mc.iloc[-1]) > float(mc.iloc[-4]))
+        if not osc_ok:
+            return None, f'RSI غير مهيأ للارتداد ({rsi_val:.1f}) لـ {side}', score
         score += 15
-        reasons.append('15M momentum')
+        reasons.append(f'RSI {rsi_val:.1f}')
 
-        # 5) حجم التداول (RVOL)
-        avg_vol = float(m15.volume.iloc[-21:-1].mean())
-        rv = float(m15.volume.iloc[-1]) / max(avg_vol, 1e-12)
-        if rv < self.min_rvol:
-            return None, f'حجم 15M ضعيف ({rv:.2f}x)', score
+        # 4) حجم تداول 15M/4H
+        avg_vol_15 = float(m15.volume.iloc[-21:-1].mean())
+        rv_15 = float(m15.volume.iloc[-1]) / max(avg_vol_15, 1e-12)
+        avg_vol_4h = float(h4.volume.iloc[-21:-1].mean())
+        rv_4h = float(h4.volume.iloc[-1]) / max(avg_vol_4h, 1e-12)
+        if rv_15 < self.min_rvol and rv_4h < self.min_rvol:
+            return None, f'حجم ضعيف ({rv_15:.2f}x)', score
         diag['rvol_4h_pass'] = True
-        score += 10
-        reasons.append(f'Vol {rv:.2f}x')
+        score += 15
+        reasons.append(f'Vol {rv_15:.2f}x')
 
-        # 6) سيولة وBTC
+        # 5) سيولة + سياق BTC + اتجاه يومي
         if vol >= self.preferred_liquidity_usd:
-            score += 5
+            score += 10
         elif self.entry_min_liquidity_usd > 0 and vol < self.entry_min_liquidity_usd:
             return None, f'سيولة أقل من حد الدخول ({self.entry_min_liquidity_usd/1e6:.1f}M): مراقبة فقط', score
 
@@ -223,38 +233,38 @@ class StrategyEngine:
         if score < required:
             return None, f'الدرجة {score} أقل من {required}', score
 
-        # 7) وقف وأهداف مبنية على Pivot/Fib
+        # 6) وقف وأهداف ارتدادية
         if side == 'LONG':
-            sl = min(float(ml.iloc[-6:].min()), piv['S2'] if px > piv['S2'] else fib['lo']) * 0.997
+            sl = min(float(ml.iloc[-4:].min()), piv['S2'] if px > piv['S2'] else fib['lo']) * 0.996
             risk = (px - sl) / px * 100.0
             if sl >= px or risk <= 0 or risk > self.max_stop_pct:
                 return None, f'وقف LONG غير صالح ({risk:.2f}%)', score
             r_dist = px - sl
-            tp1 = max(px + r_dist * 1.2, piv['P'] if piv['P'] > px else px + r_dist * 1.2)
-            tp2 = max(tp1 * 1.01, piv['R1'] if piv['R1'] > tp1 else px + r_dist * 2.2)
-            tp3 = max(tp2 * 1.01, piv['R2'] if piv['R2'] > tp2 else px + r_dist * 3.2)
+            tp1 = max(px + r_dist * 1.1, piv['P'] if piv['P'] > px * 1.005 else px + r_dist * 1.1)
+            tp2 = max(tp1 * 1.01, piv['R1'] if piv['R1'] > tp1 else px + r_dist * 2.0)
+            tp3 = max(tp2 * 1.01, fib['hi'] if fib['hi'] > tp2 else px + r_dist * 3.0)
             rr = (tp2 - px) / r_dist
         else:
-            sl = max(float(mh.iloc[-6:].max()), piv['R2'] if px < piv['R2'] else fib['hi']) * 1.003
+            sl = max(float(mh.iloc[-4:].max()), piv['R2'] if px < piv['R2'] else fib['hi']) * 1.004
             risk = (sl - px) / px * 100.0
             if sl <= px or risk <= 0 or risk > self.max_stop_pct:
                 return None, f'وقف SHORT غير صالح ({risk:.2f}%)', score
             r_dist = sl - px
-            tp1 = min(px - r_dist * 1.2, piv['P'] if piv['P'] < px else px - r_dist * 1.2)
-            tp2 = min(tp1 * 0.99, piv['S1'] if piv['S1'] < tp1 else px - r_dist * 2.2)
-            tp3 = min(tp2 * 0.99, piv['S2'] if piv['S2'] < tp2 else px - r_dist * 3.2)
+            tp1 = min(px - r_dist * 1.1, piv['P'] if piv['P'] < px * 0.995 else px - r_dist * 1.1)
+            tp2 = min(tp1 * 0.99, piv['S1'] if piv['S1'] < tp1 else px - r_dist * 2.0)
+            tp3 = min(tp2 * 0.99, fib['lo'] if fib['lo'] < tp2 else px - r_dist * 3.0)
             rr = (px - tp2) / r_dist
 
-        if rr < 1.8 or min(tp1, tp2, tp3) <= 0:
+        if rr < 1.5 or min(tp1, tp2, tp3) <= 0:
             return None, 'R:R أو أهداف غير صالحة', score
 
         pad = px * 0.003
-        regime = f'PIVOT_FIB_{side}' + ('_COUNTER_1D' if counter_trend else '_ALIGNED')
+        regime = f'REJECTION_{side}' + ('_COUNTER_1D' if counter_trend else '_ALIGNED')
         payload = {
             'signal_id': uuid.uuid4().hex[:16],
             'direction': side,
             'score': score,
-            'setup_type': 'PIVOT_FIB_BREAKOUT',
+            'setup_type': 'REJECTION_PIVOT_FIB',
             'timeframe': '1D/4H/1H/15M',
             'entry_low': round(px - pad, 10),
             'entry_high': round(px + pad, 10),
@@ -266,11 +276,11 @@ class StrategyEngine:
             'reasons': reasons,
             'diag': diag,
             'details': {
-                'quality': 'STRONG' if score >= 88 else 'GOOD',
+                'quality': 'STRONG' if score >= 85 else 'GOOD',
                 'regime': f'{regime} | {vol/1e6:.1f}M',
                 'risk_pct': round(risk, 2),
                 'reasons': reasons,
-                'rvol': round(rv, 2),
+                'rvol': round(rv_15, 2),
                 'liquidity_usd': vol,
             },
         }
