@@ -4,7 +4,7 @@ import pandas as pd
 
 
 class StrategyEngine:
-    """محرك ارتداد جذري: رفض عند Pivot (S1/S2/P/R1/R2) + فيبوناتشي + انحراف/زخم بدون اشتراط BOS."""
+    """محرك مزدوج: ارتداد من Pivot/Fib + زخم اختراق/اندفاع مع حجم (إشارات فقط)."""
 
     def __init__(
         self,
@@ -21,9 +21,9 @@ class StrategyEngine:
         min_adx=18,
         min_rvol=0.50,
         max_24h_chase_pct=80,
-        min_liquidity_usd=5e6,
-        entry_min_liquidity_usd=10e6,
-        preferred_liquidity_usd=20e6,
+        min_liquidity_usd=3e6,
+        entry_min_liquidity_usd=3e6,
+        preferred_liquidity_usd=15e6,
         max_spread_pct=0.25,
     ):
         self.capital = max(float(capital or 10000), 100)
@@ -42,7 +42,7 @@ class StrategyEngine:
         self.max_24h_chase_pct = float(max_24h_chase_pct or 80)
         self.min_liquidity_usd = float(min_liquidity_usd or 0)
         self.entry_min_liquidity_usd = float(entry_min_liquidity_usd or 0)
-        self.preferred_liquidity_usd = float(preferred_liquidity_usd or 20e6)
+        self.preferred_liquidity_usd = float(preferred_liquidity_usd or 15e6)
         self.max_spread_pct = float(max_spread_pct or 0.25)
 
     def prepare_dataframe(self, bars):
@@ -132,11 +132,11 @@ class StrategyEngine:
         body = abs(c - o)
         if side == 'LONG':
             lower_wick = min(o, c) - l
-            return (lower_wick / rng >= 0.42) and (lower_wick >= body * 1.1) and (c >= l + rng * 0.55)
+            return (lower_wick / rng >= 0.40) and (lower_wick >= body * 1.05) and (c >= l + rng * 0.55)
         upper_wick = h - max(o, c)
-        return (upper_wick / rng >= 0.42) and (upper_wick >= body * 1.1) and (c <= h - rng * 0.55)
+        return (upper_wick / rng >= 0.40) and (upper_wick >= body * 1.05) and (c <= h - rng * 0.55)
 
-    def _wait(self, px, why, regime='REJECTION_PIVOT_FIB', diag=None):
+    def _wait(self, px, why, regime='DUAL_PIVOT_FIB', diag=None):
         return (
             'WAIT',
             float(px or 0),
@@ -150,7 +150,7 @@ class StrategyEngine:
             },
         )
 
-    def _eval_side(self, side, d, h4, h1, m15, vol, btc_bullish, diag):
+    def _eval_side(self, side, d, h4, h1, m15, vol, btc_bullish, change_24h_pct, diag):
         px = float(m15.close.iloc[-1])
         piv = self._pivots_from_daily(d)
         fib = self._fib_levels(h4, lookback=48)
@@ -162,62 +162,77 @@ class StrategyEngine:
         rsi_15 = self._rsi(mc, 14)
         rsi_val = float(rsi_15.iloc[-1])
 
-        score = 0
-        reasons = []
-
-        # 1) ملامسة مستوى محوري أو نطاق فيبوناتشي (تسامح أوسع 2.5%)
-        tol = px * 0.025
-        if side == 'LONG':
-            hit_lvl = next((k for k in ('S2', 'S1', 'P') if abs(px - piv[k]) <= tol), None)
-            in_fib = (fib['f382'] - tol) <= px <= (fib['f786'] + tol)
-        else:
-            hit_lvl = next((k for k in ('R2', 'R1', 'P') if abs(px - piv[k]) <= tol), None)
-            in_fib = (fib['f382'] - tol) <= px <= (fib['hi'] + tol)
-
-        if not hit_lvl and not in_fib:
-            return None, f'بعيد عن مستويات Pivot/Fib لـ {side}', 0
-        score += 25
-        reasons.append(f'Level {hit_lvl or "FIB"}')
-
-        # 2) رفض سعري (ذيل انعكاسي أو إغلاق عكسي على آخر شمعتين 15M)
-        rej_now = self._wick_rejection(
-            float(mo.iloc[-1]), float(mh.iloc[-1]), float(ml.iloc[-1]), float(mc.iloc[-1]), side
-        )
-        rej_prev = self._wick_rejection(
-            float(mo.iloc[-2]), float(mh.iloc[-2]), float(ml.iloc[-2]), float(mc.iloc[-2]), side
-        )
-        if not (rej_now or rej_prev):
-            return None, f'لا يوجد ذيل رفض واضح على 15M لـ {side}', score
-        diag['retest_15m_pass'] = True
-        score += 25
-        reasons.append('15M wick rejection')
-
-        # 3) تشبع/انحراف RSI (بديل عن انتظار BOS)
-        if side == 'LONG':
-            osc_ok = (rsi_val <= 44) or (float(rsi_15.iloc[-1]) > float(rsi_15.iloc[-4]) and float(mc.iloc[-1]) < float(mc.iloc[-4]))
-        else:
-            osc_ok = (rsi_val >= 56) or (float(rsi_15.iloc[-1]) < float(rsi_15.iloc[-4]) and float(mc.iloc[-1]) > float(mc.iloc[-4]))
-        if not osc_ok:
-            return None, f'RSI غير مهيأ للارتداد ({rsi_val:.1f}) لـ {side}', score
-        score += 15
-        reasons.append(f'RSI {rsi_val:.1f}')
-
-        # 4) حجم تداول 15M/4H
         avg_vol_15 = float(m15.volume.iloc[-21:-1].mean())
         rv_15 = float(m15.volume.iloc[-1]) / max(avg_vol_15, 1e-12)
         avg_vol_4h = float(h4.volume.iloc[-21:-1].mean())
         rv_4h = float(h4.volume.iloc[-1]) / max(avg_vol_4h, 1e-12)
-        if rv_15 < self.min_rvol and rv_4h < self.min_rvol:
-            return None, f'حجم ضعيف ({rv_15:.2f}x)', score
-        diag['rvol_4h_pass'] = True
-        score += 15
-        reasons.append(f'Vol {rv_15:.2f}x')
 
-        # 5) سيولة + سياق BTC + اتجاه يومي
+        tol = px * 0.03
+        if side == 'LONG':
+            hit_lvl = next((k for k in ('S2', 'S1', 'P', 'R1') if abs(px - piv[k]) <= tol), None)
+            in_fib = (fib['f382'] - tol) <= px <= (fib['hi'] + tol)
+            rej_ok = self._wick_rejection(float(mo.iloc[-1]), float(mh.iloc[-1]), float(ml.iloc[-1]), float(mc.iloc[-1]), 'LONG') or (
+                self._wick_rejection(float(mo.iloc[-2]), float(mh.iloc[-2]), float(ml.iloc[-2]), float(mc.iloc[-2]), 'LONG')
+            )
+            osc_ok = (rsi_val <= 48) or (float(rsi_15.iloc[-1]) > float(rsi_15.iloc[-4]) and float(mc.iloc[-1]) < float(mc.iloc[-4]))
+            # مسار الزخم الصاعد (شبيه بـ CYPH / GWEI مع حجم اندفاعي)
+            prev_hi_15 = float(mh.iloc[-10:-1].max())
+            mom_ok = (
+                (float(mc.iloc[-1]) > float(mo.iloc[-1]))
+                and (float(mc.iloc[-1]) >= prev_hi_15 * 0.997 or px >= piv['P'])
+                and (rv_15 >= max(1.4, self.min_rvol * 2.2))
+                and (change_24h_pct is None or float(change_24h_pct) <= self.max_24h_chase_pct)
+            )
+        else:
+            hit_lvl = next((k for k in ('R2', 'R1', 'P', 'S1') if abs(px - piv[k]) <= tol), None)
+            in_fib = (fib['lo'] - tol) <= px <= (fib['f786'] + tol)
+            rej_ok = self._wick_rejection(float(mo.iloc[-1]), float(mh.iloc[-1]), float(ml.iloc[-1]), float(mc.iloc[-1]), 'SHORT') or (
+                self._wick_rejection(float(mo.iloc[-2]), float(mh.iloc[-2]), float(ml.iloc[-2]), float(mc.iloc[-2]), 'SHORT')
+            )
+            osc_ok = (rsi_val >= 52) or (float(rsi_15.iloc[-1]) < float(rsi_15.iloc[-4]) and float(mc.iloc[-1]) > float(mc.iloc[-4]))
+            prev_lo_15 = float(ml.iloc[-10:-1].min())
+            mom_ok = (
+                (float(mc.iloc[-1]) < float(mo.iloc[-1]))
+                and (float(mc.iloc[-1]) <= prev_lo_15 * 1.003 or px <= piv['P'])
+                and (rv_15 >= max(1.4, self.min_rvol * 2.2))
+            )
+
+        mode = None
+        score = 0
+        reasons = []
+
+        if (hit_lvl or in_fib) and rej_ok and osc_ok:
+            mode = 'REJECTION'
+            score += 55
+            reasons.append(f'Lvl {hit_lvl or "FIB"}')
+            reasons.append('15M rejection')
+            reasons.append(f'RSI {rsi_val:.1f}')
+            diag['retest_15m_pass'] = True
+        elif mom_ok:
+            mode = 'MOMENTUM'
+            score += 55
+            reasons.append(f'Mom {side}')
+            reasons.append(f'Pivot P {_fmt_ref(piv["P"])}')
+            reasons.append(f'Vol {rv_15:.2f}x')
+            diag['retest_15m_pass'] = True
+        else:
+            if not (hit_lvl or in_fib):
+                return None, f'خارج مناطق Pivot/Fib وزخم {side}', 0
+            if not rej_ok:
+                return None, f'لا يوجد ذيل رفض أو اندفاع حجم لـ {side}', 25
+            return None, f'الزخم/RSI غير مكتمل لـ {side}', 40
+
+        if rv_15 >= self.min_rvol or rv_4h >= self.min_rvol:
+            score += 15
+            diag['rvol_4h_pass'] = True
+            reasons.append(f'RVOL {rv_15:.2f}x')
+        else:
+            return None, f'حجم ضعيف ({rv_15:.2f}x)', score
+
         if vol >= self.preferred_liquidity_usd:
             score += 10
         elif self.entry_min_liquidity_usd > 0 and vol < self.entry_min_liquidity_usd:
-            return None, f'سيولة أقل من حد الدخول ({self.entry_min_liquidity_usd/1e6:.1f}M): مراقبة فقط', score
+            return None, f'سيولة أقل من حد الدخول ({self.entry_min_liquidity_usd/1e6:.1f}M)', score
 
         if btc_bullish is not None and ((side == 'LONG' and not btc_bullish) or (side == 'SHORT' and btc_bullish)):
             score -= 5
@@ -228,12 +243,11 @@ class StrategyEngine:
         if counter_trend and not self.allow_counter_trend:
             return None, 'عكس الاتجاه اليومي غير مفعّل', score
 
-        score = min(100, max(0, score))
+        score = min(100, max(0, score + 10))
         required = max(self.min_score, self.counter_trend_min_score) if counter_trend else self.min_score
         if score < required:
             return None, f'الدرجة {score} أقل من {required}', score
 
-        # 6) وقف وأهداف ارتدادية
         if side == 'LONG':
             sl = min(float(ml.iloc[-4:].min()), piv['S2'] if px > piv['S2'] else fib['lo']) * 0.996
             risk = (px - sl) / px * 100.0
@@ -259,12 +273,12 @@ class StrategyEngine:
             return None, 'R:R أو أهداف غير صالحة', score
 
         pad = px * 0.003
-        regime = f'REJECTION_{side}' + ('_COUNTER_1D' if counter_trend else '_ALIGNED')
+        regime = f'{mode}_{side}' + ('_COUNTER_1D' if counter_trend else '_ALIGNED')
         payload = {
             'signal_id': uuid.uuid4().hex[:16],
             'direction': side,
             'score': score,
-            'setup_type': 'REJECTION_PIVOT_FIB',
+            'setup_type': f'{mode}_PIVOT_FIB',
             'timeframe': '1D/4H/1H/15M',
             'entry_low': round(px - pad, 10),
             'entry_high': round(px + pad, 10),
@@ -301,67 +315,3 @@ class StrategyEngine:
         order_book=None,
         change_24h_pct=None,
         volume_24h_usd=None,
-    ):
-        diag = {'retest_15m_pass': False, 'rvol_4h_pass': False}
-        if str(asset_type).lower() != 'crypto':
-            return self._wait(0, 'الأصل ليس عقد كريبتو USDT مؤهل', diag=diag)
-        if volume_24h_usd is None:
-            return self._wait(0, 'حجم تداول 24 ساعة غير متاح', diag=diag)
-        try:
-            vol = float(volume_24h_usd)
-        except Exception:
-            return self._wait(0, 'بيانات السيولة غير صالحة', diag=diag)
-        if not math.isfinite(vol) or vol < self.min_liquidity_usd:
-            return self._wait(0, f'مستبعد: سيولة أقل من {self.min_liquidity_usd/1e6:.1f}M USD', diag=diag)
-
-        frames = {
-            k: self._closed_df(self.prepare_dataframe(v))
-            for k, v in [('1D', ohlcv_daily), ('4H', ohlcv_4h), ('1H', ohlcv_1h), ('15M', ohlcv_15m)]
-        }
-        need = {'1D': 60, '4H': 60, '1H': 50, '15M': 35}
-        for k, n in need.items():
-            if len(frames[k]) < n:
-                return self._wait(
-                    float(frames['4H'].close.iloc[-1]) if len(frames['4H']) else 0,
-                    f'بيانات {k} غير كافية ({len(frames[k])}/{n})',
-                    diag=diag,
-                )
-
-        d, h4, h1, m15 = [frames[k] for k in ('1D', '4H', '1H', '15M')]
-        px = float(m15.close.iloc[-1])
-        order = ('LONG', 'SHORT') if btc_bullish is not False else ('SHORT', 'LONG')
-        best_payload = None
-        best_why = 'لم تتكون إشارة'
-        best_stage_score = -1
-
-        for side in order:
-            side_diag = dict(diag)
-            payload, why, stage_score = self._eval_side(side, d, h4, h1, m15, vol, btc_bullish, side_diag)
-            if payload:
-                diag.update(side_diag)
-                if best_payload is None or payload['score'] > best_payload['score']:
-                    best_payload = payload
-            elif why and stage_score >= best_stage_score:
-                best_stage_score = stage_score
-                best_why = why
-                diag.update(side_diag)
-
-        if best_payload:
-            return best_payload['direction'], px, best_payload
-        return self._wait(px, best_why, diag=diag)
-
-    def calculate_risk_management(self, entry_price=None, stop_loss=None):
-        risk_amount = self.capital * self.default_risk_pct
-        out = {
-            'capital': round(self.capital, 2),
-            'risk_pct': round(self.default_risk_pct * 100, 2),
-            'risk_amount_usd': round(risk_amount, 2),
-            'max_stop_pct': self.max_stop_pct,
-        }
-        if entry_price and stop_loss:
-            dist = abs(float(entry_price) - float(stop_loss))
-            if dist > 0:
-                qty = risk_amount / dist
-                out['position_qty'] = round(qty, 6)
-                out['notional_usd'] = round(qty * float(entry_price), 2)
-        return out
