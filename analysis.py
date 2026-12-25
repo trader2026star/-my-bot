@@ -150,7 +150,7 @@ class StrategyEngine:
             },
         )
 
-    def _eval_side(self, side, d, h4, h1, m15, vol, btc_bullish, change_24h_pct, diag):
+    def _eval_side(self, side, d, h4, h1, m15, vol, btc_bullish, change_24h_pct, is_btc, diag):
         px = float(m15.close.iloc[-1])
         piv = self._pivots_from_daily(d)
         fib = self._fib_levels(h4, lookback=48)
@@ -175,7 +175,6 @@ class StrategyEngine:
                 self._wick_rejection(float(mo.iloc[-2]), float(mh.iloc[-2]), float(ml.iloc[-2]), float(mc.iloc[-2]), 'LONG')
             )
             osc_ok = (rsi_val <= 48) or (float(rsi_15.iloc[-1]) > float(rsi_15.iloc[-4]) and float(mc.iloc[-1]) < float(mc.iloc[-4]))
-            # مسار الزخم الصاعد (شبيه بـ CYPH / GWEI مع حجم اندفاعي)
             prev_hi_15 = float(mh.iloc[-10:-1].max())
             mom_ok = (
                 (float(mc.iloc[-1]) > float(mo.iloc[-1]))
@@ -234,7 +233,7 @@ class StrategyEngine:
         elif self.entry_min_liquidity_usd > 0 and vol < self.entry_min_liquidity_usd:
             return None, f'سيولة أقل من حد الدخول ({self.entry_min_liquidity_usd/1e6:.1f}M)', score
 
-        if btc_bullish is not None and ((side == 'LONG' and not btc_bullish) or (side == 'SHORT' and btc_bullish)):
+        if not is_btc and btc_bullish is not None and ((side == 'LONG' and not btc_bullish) or (side == 'SHORT' and btc_bullish)):
             score -= 5
             reasons.append('BTC counter (-5)')
 
@@ -315,6 +314,7 @@ class StrategyEngine:
         order_book=None,
         change_24h_pct=None,
         volume_24h_usd=None,
+        is_btc=False,
     ):
         diag = {'retest_15m_pass': False, 'rvol_4h_pass': False}
         if str(asset_type).lower() != 'crypto':
@@ -351,7 +351,7 @@ class StrategyEngine:
         for side in order:
             side_diag = dict(diag)
             payload, why, stage_score = self._eval_side(
-                side, d, h4, h1, m15, vol, btc_bullish, change_24h_pct, side_diag
+                side, d, h4, h1, m15, vol, btc_bullish, change_24h_pct, is_btc, side_diag
             )
             if payload:
                 diag.update(side_diag)
