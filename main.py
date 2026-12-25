@@ -24,7 +24,7 @@ STRATEGY_NAME = 'MY_EXPERT_MTF_PIVOT_FIB'
 STRATEGY_TITLE = 'MY EXPERT PIVOT+FIB (1D/4H/1H/15M)'
 
 # =====================================================================
-# متغيرات البيئة (Environment Variables) مع قيم افتراضية قابلة للتجاوز
+# متغيرات البيئة (Environment Variables) مع قيم افتراضية مضبوطة
 # =====================================================================
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
@@ -41,18 +41,18 @@ DISABLE_SCHEDULER = os.getenv('DISABLE_SCHEDULER', '0') == '1'
 BOT_CAPITAL = float(os.getenv('BOT_CAPITAL', '10000'))
 BOT_RISK_PER_TRADE = float(os.getenv('BOT_RISK_PER_TRADE', '.015'))
 
-BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '75'))
-AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '75'))
-COUNTER_TREND_MIN_SCORE = int(os.getenv('COUNTER_TREND_MIN_SCORE', '80'))
+BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '70'))
+AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '70'))
+COUNTER_TREND_MIN_SCORE = int(os.getenv('COUNTER_TREND_MIN_SCORE', '72'))
 SWEEP_LOOKBACK_4H = int(os.getenv('SWEEP_LOOKBACK_4H', '18'))
 BOS_LOOKBACK_1H = int(os.getenv('BOS_LOOKBACK_1H', '9'))
-MIN_RVOL = float(os.getenv('MIN_RVOL', '0.60'))
+MIN_RVOL = float(os.getenv('MIN_RVOL', '0.50'))
 MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '6.5'))
-MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '5000000'))
-ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000'))
-PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '20000000'))
+MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '3000000'))
+ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '3000000'))
+PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '15000000'))
 
-WATCHLIST_ALERTS = os.getenv('WATCHLIST_ALERTS', '1') == '1'
+WATCHLIST_ALERTS = os.getenv('WATCHLIST_ALERTS', '0') == '1'
 WATCH_COOLDOWN_SECONDS = int(os.getenv('WATCH_COOLDOWN_SECONDS', '14400'))
 WATCH_PRICE_DELTA_PCT = float(os.getenv('WATCH_PRICE_DELTA_PCT', '1.5'))
 EXCLUDE_NON_CRYPTO = os.getenv('EXCLUDE_NON_CRYPTO', '1') == '1'
@@ -71,6 +71,7 @@ PUMP_REQUIRE_FULL_SIGNAL = os.getenv('PUMP_REQUIRE_FULL_SIGNAL', '0') == '1'
 
 TP_ALERTS = os.getenv('TP_ALERTS', '1') == '1'
 MILESTONE_REPORT_EVERY = int(os.getenv('MILESTONE_REPORT_EVERY', '10'))
+MAX_PRICE_DRIFT_PCT = float(os.getenv('MAX_PRICE_DRIFT_PCT', '25.0'))
 
 SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '900'))
 COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
@@ -96,6 +97,7 @@ ENV_CONFIG = {
     'PRE_PUMP_ALERTS': int(PRE_PUMP_ALERTS),
     'TP_ALERTS': int(TP_ALERTS),
     'MILESTONE_REPORT_EVERY': MILESTONE_REPORT_EVERY,
+    'MAX_PRICE_DRIFT_PCT': MAX_PRICE_DRIFT_PCT,
     'DISABLE_SCHEDULER': int(DISABLE_SCHEDULER),
 }
 
@@ -465,6 +467,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
             btc_closes=closes,
             order_book=ob,
             volume_24h_usd=vol,
+            is_btc=(b == 'BTC'),
         )
         diag = (sig or {}).get('diag') or {}
         if counts is not None and not watchlist_only:
@@ -517,7 +520,10 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None, notify_reject=F
         if risk <= 0 or risk > MAX_STOP_PCT or len(tp) < 3:
             return _reject(counts, 'وقف/أهداف غير صالحة', 'risk')
 
-        live = t['price'] or closed_px
+        live = float(t['price'] or closed_px or 0)
+        if live <= 0 or (closed_px and abs(live - float(closed_px)) / float(closed_px) * 100.0 > MAX_PRICE_DRIFT_PCT):
+            return _reject(counts, 'سعر التيكر غير متطابق مع الشارت (كاش قديم)', 'price_sanity')
+
         sl = float(sig['stop_loss'])
         entry = float(sig['entry_price'])
         if (direction == 'LONG' and (live <= sl or live >= entry + (tp[0] - entry) * 0.85)) or (
@@ -672,7 +678,7 @@ def handle(data):
         return
     cmd = txt.split()[0].split('@')[0].lower()
     if cmd in ('/start', '/help'):
-        tg(f'{STRATEGY_TITLE}\n/scan /positions /stats /batch /health', chat)
+        tg(f'{STRATEGY_TITLE}\n/scan /positions /stats /batch /first10 /health', chat)
     elif cmd == '/health':
         tg('🟢 BOT ONLINE — ' + STRATEGY_TITLE, chat)
     elif cmd in ('/scan', '/gainers'):
@@ -684,7 +690,7 @@ def handle(data):
         hs = q('SELECT outcome,pnl FROM history ORDER BY id DESC LIMIT 100')
         wins = sum(x['outcome'] == 'WIN' for x in hs)
         tg(f'آخر {len(hs)} | نجاح {wins} | خسارة {len(hs)-wins} | صافي {sum(x["pnl"] for x in hs):.2f}%', chat)
-    elif cmd == '/batch':
+    elif cmd in ('/batch', '/first10'):
         tg(build_batch_report(max(1, MILESTONE_REPORT_EVERY)), chat)
     elif cmd == '/clearpos':
         q('DELETE FROM positions')
