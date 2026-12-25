@@ -4,7 +4,7 @@ import pandas as pd
 
 
 class StrategyEngine:
-    """محرك إشارات يدمج قواعد الانعكاس (LONG/SHORT) + حركة السعر (إشارات فقط)."""
+    """محرك استراتيجية هجينة: مستويات محورية (Pivot S1/R1/P) + فيبوناتشي + اختراق/انعكاس."""
 
     def __init__(
         self,
@@ -87,13 +87,6 @@ class StrategyEngine:
     def _ema(self, s, n):
         return s.ewm(span=n, adjust=False).mean()
 
-    def _rsi(self, s, period=14):
-        delta = s.diff()
-        gain = delta.clip(lower=0.0).ewm(alpha=1 / period, adjust=False).mean()
-        loss = (-delta.clip(upper=0.0)).ewm(alpha=1 / period, adjust=False).mean()
-        rs = gain / loss.replace(0.0, 1e-12)
-        return 100.0 - (100.0 / (1.0 + rs))
-
     def _htf_bias_4h(self, df):
         if df is None or len(df) < 55:
             return 'UNKNOWN'
@@ -101,31 +94,31 @@ class StrategyEngine:
         e = self._ema(c, 50).iloc[-1]
         return 'LONG' if c.iloc[-1] > e * 1.003 else 'SHORT' if c.iloc[-1] < e * 0.997 else 'NEUTRAL'
 
-    def _rolling_vwap(self, df, window=30):
-        q = df.tail(window)
-        v = q.volume.astype(float)
-        tp = (q.high + q.low + q.close) / 3.0
-        return float((tp * v).sum() / v.sum()) if v.sum() > 0 else float(tp.iloc[-1])
+    def _pivots_from_daily(self, d):
+        prev = d.iloc[-2]
+        h, l, c = float(prev.high), float(prev.low), float(prev.close)
+        p = (h + l + c) / 3.0
+        r1 = 2.0 * p - l
+        s1 = 2.0 * p - h
+        r2 = p + (h - l)
+        s2 = p - (h - l)
+        return {'P': p, 'R1': r1, 'S1': s1, 'R2': r2, 'S2': s2}
 
-    def _orderbook(self, ob, side):
-        try:
-            bids = ob['bids'][:10]
-            asks = ob['asks'][:10]
-            bd = sum(float(p) * float(q) for p, q, *_ in bids)
-            ad = sum(float(p) * float(q) for p, q, *_ in asks)
-            if not bids or not asks or bd + ad < 50000:
-                return False, 'دفتر أوامر ضعيف'
-            bb = float(bids[0][0])
-            ba = float(asks[0][0])
-            spread = (ba - bb) / bb * 100.0
-            if spread < 0 or spread > self.max_spread_pct:
-                return False, f'Spread {spread:.2f}% مرتفع'
-            ratio = bd / max(ad, 1e-9) if side == 'LONG' else ad / max(bd, 1e-9)
-            return ratio >= 0.95, f'OB ratio {ratio:.2f}'
-        except Exception:
-            return False, 'بيانات دفتر الأوامر غير متاحة'
+    def _fib_levels(self, df, lookback=40):
+        sub = df.tail(lookback)
+        hi = float(sub.high.max())
+        lo = float(sub.low.min())
+        rng = max(hi - lo, 1e-12)
+        return {
+            'hi': hi,
+            'lo': lo,
+            'f382': lo + rng * 0.382,
+            'f500': lo + rng * 0.500,
+            'f618': lo + rng * 0.618,
+            'f786': lo + rng * 0.786,
+        }
 
-    def _wait(self, px, why, regime='REVERSAL_PA', diag=None):
+    def _wait(self, px, why, regime='PIVOT_FIB', diag=None):
         return (
             'WAIT',
             float(px or 0),
@@ -139,150 +132,78 @@ class StrategyEngine:
             },
         )
 
-    def _reversal_candle(self, o, h, l, c, side):
-        rng = max(h - l, 1e-12)
-        body = abs(c - o)
-        if side == 'LONG':
-            lower_wick = min(o, c) - l
-            is_hammer = (lower_wick >= body * 1.8) and ((c - l) / rng >= 0.65)
-            is_bull_close = c > o and (body / rng >= 0.55)
-            return is_hammer or is_bull_close
-        upper_wick = h - max(o, c)
-        is_shooting_star = (upper_wick >= body * 1.8) and ((h - c) / rng >= 0.65)
-        is_bear_close = c < o and (body / rng >= 0.55)
-        return is_shooting_star or is_bear_close
-
-    def _rsi_divergence(self, close_s, rsi_s, side):
-        if len(close_s) < 16:
-            return False
-        if side == 'LONG':
-            p_prev = float(close_s.iloc[-14:-5].min())
-            p_last = float(close_s.iloc[-5:].min())
-            r_prev = float(rsi_s.iloc[-14:-5].min())
-            r_last = float(rsi_s.iloc[-5:].min())
-            return (p_last < p_prev) and (r_last > r_prev + 1.5) and (r_last < 52)
-        p_prev = float(close_s.iloc[-14:-5].max())
-        p_last = float(close_s.iloc[-5:].max())
-        r_prev = float(rsi_s.iloc[-14:-5].max())
-        r_last = float(rsi_s.iloc[-5:].max())
-        return (p_last > p_prev) and (r_last < r_prev - 1.5) and (r_last > 48)
-
-    def _eval_side(self, side, d, h4, h1, m15, vol, order_book, btc_bullish, diag):
+    def _eval_side(self, side, d, h4, h1, m15, vol, btc_bullish, diag):
         px = float(m15.close.iloc[-1])
-        score = 0
-        reasons = []
-
-        dc = d.close.astype(float)
-        de50 = float(self._ema(dc, 50).iloc[-1])
-        daily_bias = 'LONG' if dc.iloc[-1] > de50 else 'SHORT'
-        counter_trend = daily_bias != side
-        if counter_trend and not self.allow_counter_trend:
-            return None, f'اتجاه 1D يعاكس {side} والانعكاس غير مفعّل', 0
+        piv = self._pivots_from_daily(d)
+        fib = self._fib_levels(h4, lookback=40)
 
         h4_c = h4.close.astype(float)
-        h4_h = h4.high.astype(float)
-        h4_l = h4.low.astype(float)
-        ema50_4h = float(self._ema(h4_c, 50).iloc[-1])
-        vwap_4h = self._rolling_vwap(h4, 30)
+        ema21_4h = float(self._ema(h4_c, 21).iloc[-1])
+        ema55_4h = float(self._ema(h4_c, 55).iloc[-1])
 
         hc = h1.close.astype(float)
         hh = h1.high.astype(float)
         hl = h1.low.astype(float)
 
+        mc = m15.close.astype(float)
         mo = m15.open.astype(float)
         mh = m15.high.astype(float)
         ml = m15.low.astype(float)
-        mc = m15.close.astype(float)
-        ema20_15 = float(self._ema(mc, 20).iloc[-1])
 
-        # 1) منطقة HTF موسّعة (دعم/تجميع لـ LONG، مقاومة/توزيع لـ SHORT)
+        score = 0
+        reasons = []
+
+        # 1) اتجاه/توازن المتوسطات على 4H
         if side == 'LONG':
-            d_zone = float(d.low.iloc[-30:-1].min())
-            near_htf = (
-                float(h4_l.iloc[-self.sweep_lookback_4h:].min()) <= d_zone * 1.05
-                or float(h4_c.iloc[-1]) >= ema50_4h * 0.99
-                or float(h4_c.iloc[-1]) >= vwap_4h * 0.99
-            )
+            trend_ok = (px >= ema21_4h * 0.985) or (float(h4_c.iloc[-1]) >= piv['S1'] * 0.99)
         else:
-            d_zone = float(d.high.iloc[-30:-1].max())
-            near_htf = (
-                float(h4_h.iloc[-self.sweep_lookback_4h:].max()) >= d_zone * 0.95
-                or float(h4_c.iloc[-1]) <= ema50_4h * 1.01
-                or float(h4_c.iloc[-1]) <= vwap_4h * 1.01
-            )
-        if not near_htf:
-            return None, f'لا توجد منطقة HTF واضحة لـ {side}', 0
+            trend_ok = (px <= ema21_4h * 1.015) or (float(h4_c.iloc[-1]) <= piv['R1'] * 1.01)
+        if not trend_ok:
+            return None, f'4H لا يدعم {side} قرب EMA21/Pivot', 0
         score += 20
-        reasons.append(f'HTF zone ({side})')
+        reasons.append('4H EMA/Pivot alignment')
 
-        # 2) سحب سيولة 4H أو BOS/Breakout على 1H
-        swept_idx = None
-        start_j = max(19, len(h4) - self.sweep_lookback_4h)
-        for j in range(len(h4) - 1, start_j - 1, -1):
-            if side == 'LONG':
-                prior_l = float(h4_l.iloc[max(0, j - 20) : j].min())
-                if float(h4_l.iloc[j]) < prior_l and float(h4_c.iloc[j]) > prior_l:
-                    swept_idx = j
-                    break
-            else:
-                prior_h = float(h4_h.iloc[max(0, j - 20) : j].max())
-                if float(h4_h.iloc[j]) > prior_h and float(h4_c.iloc[j]) < prior_h:
-                    swept_idx = j
-                    break
-
+        # 2) تفاعل مع Pivot (S1/P/R1) أو منطقة فيبوناتشي (0.382 - 0.618)
+        tol = px * 0.018
         if side == 'LONG':
-            ref_1h = float(hh.iloc[-(self.bos_lookback_1h + 2) : -2].max())
-            bos_1h = float(hc.iloc[-1]) > ref_1h
+            near_pivot = any(abs(px - piv[k]) <= tol for k in ('S2', 'S1', 'P'))
+            near_fib = (fib['f382'] - tol) <= px <= (fib['f618'] + tol)
         else:
-            ref_1h = float(hl.iloc[-(self.bos_lookback_1h + 2) : -2].min())
-            bos_1h = float(hc.iloc[-1]) < ref_1h
+            near_pivot = any(abs(px - piv[k]) <= tol for k in ('P', 'R1', 'R2'))
+            near_fib = (fib['f382'] - tol) <= px <= (fib['f786'] + tol)
 
-        if swept_idx is None and not bos_1h:
-            return None, f'انتظار سحب سيولة 4H أو BOS 1H لـ {side}', score
+        if not (near_pivot or near_fib):
+            return None, f'السعر خارج مناطق Pivot/Fib لـ {side}', score
+        score += 25
+        reasons.append('Pivot+Fib zone')
+
+        # 3) تأكيد اختراق/كسر على 1H
+        ref_hi = float(hh.iloc[-(self.bos_lookback_1h + 2) : -2].max())
+        ref_lo = float(hl.iloc[-(self.bos_lookback_1h + 2) : -2].min())
+        breakout_1h = (float(hc.iloc[-1]) > ref_hi) if side == 'LONG' else (float(hc.iloc[-1]) < ref_lo)
+        if not breakout_1h:
+            return None, f'انتظار اختراق/كسر 1H لـ {side}', score
         score += 20
-        reasons.append('4H sweep' if swept_idx is not None else '1H BOS')
+        reasons.append('1H breakout')
 
-        # 3) شمعة انعكاسية + إعادة اختبار 15M
-        rev_ok = self._reversal_candle(
-            float(mo.iloc[-1]), float(mh.iloc[-1]), float(ml.iloc[-1]), float(mc.iloc[-1]), side
-        )
-        if side == 'LONG':
-            retest_ok = (float(ml.iloc[-5:].min()) <= ema20_15 * 1.005) and (float(mc.iloc[-1]) >= ema20_15 * 0.996)
-        else:
-            retest_ok = (float(mh.iloc[-5:].max()) >= ema20_15 * 0.995) and (float(mc.iloc[-1]) <= ema20_15 * 1.004)
-
-        if not (rev_ok and retest_ok):
-            return None, f'انتظار شمعة انعكاس وإعادة اختبار 15M لـ {side}', score
-        diag['reversal_candle'] = True
+        # 4) زخم وإغلاق شمعة 15M
+        candle_ok = (float(mc.iloc[-1]) > float(mo.iloc[-1])) if side == 'LONG' else (float(mc.iloc[-1]) < float(mo.iloc[-1]))
+        if not candle_ok:
+            return None, f'شمعة 15M لا تؤكد {side}', score
         diag['retest_15m_pass'] = True
-        score += 20
-        reasons.append('15M reversal + retest')
+        score += 15
+        reasons.append('15M momentum')
 
-        # 4) RSI Divergence
-        rsi_1h = self._rsi(hc, 14)
-        rsi_15 = self._rsi(mc, 14)
-        has_div = self._rsi_divergence(hc, rsi_1h, side) or self._rsi_divergence(mc, rsi_15, side)
-        if has_div:
-            diag['rsi_div'] = True
-            score += 15
-            reasons.append('RSI divergence (+15)')
-
-        # 5) تأكيد الحجم
-        avg_vol_4h = float(h4.volume.iloc[-21:-1].mean())
-        rv = float(h4.volume.iloc[-1]) / max(avg_vol_4h, 1e-12)
-        avg_vol_15 = float(m15.volume.iloc[-21:-1].mean())
-        rv_15 = float(m15.volume.iloc[-1]) / max(avg_vol_15, 1e-12)
-        if rv < self.min_rvol and rv_15 < 1.3:
-            return None, f'حجم ضعيف لـ {side} (4H {rv:.2f}x / 15M {rv_15:.2f}x)', score
+        # 5) حجم التداول (RVOL)
+        avg_vol = float(m15.volume.iloc[-21:-1].mean())
+        rv = float(m15.volume.iloc[-1]) / max(avg_vol, 1e-12)
+        if rv < self.min_rvol:
+            return None, f'حجم 15M ضعيف ({rv:.2f}x)', score
         diag['rvol_4h_pass'] = True
         score += 10
-        reasons.append(f'Volume {rv:.2f}x/{rv_15:.2f}x')
+        reasons.append(f'Vol {rv:.2f}x')
 
-        # 6) دفتر الأوامر + السيولة + BTC
-        ob_ok, ob_note = self._orderbook(order_book, side)
-        if ob_ok:
-            score += 5
-            reasons.append(ob_note)
+        # 6) سيولة وBTC
         if vol >= self.preferred_liquidity_usd:
             score += 5
         elif self.entry_min_liquidity_usd > 0 and vol < self.entry_min_liquidity_usd:
@@ -292,48 +213,51 @@ class StrategyEngine:
             score -= 5
             reasons.append('BTC counter (-5)')
 
+        daily_bear = float(d.close.iloc[-1]) < float(self._ema(d.close.astype(float), 50).iloc[-1])
+        counter_trend = (side == 'LONG' and daily_bear) or (side == 'SHORT' and not daily_bear)
+        if counter_trend and not self.allow_counter_trend:
+            return None, 'عكس الاتجاه اليومي غير مفعّل', score
+
         score = min(100, max(0, score))
         required = max(self.min_score, self.counter_trend_min_score) if counter_trend else self.min_score
         if score < required:
-            return None, f'الدرجة {score} أقل من المطلوب {required} لـ {side}', score
+            return None, f'الدرجة {score} أقل من {required}', score
 
-        # 7) وقف هيكلي + أهداف
+        # 7) وقف وأهداف مبنية على Pivot/Fib
         if side == 'LONG':
-            swing_low = float(h4_l.iloc[swept_idx]) if swept_idx is not None else float(ml.iloc[-8:].min())
-            sl = min(swing_low, float(ml.iloc[-6:].min())) * 0.998
+            sl = min(float(ml.iloc[-6:].min()), piv['S2'] if px > piv['S2'] else fib['lo']) * 0.997
             risk = (px - sl) / px * 100.0
             if sl >= px or risk <= 0 or risk > self.max_stop_pct:
                 return None, f'وقف LONG غير صالح ({risk:.2f}%)', score
             r_dist = px - sl
-            tp1 = px + r_dist * 1.0
-            tp2 = px + r_dist * 2.0
-            tp3 = max(float(hh.iloc[-24:-1].max()), px + r_dist * 3.0)
+            tp1 = max(px + r_dist * 1.2, piv['P'] if piv['P'] > px else px + r_dist * 1.2)
+            tp2 = max(tp1 * 1.01, piv['R1'] if piv['R1'] > tp1 else px + r_dist * 2.2)
+            tp3 = max(tp2 * 1.01, piv['R2'] if piv['R2'] > tp2 else px + r_dist * 3.2)
             rr = (tp2 - px) / r_dist
         else:
-            swing_high = float(h4_h.iloc[swept_idx]) if swept_idx is not None else float(mh.iloc[-8:].max())
-            sl = max(swing_high, float(mh.iloc[-6:].max())) * 1.002
+            sl = max(float(mh.iloc[-6:].max()), piv['R2'] if px < piv['R2'] else fib['hi']) * 1.003
             risk = (sl - px) / px * 100.0
             if sl <= px or risk <= 0 or risk > self.max_stop_pct:
                 return None, f'وقف SHORT غير صالح ({risk:.2f}%)', score
             r_dist = sl - px
-            tp1 = px - r_dist * 1.0
-            tp2 = px - r_dist * 2.0
-            tp3 = min(float(hl.iloc[-24:-1].min()), px - r_dist * 3.0)
+            tp1 = min(px - r_dist * 1.2, piv['P'] if piv['P'] < px else px - r_dist * 1.2)
+            tp2 = min(tp1 * 0.99, piv['S1'] if piv['S1'] < tp1 else px - r_dist * 2.2)
+            tp3 = min(tp2 * 0.99, piv['S2'] if piv['S2'] < tp2 else px - r_dist * 3.2)
             rr = (px - tp2) / r_dist
 
-        if rr < 2.0 or min(tp1, tp2, tp3) <= 0:
-            return None, f'R:R أو أهداف غير صالحة لـ {side}', score
+        if rr < 1.8 or min(tp1, tp2, tp3) <= 0:
+            return None, 'R:R أو أهداف غير صالحة', score
 
-        zone_pad = px * 0.003
-        regime = f'REVERSAL_{side}_COUNTER_1D' if counter_trend else f'REVERSAL_{side}_ALIGNED'
+        pad = px * 0.003
+        regime = f'PIVOT_FIB_{side}' + ('_COUNTER_1D' if counter_trend else '_ALIGNED')
         payload = {
             'signal_id': uuid.uuid4().hex[:16],
             'direction': side,
             'score': score,
-            'setup_type': 'BOTTOM_TOP_REVERSAL_PA',
+            'setup_type': 'PIVOT_FIB_BREAKOUT',
             'timeframe': '1D/4H/1H/15M',
-            'entry_low': round(px - zone_pad, 10),
-            'entry_high': round(px + zone_pad, 10),
+            'entry_low': round(px - pad, 10),
+            'entry_high': round(px + pad, 10),
             'entry_price': round(px, 10),
             'stop_loss': round(sl, 10),
             'take_profits': [round(tp1, 10), round(tp2, 10), round(tp3, 10)],
@@ -368,7 +292,7 @@ class StrategyEngine:
         change_24h_pct=None,
         volume_24h_usd=None,
     ):
-        diag = {'retest_15m_pass': False, 'rvol_4h_pass': False, 'rsi_div': False, 'reversal_candle': False}
+        diag = {'retest_15m_pass': False, 'rvol_4h_pass': False}
         if str(asset_type).lower() != 'crypto':
             return self._wait(0, 'الأصل ليس عقد كريبتو USDT مؤهل', diag=diag)
         if volume_24h_usd is None:
@@ -395,7 +319,6 @@ class StrategyEngine:
 
         d, h4, h1, m15 = [frames[k] for k in ('1D', '4H', '1H', '15M')]
         px = float(m15.close.iloc[-1])
-
         order = ('LONG', 'SHORT') if btc_bullish is not False else ('SHORT', 'LONG')
         best_payload = None
         best_why = 'لم تتكون إشارة'
@@ -403,7 +326,7 @@ class StrategyEngine:
 
         for side in order:
             side_diag = dict(diag)
-            payload, why, stage_score = self._eval_side(side, d, h4, h1, m15, vol, order_book, btc_bullish, side_diag)
+            payload, why, stage_score = self._eval_side(side, d, h4, h1, m15, vol, btc_bullish, side_diag)
             if payload:
                 diag.update(side_diag)
                 if best_payload is None or payload['score'] > best_payload['score']:
