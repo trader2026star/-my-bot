@@ -5,7 +5,6 @@ import re
 import sqlite3
 import threading
 import time
-import uuid
 import warnings
 from collections import deque
 
@@ -17,11 +16,11 @@ from analysis import StrategyEngine
 
 warnings.filterwarnings('ignore', category=FutureWarning)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
-log = logging.getLogger('DR_EMRAN_BOT')
+log = logging.getLogger('SMC_FIB_BOT')
 app = Flask(__name__)
 
-STRATEGY_NAME = 'DR_EMRAN_STRATEGY'
-STRATEGY_TITLE = 'DR EMRAN (4H/1H/15M)'
+STRATEGY_NAME = 'SMC_GOLDEN_FIB'
+STRATEGY_TITLE = 'SMC FIB (1D/4H/1H/15M)'
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '').strip()
@@ -29,7 +28,7 @@ ALLOWED_CHAT_IDS = {x.strip() for x in os.getenv('ALLOWED_CHAT_IDS', '').split('
 if TELEGRAM_CHAT_ID:
     ALLOWED_CHAT_IDS.add(TELEGRAM_CHAT_ID)
 
-DB_PATH = os.getenv('DB_PATH', '/tmp/dr_emran_bot.db')
+DB_PATH = os.getenv('DB_PATH', '/tmp/smc_fib_bot.db')
 WEBHOOK_URL = (os.getenv('WEBHOOK_URL') or os.getenv('RENDER_EXTERNAL_URL') or '').strip().rstrip('/')
 PORT = int(os.getenv('PORT', '5000'))
 DISABLE_SCHEDULER = os.getenv('DISABLE_SCHEDULER', '0') == '1'
@@ -37,7 +36,9 @@ DISABLE_SCHEDULER = os.getenv('DISABLE_SCHEDULER', '0') == '1'
 BOT_CAPITAL = float(os.getenv('BOT_CAPITAL', '10000'))
 BOT_RISK_PER_TRADE = float(os.getenv('BOT_RISK_PER_TRADE', '0.015'))
 MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '70'))
+MIN_STOP_PCT = float(os.getenv('MIN_STOP_PCT', '1.0'))
 MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '6.5'))
+MAX_RR = float(os.getenv('MAX_RR', '6.0'))
 MIN_RVOL = float(os.getenv('MIN_RVOL', '0.50'))
 MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '3000000'))
 ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '3000000'))
@@ -62,6 +63,8 @@ engine = StrategyEngine(
     risk_per_trade=BOT_RISK_PER_TRADE,
     min_score=MIN_SCORE,
     max_stop_pct=MAX_STOP_PCT,
+    min_stop_pct=MIN_STOP_PCT,
+    max_rr=MAX_RR,
     min_rvol=MIN_RVOL,
     min_liquidity_usd=MIN_LIQUIDITY_USD,
     entry_min_liquidity_usd=ENTRY_MIN_LIQUIDITY_USD,
@@ -301,6 +304,8 @@ def maybe_send_first10_report():
 def analyze(sym, chat=None, manual=False, counts=None, bull=None, notify_reject=False):
     try:
         b = base_symbol(sym)
+        if not b:
+            return False
         if not manual and is_non_crypto(sym):
             return False
         t = ticker(b, force=manual)
@@ -360,13 +365,14 @@ def analyze(sym, chat=None, manual=False, counts=None, bull=None, notify_reject=
                     return False
 
         rm = engine.calculate_risk_management(entry, sl)
+        regime = (sig.get('details') or {}).get('regime', '')
         msg = (
             f'⚡ <b>{STRATEGY_TITLE} — {direction}</b>\n━━━━━━━━━━━━━━━━━━\n'
             f'💎 <b>{b}/USDT</b> | السعر: <code>{_fmt_price(live)}</code> | ⭐ <code>{score}/100</code>\n'
             f'📍 الدخول: <code>{_fmt_price(sig["entry_low"])} - {_fmt_price(sig["entry_high"])}</code>\n'
             f'🛑 الوقف: <code>{_fmt_price(sl)}</code> ({risk:.2f}%) | مخاطرة: <code>${rm.get("risk_amount_usd", 0)}</code>\n'
             f'🥇 TP1: <code>{_fmt_price(tp[0])}</code> | 🥈 TP2: <code>{_fmt_price(tp[1])}</code> | 🏆 TP3: <code>{_fmt_price(tp[2])}</code>\n'
-            f'⚖️ R:R: <code>{sig.get("rr_ratio")}</code>\n🧠 {sig.get("reason", "")}'
+            f'⚖️ R:R: <code>{sig.get("rr_ratio")}</code> | 🧭 <code>{regime}</code>\n🧠 {sig.get("reason", "")}'
         )
         if tg(msg, chat):
             now = time.time()
@@ -402,8 +408,7 @@ def monitor():
                 pnl = (px - entry) / entry * 100.0
                 if px <= sl:
                     action = 'STOP'
-                    if stage in ('TP1', 'TP2'):
-                        pnl = (sl - entry) / entry * 100.0
+                    pnl = (sl - entry) / entry * 100.0 if stage in ('TP1', 'TP2') else max((sl - entry) / entry * 100.0, -MAX_STOP_PCT)
                 elif px >= p['tp3']:
                     action, pnl = 'TP3', (p['tp3'] - entry) / entry * 100.0
                 elif px >= p['tp2'] and stage in ('NEW', 'TP1'):
@@ -414,8 +419,7 @@ def monitor():
                 pnl = (entry - px) / entry * 100.0
                 if px >= sl:
                     action = 'STOP'
-                    if stage in ('TP1', 'TP2'):
-                        pnl = (entry - sl) / entry * 100.0
+                    pnl = (entry - sl) / entry * 100.0 if stage in ('TP1', 'TP2') else max((entry - sl) / entry * 100.0, -MAX_STOP_PCT)
                 elif px <= p['tp3']:
                     action, pnl = 'TP3', (entry - p['tp3']) / entry * 100.0
                 elif px <= p['tp2'] and stage in ('NEW', 'TP1'):
@@ -486,35 +490,37 @@ def handle(data):
     txt = (m.get('text') or '').strip()
     if not chat or not txt or (ALLOWED_CHAT_IDS and str(chat) not in ALLOWED_CHAT_IDS):
         return
-    cmd = txt.split()[0].split('@')[0].lower()
-    if cmd in ('/start', '/help'):
-        tg(f'{STRATEGY_TITLE}\n/scan /positions /stats /first10 /tp /clearpos /health', chat)
-    elif cmd == '/health':
-        tg('🟢 BOT ONLINE — ' + STRATEGY_TITLE, chat)
-    elif cmd in ('/scan', '/gainers'):
-        threading.Thread(target=run_scan, args=(chat,), daemon=True).start()
-    elif cmd == '/positions':
-        ps = q('SELECT * FROM positions')
-        tg('\n'.join([f'{p["symbol"]} {p["direction"]} entry {p["entry"]} SL {p["sl"]} [{p["stage"]}]' for p in ps]) or 'لا توجد صفقات متابعة.', chat)
-    elif cmd == '/stats':
-        hs = q('SELECT outcome,pnl FROM history ORDER BY id DESC LIMIT 100')
-        wins = sum(x['outcome'] == 'WIN' for x in hs)
-        tg(f'آخر {len(hs)} | نجاح {wins} | خسارة {len(hs) - wins} | صافي {sum(x["pnl"] for x in hs):.2f}%', chat)
-    elif cmd in ('/batch', '/first10'):
-        tg(build_batch_report(max(1, MILESTONE_REPORT_EVERY)), chat)
-    elif cmd == '/tp':
-        hits = q('SELECT symbol,direction,stage,pnl FROM tp_hits ORDER BY id DESC LIMIT 20')
-        total = int((q('SELECT COUNT(*) AS cnt FROM tp_hits', one=True) or {'cnt': 0})['cnt'] or 0)
-        lines = [f'🎯 <b>الأهداف المتحققة ({total})</b>']
-        lines.extend([f'• {h["symbol"]} {h["direction"]} [{h["stage"]}] <code>{float(h["pnl"] or 0):+.2f}%</code>' for h in hits])
-        tg('\n'.join(lines) if hits else 'لا توجد أهداف متحققة بعد.', chat)
-    elif cmd == '/clearpos':
-        q('DELETE FROM positions')
-        tg('تم مسح الصفقات المتابعة.', chat)
-    elif cmd.startswith('/'):
-        tg(f'أمر غير معروف: {cmd}', chat)
-    else:
-        analyze(txt.split()[0], chat, manual=True, notify_reject=True)
+    raw_cmd = txt.split()[0].split('@')[0].lower()
+    if raw_cmd.startswith('/'):
+        cmd = raw_cmd
+        if cmd in ('/start', '/help'):
+            tg(f'{STRATEGY_TITLE}\n/scan /positions /stats /first10 /batch /tp /clearpos /health', chat)
+        elif cmd == '/health':
+            tg('🟢 BOT ONLINE — ' + STRATEGY_TITLE, chat)
+        elif cmd in ('/scan', '/gainers'):
+            threading.Thread(target=run_scan, args=(chat,), daemon=True).start()
+        elif cmd == '/positions':
+            ps = q('SELECT * FROM positions')
+            tg('\n'.join([f'{p["symbol"]} {p["direction"]} entry {_fmt_price(p["entry"])} SL {_fmt_price(p["sl"])} [{p["stage"]}]' for p in ps]) or 'لا توجد صفقات متابعة.', chat)
+        elif cmd == '/stats':
+            hs = q('SELECT outcome,pnl FROM history ORDER BY id DESC LIMIT 100')
+            wins = sum(x['outcome'] == 'WIN' for x in hs)
+            tg(f'آخر {len(hs)} | نجاح {wins} | خسارة {len(hs) - wins} | صافي {sum(x["pnl"] for x in hs):+.2f}%', chat)
+        elif cmd in ('/batch', '/first10'):
+            tg(build_batch_report(max(1, MILESTONE_REPORT_EVERY)), chat)
+        elif cmd == '/tp':
+            hits = q('SELECT symbol,direction,stage,pnl FROM tp_hits ORDER BY id DESC LIMIT 20')
+            total = int((q('SELECT COUNT(*) AS cnt FROM tp_hits', one=True) or {'cnt': 0})['cnt'] or 0)
+            lines = [f'🎯 <b>الأهداف المتحققة ({total})</b>']
+            lines.extend([f'• {h["symbol"]} {h["direction"]} [{h["stage"]}] <code>{float(h["pnl"] or 0):+.2f}%</code>' for h in hits])
+            tg('\n'.join(lines) if hits else 'لا توجد أهداف متحققة بعد.', chat)
+        elif cmd == '/clearpos':
+            q('DELETE FROM positions')
+            tg('تم مسح الصفقات المتابعة.', chat)
+        else:
+            tg(f'أمر غير معروف: {cmd}', chat)
+        return
+    analyze(txt.split()[0], chat, manual=True, notify_reject=True)
 
 
 @app.route('/')
