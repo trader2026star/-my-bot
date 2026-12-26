@@ -4,7 +4,7 @@ import pandas as pd
 
 
 class StrategyEngine:
-    """محرك استراتيجية Dr_Emran: ارتداد MA/دعم-مقاومة + Fib 4H + زخم 1H/15M."""
+    """محرك استراتيجية Dr_Emran المضبوط: ارتداد MA/دعم-مقاومة + Fib 4H + فلاتر ضد الارتداد."""
 
     def __init__(
         self,
@@ -12,6 +12,8 @@ class StrategyEngine:
         risk_per_trade=0.015,
         min_score=70,
         max_stop_pct=6.5,
+        min_stop_pct=1.0,
+        max_rr=6.0,
         min_rvol=0.50,
         min_liquidity_usd=3e6,
         entry_min_liquidity_usd=3e6,
@@ -22,6 +24,8 @@ class StrategyEngine:
         self.default_risk_pct = r / 100.0 if r > 1.0 else r
         self.min_score = int(min_score or 70)
         self.max_stop_pct = float(max_stop_pct or 6.5)
+        self.min_stop_pct = float(min_stop_pct or 1.0)
+        self.max_rr = float(max_rr or 6.0)
         self.min_rvol = float(min_rvol or 0.50)
         self.min_liquidity_usd = float(min_liquidity_usd or 0.0)
         self.entry_min_liquidity_usd = float(entry_min_liquidity_usd or 0.0)
@@ -110,7 +114,6 @@ class StrategyEngine:
         mo = m15.open.astype(float)
         mh = m15.high.astype(float)
         ml = m15.low.astype(float)
-        hc = h1.close.astype(float)
         hl = h1.low.astype(float)
         hh = h1.high.astype(float)
 
@@ -134,7 +137,7 @@ class StrategyEngine:
             reasons.append('MA/Fib zone')
 
             pulse_or_rebound = (
-                (float(mc.iloc[-1]) > float(mo.iloc[-1]) and rvol >= max(1.3, self.min_rvol * 2.0))
+                (float(mc.iloc[-1]) > float(mo.iloc[-1]) and rvol >= max(1.5, self.min_rvol * 2.0))
                 or (float(ml.iloc[-1]) <= float(hl.iloc[-2]) * 1.005 and float(mc.iloc[-1]) > float(mo.iloc[-1]))
             )
             if not pulse_or_rebound:
@@ -148,7 +151,7 @@ class StrategyEngine:
 
             sl = min(float(hl.iloc[-1]) * 0.994, float(ml.iloc[-4:].min()) * 0.995)
             risk = (px - sl) / px * 100.0
-            if sl >= px or risk <= 0 or risk > self.max_stop_pct:
+            if sl >= px or risk < self.min_stop_pct or risk > self.max_stop_pct:
                 return None, f'وقف LONG غير صالح ({risk:.2f}%)', score
             dist = px - sl
             tp1 = max(px + dist * 1.2, lvl['fib_618'] if lvl['fib_618'] > px * 1.01 else px + dist * 1.2)
@@ -156,6 +159,10 @@ class StrategyEngine:
             tp3 = max(tp2 * 1.015, px + dist * 3.0)
             rr = (tp2 - px) / dist
         else:
+            # فلتر حماية SHORT ضد ارتداد البيتكوين
+            if not is_btc and btc_bullish is True and rvol < 2.0:
+                return None, 'فلتر حماية SHORT: BTC صاعد وRVOL أقل من 2.0x', 0
+
             near_zone = (
                 abs(px - lvl['sma200']) / max(px, 1e-12) <= 0.045
                 or (lvl['fib_618'] * 0.96 <= px <= lvl['hi'] * 1.04)
@@ -167,7 +174,7 @@ class StrategyEngine:
             reasons.append('MA/Fib zone')
 
             drop_or_reject = (
-                (float(mc.iloc[-1]) < float(mo.iloc[-1]) and rvol >= max(1.3, self.min_rvol * 2.0))
+                (float(mc.iloc[-1]) < float(mo.iloc[-1]) and rvol >= max(1.5, self.min_rvol * 2.0))
                 or (float(mh.iloc[-1]) >= float(hh.iloc[-2]) * 0.995 and float(mc.iloc[-1]) < float(mo.iloc[-1]))
             )
             if not drop_or_reject:
@@ -181,7 +188,7 @@ class StrategyEngine:
 
             sl = max(float(hh.iloc[-1]) * 1.006, float(mh.iloc[-4:].max()) * 1.005)
             risk = (sl - px) / px * 100.0
-            if sl <= px or risk <= 0 or risk > self.max_stop_pct:
+            if sl <= px or risk < self.min_stop_pct or risk > self.max_stop_pct:
                 return None, f'وقف SHORT غير صالح ({risk:.2f}%)', score
             dist = sl - px
             tp1 = min(px - dist * 1.2, lvl['fib_382'] if lvl['fib_382'] < px * 0.99 else px - dist * 1.2)
@@ -200,8 +207,8 @@ class StrategyEngine:
                 reasons.append('BTC -5')
 
         score = min(100, max(0, score))
-        if score < self.min_score or rr < 1.5 or min(tp1, tp2, tp3) <= 0:
-            return None, f'الدرجة {score} أو R:R غير كافٍ', score
+        if score < self.min_score or rr < 1.5 or rr > self.max_rr or min(tp1, tp2, tp3) <= 0:
+            return None, f'الدرجة {score} أو R:R ({rr:.2f}) خارج النطاق', score
 
         pad = px * 0.003
         return {
