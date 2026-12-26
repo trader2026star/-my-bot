@@ -1,10 +1,11 @@
 import math
 import uuid
+import numpy as np
 import pandas as pd
 
 
 class StrategyEngine:
-    """محرك استراتيجية Dr_Emran المضبوط: ارتداد MA/دعم-مقاومة + Fib 4H + فلاتر ضد الارتداد."""
+    """محرك SMC + Golden Fib (1D/4H/1H/15M) مع فلاتر EMA50 وVWAP."""
 
     def __init__(
         self,
@@ -70,30 +71,97 @@ class StrategyEngine:
             return pd.DataFrame()
         return df.iloc[:-1].copy().reset_index(drop=True)
 
-    def _sma(self, s, n):
-        return s.rolling(n, min_periods=max(1, n // 2)).mean()
+    def _ema(self, s, n):
+        return s.astype(float).ewm(span=n, adjust=False).mean()
 
-    def _rsi(self, s, n=14):
-        delta = s.diff()
-        gain = delta.clip(lower=0.0).ewm(alpha=1.0 / n, adjust=False).mean()
-        loss = (-delta.clip(upper=0.0)).ewm(alpha=1.0 / n, adjust=False).mean()
-        rs = gain / loss.replace(0.0, 1e-12)
-        return 100.0 - (100.0 / (1.0 + rs))
+    def _vwap(self, df):
+        sub = df.tail(96)
+        tp = (sub.high + sub.low + sub.close) / 3.0
+        vol = sub.volume.replace(0.0, np.nan)
+        vwap = (tp * vol).sum() / vol.sum()
+        if not math.isfinite(float(vwap or 0.0)):
+            return float(sub.close.iloc[-1])
+        return float(vwap)
 
-    def _levels_4h(self, h4):
+    def _trend_1d(self, d1):
+        c = d1.close.astype(float)
+        ema50 = float(self._ema(c, 50).iloc[-1])
+        px = float(c.iloc[-1])
+        prev = float(c.iloc[-6]) if len(c) >= 6 else px
+        if px >= ema50 and px >= prev:
+            return 'BULL'
+        if px <= ema50 and px <= prev:
+            return 'BEAR'
+        return 'RANGE'
+
+    def _wave_4h(self, h4):
         sub = h4.tail(60)
         hi = float(sub.high.max())
         lo = float(sub.low.min())
+        hi_idx = int(sub.high.values.argmax())
+        lo_idx = int(sub.low.values.argmin())
+        wave = 'BULL' if lo_idx < hi_idx else 'BEAR'
         rng = max(hi - lo, 1e-12)
-        sma200 = float(self._sma(h4.close.astype(float), min(200, len(h4))).iloc[-1])
-        return {
-            'hi': hi,
-            'lo': lo,
-            'sma200': sma200,
-            'fib_382': lo + rng * 0.382,
-            'fib_618': lo + rng * 0.618,
-            'fib_786': lo + rng * 0.786,
-        }
+        if wave == 'BULL':
+            fibs = {
+                '0.500': hi - rng * 0.500,
+                '0.618': hi - rng * 0.618,
+                '0.705': hi - rng * 0.705,
+                '0.786': hi - rng * 0.786,
+            }
+        else:
+            fibs = {
+                '0.500': lo + rng * 0.500,
+                '0.618': lo + rng * 0.618,
+                '0.705': lo + rng * 0.705,
+                '0.786': lo + rng * 0.786,
+            }
+        return wave, hi, lo, fibs
+
+    def _smc_checks(self, side, h1, m15):
+        h_high = h1.high.astype(float)
+        h_low = h1.low.astype(float)
+        h_close = h1.close.astype(float)
+        h_open = h1.open.astype(float)
+
+        m_high = m15.high.astype(float)
+        m_low = m15.low.astype(float)
+        m_close = m15.close.astype(float)
+        m_open = m15.open.astype(float)
+
+        checks = {}
+        if side == 'LONG':
+            prev_low_4h_proxy = float(h_low.iloc[-12:-2].min())
+            sweep = bool(float(h_low.iloc[-1]) < prev_low_4h_proxy and float(h_close.iloc[-1]) > prev_low_4h_proxy)
+            bos = bool(float(m_close.iloc[-1]) > float(m_high.iloc[-8:-1].max()))
+            choch = bool(float(h_close.iloc[-1]) > float(h_high.iloc[-6:-1].max()) and float(h_open.iloc[-2]) > float(h_close.iloc[-2]))
+            fvg = bool(float(m_low.iloc[-1]) > float(m_high.iloc[-3]))
+            ob_idx = int((m_close.iloc[-12:-2] < m_open.iloc[-12:-2]).values.nonzero()[0][-1]) if (m_close.iloc[-12:-2] < m_open.iloc[-12:-2]).any() else None
+            ob = False
+            if ob_idx is not None:
+                ob_zone_lo = float(m_low.iloc[-12:-2].iloc[ob_idx])
+                ob_zone_hi = float(m_high.iloc[-12:-2].iloc[ob_idx])
+                ob = bool(float(m_low.iloc[-1]) <= ob_zone_hi * 1.003 and float(m_close.iloc[-1]) >= ob_zone_lo * 0.997)
+        else:
+            prev_high_proxy = float(h_high.iloc[-12:-2].max())
+            sweep = bool(float(h_high.iloc[-1]) > prev_high_proxy and float(h_close.iloc[-1]) < prev_high_proxy)
+            bos = bool(float(m_close.iloc[-1]) < float(m_low.iloc[-8:-1].min()))
+            choch = bool(float(h_close.iloc[-1]) < float(h_low.iloc[-6:-1].min()) and float(h_open.iloc[-2]) < float(h_close.iloc[-2]))
+            fvg = bool(float(m_high.iloc[-1]) < float(m_low.iloc[-3]))
+            ob_idx = int((m_close.iloc[-12:-2] > m_open.iloc[-12:-2]).values.nonzero()[0][-1]) if (m_close.iloc[-12:-2] > m_open.iloc[-12:-2]).any() else None
+            ob = False
+            if ob_idx is not None:
+                ob_zone_lo = float(m_low.iloc[-12:-2].iloc[ob_idx])
+                ob_zone_hi = float(m_high.iloc[-12:-2].iloc[ob_idx])
+                ob = bool(float(m_high.iloc[-1]) >= ob_zone_lo * 0.997 and float(m_close.iloc[-1]) <= ob_zone_hi * 1.003)
+
+        checks['sweep'] = sweep
+        checks['ob'] = ob
+        checks['fvg'] = fvg
+        checks['bos'] = bos
+        checks['choch'] = choch
+        checks['count'] = sum(1 for k in ('sweep', 'ob', 'fvg', 'bos', 'choch') if checks[k])
+        return checks
 
     def _wait(self, px, why):
         return (
@@ -103,114 +171,111 @@ class StrategyEngine:
                 'direction': 'WAIT',
                 'score': 0,
                 'reason': why,
-                'details': {'regime': 'DR_EMRAN_WAIT', 'risk_pct': 0.0},
+                'details': {'regime': 'SMC_FIB_WAIT', 'risk_pct': 0.0},
             },
         )
 
-    def _score_side(self, side, h4, h1, m15, vol, is_btc, btc_bullish):
+    def _evaluate_side(self, side, trend_1d, wave_4h, hi_4h, lo_4h, fibs, h1, m15, vol, is_btc, btc_bullish):
         px = float(m15.close.iloc[-1])
-        lvl = self._levels_4h(h4)
-        mc = m15.close.astype(float)
-        mo = m15.open.astype(float)
-        mh = m15.high.astype(float)
-        ml = m15.low.astype(float)
-        hl = h1.low.astype(float)
-        hh = h1.high.astype(float)
+        ema50_1h = float(self._ema(h1.close, 50).iloc[-1])
+        vwap_15m = self._vwap(m15)
 
-        rsi = float(self._rsi(mc, 14).iloc[-1])
-        sma20_15 = float(self._sma(mc, 20).iloc[-1])
         vol_avg = float(m15.volume.iloc[-21:-1].mean())
         rvol = float(m15.volume.iloc[-1]) / max(vol_avg, 1e-12)
+        smc = self._smc_checks(side, h1, m15)
 
-        reasons = []
-        score = 0
+        against_trend = (side == 'LONG' and trend_1d == 'BEAR') or (side == 'SHORT' and trend_1d == 'BULL')
+        strong_reversal = smc['choch'] and smc['sweep'] and (smc['bos'] or smc['fvg'])
+        if against_trend and not strong_reversal:
+            return None, f'عكس اتجاه 1D ({trend_1d}) بدون انعكاس قوي', 0
+
+        fib_vals = sorted(fibs.values())
+        fib_min, fib_max = fib_vals[0], fib_vals[-1]
+        in_fib_zone = (fib_min * 0.985) <= px <= (fib_max * 1.015)
 
         if side == 'LONG':
-            near_zone = (
-                abs(px - lvl['sma200']) / max(px, 1e-12) <= 0.045
-                or (lvl['fib_382'] * 0.96 <= px <= lvl['fib_786'] * 1.04)
-                or (px >= sma20_15 and float(mc.iloc[-1]) > float(mo.iloc[-1]))
-            )
-            if not near_zone:
-                return None, 'خارج مناطق SMA200/Fib/MA لـ LONG', 0
-            score += 35
-            reasons.append('MA/Fib zone')
-
-            pulse_or_rebound = (
-                (float(mc.iloc[-1]) > float(mo.iloc[-1]) and rvol >= max(1.5, self.min_rvol * 2.0))
-                or (float(ml.iloc[-1]) <= float(hl.iloc[-2]) * 1.005 and float(mc.iloc[-1]) > float(mo.iloc[-1]))
-            )
-            if not pulse_or_rebound:
-                return None, 'لا يوجد ارتداد أو اندفاع حجم لـ LONG', 35
-            score += 30
-            reasons.append('Rebound/Pulse')
-
-            if rsi <= 72:
-                score += 10
-                reasons.append(f'RSI {rsi:.1f}')
-
-            sl = min(float(hl.iloc[-1]) * 0.994, float(ml.iloc[-4:].min()) * 0.995)
-            risk = (px - sl) / px * 100.0
-            if sl >= px or risk < self.min_stop_pct or risk > self.max_stop_pct:
-                return None, f'وقف LONG غير صالح ({risk:.2f}%)', score
-            dist = px - sl
-            tp1 = max(px + dist * 1.2, lvl['fib_618'] if lvl['fib_618'] > px * 1.01 else px + dist * 1.2)
-            tp2 = max(tp1 * 1.015, lvl['hi'] * 0.98 if lvl['hi'] > tp1 * 1.01 else px + dist * 2.1)
-            tp3 = max(tp2 * 1.015, px + dist * 3.0)
-            rr = (tp2 - px) / dist
+            golden_lo = min(fibs['0.618'], fibs['0.705'])
+            golden_hi = max(fibs['0.618'], fibs['0.705'])
+            in_golden = (golden_lo * 0.992) <= px <= (golden_hi * 1.008)
         else:
-            # فلتر حماية SHORT ضد ارتداد البيتكوين
-            if not is_btc and btc_bullish is True and rvol < 2.0:
-                return None, 'فلتر حماية SHORT: BTC صاعد وRVOL أقل من 2.0x', 0
+            golden_lo = min(fibs['0.618'], fibs['0.705'])
+            golden_hi = max(fibs['0.618'], fibs['0.705'])
+            in_golden = (golden_lo * 0.992) <= px <= (golden_hi * 1.008)
 
-            near_zone = (
-                abs(px - lvl['sma200']) / max(px, 1e-12) <= 0.045
-                or (lvl['fib_618'] * 0.96 <= px <= lvl['hi'] * 1.04)
-                or (px <= sma20_15 and float(mc.iloc[-1]) < float(mo.iloc[-1]))
-            )
-            if not near_zone:
-                return None, 'خارج مناطق SMA200/Fib/MA لـ SHORT', 0
-            score += 35
-            reasons.append('MA/Fib zone')
+        if not in_fib_zone:
+            return None, f'خارج منطقة فيبوناتشي (0.500-0.786) لـ {side}', 0
 
-            drop_or_reject = (
-                (float(mc.iloc[-1]) < float(mo.iloc[-1]) and rvol >= max(1.5, self.min_rvol * 2.0))
-                or (float(mh.iloc[-1]) >= float(hh.iloc[-2]) * 0.995 and float(mc.iloc[-1]) < float(mo.iloc[-1]))
-            )
-            if not drop_or_reject:
-                return None, 'لا يوجد رفض أو هبوط بحجم لـ SHORT', 35
-            score += 30
-            reasons.append('Reject/Drop')
+        if smc['count'] < 2:
+            return None, f'تأكيدات SMC غير كافية ({smc["count"]}/5)', 25
 
-            if rsi >= 28:
-                score += 10
-                reasons.append(f'RSI {rsi:.1f}')
+        score = 30
+        reasons = ['Fib 0.5-0.786']
+        if in_golden:
+            score += 15
+            reasons.append('Golden 0.618-0.705')
 
-            sl = max(float(hh.iloc[-1]) * 1.006, float(mh.iloc[-4:].max()) * 1.005)
-            risk = (sl - px) / px * 100.0
-            if sl <= px or risk < self.min_stop_pct or risk > self.max_stop_pct:
-                return None, f'وقف SHORT غير صالح ({risk:.2f}%)', score
-            dist = sl - px
-            tp1 = min(px - dist * 1.2, lvl['fib_382'] if lvl['fib_382'] < px * 0.99 else px - dist * 1.2)
-            tp2 = min(tp1 * 0.985, lvl['lo'] * 1.02 if lvl['lo'] < tp1 * 0.99 else px - dist * 2.1)
-            tp3 = min(tp2 * 0.985, px - dist * 3.0)
-            rr = (px - tp2) / dist
+        for flag, label, pts in (
+            ('sweep', 'Sweep', 10),
+            ('ob', 'OB', 10),
+            ('fvg', 'FVG', 8),
+            ('bos', 'BOS', 8),
+            ('choch', 'CHoCH', 10),
+        ):
+            if smc[flag]:
+                score += pts
+                reasons.append(label)
 
-        if rvol < self.min_rvol:
-            return None, f'حجم منخفض ({rvol:.2f}x)', score
-        score += 10 if vol >= self.preferred_liquidity_usd else 5
-        reasons.append(f'Vol {rvol:.2f}x')
+        filter_ok = (px >= ema50_1h and px >= vwap_15m) if side == 'LONG' else (px <= ema50_1h and px <= vwap_15m)
+        if filter_ok:
+            score += 12
+            reasons.append('EMA50+VWAP')
+        elif (px >= ema50_1h) if side == 'LONG' else (px <= ema50_1h):
+            score += 6
+            reasons.append('EMA50')
 
-        if not is_btc and btc_bullish is not None:
+        if rvol >= self.min_rvol:
+            score += 5 if vol < self.preferred_liquidity_usd else 9
+            reasons.append(f'RVOL {rvol:.2f}x')
+
+        if against_trend:
+            score -= 8
+            reasons.append('Reversal')
+        elif not is_btc and btc_bullish is not None:
             if (side == 'LONG' and not btc_bullish) or (side == 'SHORT' and btc_bullish):
-                score -= 5
-                reasons.append('BTC -5')
+                score -= 6
+                reasons.append('BTC-Filter')
 
         score = min(100, max(0, score))
-        if score < self.min_score or rr < 1.5 or rr > self.max_rr or min(tp1, tp2, tp3) <= 0:
-            return None, f'الدرجة {score} أو R:R ({rr:.2f}) خارج النطاق', score
+        if score < self.min_score:
+            return None, f'الدرجة {score} أقل من {self.min_score}', score
 
-        pad = px * 0.003
+        if side == 'LONG':
+            sl_cand = min(float(m15.low.iloc[-5:].min()) * 0.995, fibs['0.786'] * 0.992)
+            sl = sl_cand if sl_cand < px else px * (1.0 - self.min_stop_pct / 100.0)
+            risk = (px - sl) / px * 100.0
+            if sl >= px or risk < self.min_stop_pct or risk > self.max_stop_pct:
+                return None, f'وقف LONG خارج النطاق ({risk:.2f}%)', score
+            dist = px - sl
+            tp1 = max(px + dist * 1.5, fibs['0.500'] if fibs['0.500'] > px * 1.01 else px + dist * 1.5)
+            tp2 = max(tp1 * 1.015, hi_4h * 0.985 if hi_4h > tp1 * 1.01 else px + dist * 2.5)
+            tp3 = max(tp2 * 1.015, px + dist * 3.5)
+            rr = (tp2 - px) / dist
+        else:
+            sl_cand = max(float(m15.high.iloc[-5:].max()) * 1.005, fibs['0.786'] * 1.008)
+            sl = sl_cand if sl_cand > px else px * (1.0 + self.min_stop_pct / 100.0)
+            risk = (sl - px) / px * 100.0
+            if sl <= px or risk < self.min_stop_pct or risk > self.max_stop_pct:
+                return None, f'وقف SHORT خارج النطاق ({risk:.2f}%)', score
+            dist = sl - px
+            tp1 = min(px - dist * 1.5, fibs['0.500'] if fibs['0.500'] < px * 0.99 else px - dist * 1.5)
+            tp2 = min(tp1 * 0.985, lo_4h * 1.015 if lo_4h < tp1 * 0.99 else px - dist * 2.5)
+            tp3 = min(tp2 * 0.985, px - dist * 3.5)
+            rr = (px - tp2) / dist
+
+        if rr < 1.5 or rr > self.max_rr or min(tp1, tp2, tp3) <= 0:
+            return None, f'R:R ({rr:.2f}) خارج النطاق', score
+
+        pad = px * 0.0025
         return {
             'signal_id': uuid.uuid4().hex[:16],
             'direction': side,
@@ -223,7 +288,7 @@ class StrategyEngine:
             'rr_ratio': f'1 : {rr:.2f}',
             'reason': ' | '.join(reasons),
             'details': {
-                'regime': f'DR_EMRAN_{side} | {vol / 1e6:.1f}M',
+                'regime': f'1D:{trend_1d} | 4H:{wave_4h} | SMC:{smc["count"]}/5',
                 'risk_pct': round(risk, 2),
             },
         }, None, score
@@ -248,18 +313,24 @@ class StrategyEngine:
         if not math.isfinite(vol) or vol < self.min_liquidity_usd:
             return self._wait(0.0, f'سيولة أقل من {self.min_liquidity_usd / 1e6:.1f}M')
 
+        d1 = self._closed(self.prepare_dataframe(ohlcv_daily))
         h4 = self._closed(self.prepare_dataframe(ohlcv_4h))
         h1 = self._closed(self.prepare_dataframe(ohlcv_1h))
         m15 = self._closed(self.prepare_dataframe(ohlcv_15m))
-        if len(h4) < 50 or len(h1) < 30 or len(m15) < 30:
+        if len(d1) < 50 or len(h4) < 50 or len(h1) < 50 or len(m15) < 30:
             return self._wait(float(m15.close.iloc[-1]) if len(m15) else 0.0, 'بيانات غير كافية')
 
         px = float(m15.close.iloc[-1])
+        trend_1d = self._trend_1d(d1)
+        wave_4h, hi_4h, lo_4h, fibs = self._wave_4h(h4)
+
         best = None
         best_why = 'لا توجد فرصة'
         best_sc = -1
         for side in ('LONG', 'SHORT'):
-            payload, why, sc = self._score_side(side, h4, h1, m15, vol, is_btc, btc_bullish)
+            payload, why, sc = self._evaluate_side(
+                side, trend_1d, wave_4h, hi_4h, lo_4h, fibs, h1, m15, vol, is_btc, btc_bullish
+            )
             if payload and (best is None or payload['score'] > best['score']):
                 best = payload
             elif why and sc >= best_sc:
