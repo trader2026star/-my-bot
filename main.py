@@ -291,7 +291,8 @@ def analyze(sym, chat=None, manual=False, verbose=True, counts=None, btc=None, s
         fmt = lambda x: f'{float(x):.{d_fmt}f}'
 
         if shortlist is not None and score >= 45 and direction in ('PENDING_ZONE', 'WAIT'):
-            shortlist.append((score, b, direction, live, sig.get('reason', '')))
+            cand_dir = (sig or {}).get('candidate_direction') or (sig or {}).get('direction') or ''
+            shortlist.append((score, b, direction, cand_dir, live, (sig or {}).get('reason', '')))
 
         if direction == 'PENDING_ZONE' and manual and verbose and sig:
             msg = (
@@ -446,7 +447,10 @@ def run_scan(chat=None):
             summary = f'✅ انتهى الفحص. المفحوص: {stats["scanned_pairs"]} | الإشارات: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})'
             if shortlist:
                 shortlist.sort(key=lambda x: x[0], reverse=True)
-                top_lines = '\n'.join([f'• <b>{b}</b> ({st} | <code>{sc}/100</code>)' for sc, b, st, _, _ in shortlist[:5]])
+                top_lines = '\n'.join([
+                    f'• <b>{b}</b> {"🟢 LONG" if d == "LONG" else "🔴 SHORT" if d == "SHORT" else d} ({st} | <code>{sc}/100</code>)'
+                    for sc, b, st, d, _, _ in shortlist[:5]
+                ])
                 summary += f'\n\n👀 <b>أقرب العملات للتفعيل:</b>\n{top_lines}'
             tg(summary, chat)
     finally:
