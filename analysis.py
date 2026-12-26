@@ -1,358 +1,161 @@
-import math
-import uuid
+"""MY EXPERT Fibonacci Swing signal engine. Signal-only; never submits orders."""
+import logging, math, uuid
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+log = logging.getLogger('MtfProEngine')
 
 class StrategyEngine:
-    """محرك SMC + Golden Fib (1D/4H/1H/15M) مع فلاتر EMA50 وVWAP."""
+    def __init__(self, capital=10000.0, risk_per_trade=0.015, min_score=80,
+                 max_stop_pct=6.5, auto_min_score=80, max_auto_risk_pct=2.0,
+                 allow_counter_trend=False, min_adx=16.0, min_rvol=1.0,
+                 min_liquidity_usd=5_000_000, entry_min_liquidity_usd=10_000_000,
+                 preferred_liquidity_usd=20_000_000, **kwargs):
+        self.capital=max(float(capital or 10000),100)
+        r=float(risk_per_trade or .015); self.default_risk_pct=min(max(r/100 if r>1 else r,.001),.02)
+        cap=float(max_auto_risk_pct or 2); self.max_risk_cap_pct=min(max(cap/100 if cap>1 else cap,.001),.02)
+        self.risk_per_trade=self.default_risk_pct
+        self.min_score=max(60,min(100,int(min_score or 80))); self.auto_min_score=max(60,min(100,int(auto_min_score or 80)))
+        self.max_stop_pct=min(max(float(max_stop_pct or 6.5),.3),12)
+        self.allow_counter_trend=bool(allow_counter_trend); self.min_adx=float(min_adx); self.min_rvol=float(min_rvol)
+        self.min_volume_24h_usd=float(min_liquidity_usd); self.entry_min_liquidity_usd=float(entry_min_liquidity_usd)
+        self.preferred_liquidity_usd=float(preferred_liquidity_usd); self.min_tp2_rr=2.0
+        self.fee_rate=.0006; self.slippage_rate=.0005; self.funding_buffer_rate=.0004
+        self.news_filter_status='UNAVAILABLE'; self.oi_status='UNAVAILABLE'
 
-    def __init__(
-        self,
-        capital=10000.0,
-        risk_per_trade=0.015,
-        min_score=70,
-        max_stop_pct=6.5,
-        min_stop_pct=1.0,
-        max_rr=6.0,
-        min_rvol=0.50,
-        min_liquidity_usd=3e6,
-        entry_min_liquidity_usd=3e6,
-        preferred_liquidity_usd=15e6,
-    ):
-        self.capital = max(float(capital or 10000), 100.0)
-        r = float(risk_per_trade or 0.015)
-        self.default_risk_pct = r / 100.0 if r > 1.0 else r
-        self.min_score = int(min_score or 70)
-        self.max_stop_pct = float(max_stop_pct or 6.5)
-        self.min_stop_pct = float(min_stop_pct or 1.0)
-        self.max_rr = float(max_rr or 6.0)
-        self.min_rvol = float(min_rvol or 0.50)
-        self.min_liquidity_usd = float(min_liquidity_usd or 0.0)
-        self.entry_min_liquidity_usd = float(entry_min_liquidity_usd or 0.0)
-        self.preferred_liquidity_usd = float(preferred_liquidity_usd or 15e6)
-
-    def prepare_dataframe(self, bars):
-        cols = ['ts', 'open', 'high', 'low', 'close', 'volume']
-        if isinstance(bars, pd.DataFrame):
-            d = bars.copy()
-            if not set(cols).issubset(d.columns):
-                return pd.DataFrame(columns=cols)
-            return (
-                d[cols]
-                .apply(pd.to_numeric, errors='coerce')
-                .dropna()
-                .sort_values('ts')
-                .drop_duplicates('ts')
-                .reset_index(drop=True)
-            )
-        rows = []
-        for b in bars or []:
+    def prepare_dataframe(self,bars):
+        cols=['ts','open','high','low','close','volume']
+        if not isinstance(bars,list): return pd.DataFrame(columns=cols)
+        rows=[]
+        for b in bars:
             try:
-                if len(b) < 6:
-                    continue
-                x = list(map(float, b[:6]))
-                if not all(math.isfinite(z) for z in x) or min(x[1:5]) <= 0:
-                    continue
-                rows.append([x[0], x[1], max(x[2], x[1], x[4]), min(x[3], x[1], x[4]), x[4], max(0.0, x[5])])
-            except Exception:
-                continue
-        if not rows:
-            return pd.DataFrame(columns=cols)
-        return (
-            pd.DataFrame(rows, columns=cols)
-            .sort_values('ts')
-            .drop_duplicates('ts')
-            .reset_index(drop=True)
-        )
+                if len(b)<5: continue
+                ts,o,h,l,c=map(float,b[:5]); v=float(b[5] or 0) if len(b)>5 else 0
+                if not all(math.isfinite(x) for x in (ts,o,h,l,c,v)) or min(o,h,l,c)<=0: continue
+                rows.append([ts,o,max(h,o,c),min(l,o,c),c,max(v,0)])
+            except Exception: continue
+        return pd.DataFrame(rows,columns=cols).sort_values('ts').drop_duplicates('ts').reset_index(drop=True) if rows else pd.DataFrame(columns=cols)
 
-    def _closed(self, df):
-        if df is None or len(df) < 2:
-            return pd.DataFrame()
-        return df.iloc[:-1].copy().reset_index(drop=True)
+    def _closed_df(self,df):
+        if df is None or df.empty:return pd.DataFrame(columns=['ts','open','high','low','close','volume'])
+        return df.iloc[:-1].copy().reset_index(drop=True) if len(df)>1 else df.copy()
 
-    def _ema(self, s, n):
-        return s.astype(float).ewm(span=n, adjust=False).mean()
+    def calculate_ema(self,s,p): return pd.to_numeric(s,errors='coerce').ewm(span=max(1,int(p)),adjust=False).mean()
+    def _calculate_atr(self,df,period=14):
+        if df is None or len(df)<2:return pd.Series(dtype=float)
+        prev=df.close.shift(1).fillna(df.open)
+        tr=pd.concat([(df.high-df.low).abs(),(df.high-prev).abs(),(df.low-prev).abs()],axis=1).max(axis=1)
+        return tr.ewm(alpha=1/max(period,1),adjust=False).mean()
+    def _calculate_adx(self,df,period=14):
+        if df is None or len(df)<period+2:return 0.0
+        up=df.high.diff(); dn=-df.low.diff(); atr=self._calculate_atr(df,period).replace(0,np.nan)
+        plus=pd.Series(np.where((up>dn)&(up>0),up,0),index=df.index).ewm(alpha=1/period,adjust=False).mean()
+        minus=pd.Series(np.where((dn>up)&(dn>0),dn,0),index=df.index).ewm(alpha=1/period,adjust=False).mean()
+        pdi=100*plus/atr; mdi=100*minus/atr; dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan)
+        z=float(dx.ewm(alpha=1/period,adjust=False).mean().iloc[-1]); return round(z,2) if math.isfinite(z) else 0
+    def _tf_bias(self,df):
+        if df is None or len(df)<20:return 'NEUTRAL'
+        c=df.close; e20=self.calculate_ema(c,20).iloc[-1]; e50=self.calculate_ema(c,min(50,len(c))).iloc[-1]
+        return 'BULLISH' if c.iloc[-1]>e20>e50 else 'BEARISH' if c.iloc[-1]<e20<e50 else 'NEUTRAL'
+    def _htf_bias_4h(self,df):
+        b=self._tf_bias(df); return 'LONG' if b=='BULLISH' else 'SHORT' if b=='BEARISH' else 'NEUTRAL'
+    def _trend_4h_bias(self,df):
+        c=df.close; e20=self.calculate_ema(c,20).iloc[-1]; e50=self.calculate_ema(c,min(50,len(c))).iloc[-1]
+        e200=self.calculate_ema(c,min(200,len(c))).iloc[-1]; px=c.iloc[-1]
+        bull=e20>e50>e200 and px>e20; bear=e20<e50<e200 and px<e20
+        return {'bias':'BULLISH' if bull else 'BEARISH' if bear else self._tf_bias(df),'strong_bull':bull,'strong_bear':bear}
+    def _mtf_alignment_summary(self,d,h4,h1,m15=None):
+        vals=[self._tf_bias(x) for x in (d,h4,h1,m15)]
+        return {'d1_bias':vals[0],'h4_bias':vals[1],'h1_bias':vals[2],'m15_bias':vals[3],
+                'bull_count':sum(x=='BULLISH' for x in vals[:3]),'bear_count':sum(x=='BEARISH' for x in vals[:3]),
+                'summary':' | '.join(f'{k}:{v}' for k,v in zip(('1D','4H','1H','15M'),vals))}
+    def _momentum_metrics(self,df):
+        c=df.close; e8=self.calculate_ema(c,8).iloc[-1]; e21=self.calculate_ema(c,21).iloc[-1]
+        ret=(float(c.iloc[-1])/float(c.iloc[max(0,len(c)-5)])-1)*100
+        return {'bull_momentum':ret>.25 and c.iloc[-1]>e21,'bear_momentum':ret<-.25 and c.iloc[-1]<e21,
+                'ema_stack_bull':c.iloc[-1]>e8>e21,'ema_stack_bear':c.iloc[-1]<e8<e21,'ret_pct':ret}
 
-    def _vwap(self, df):
-        sub = df.tail(96)
-        tp = (sub.high + sub.low + sub.close) / 3.0
-        vol = sub.volume.replace(0.0, np.nan)
-        vwap = (tp * vol).sum() / vol.sum()
-        if not math.isfinite(float(vwap or 0.0)):
-            return float(sub.close.iloc[-1])
-        return float(vwap)
-
-    def _trend_1d(self, d1):
-        c = d1.close.astype(float)
-        ema50 = float(self._ema(c, 50).iloc[-1])
-        px = float(c.iloc[-1])
-        prev = float(c.iloc[-6]) if len(c) >= 6 else px
-        if px >= ema50 and px >= prev:
-            return 'BULL'
-        if px <= ema50 and px <= prev:
-            return 'BEAR'
-        return 'RANGE'
-
-    def _wave_4h(self, h4):
-        sub = h4.tail(60)
-        hi = float(sub.high.max())
-        lo = float(sub.low.min())
-        hi_idx = int(sub.high.values.argmax())
-        lo_idx = int(sub.low.values.argmin())
-        wave = 'BULL' if lo_idx < hi_idx else 'BEAR'
-        rng = max(hi - lo, 1e-12)
-        if wave == 'BULL':
-            fibs = {
-                '0.500': hi - rng * 0.500,
-                '0.618': hi - rng * 0.618,
-                '0.705': hi - rng * 0.705,
-                '0.786': hi - rng * 0.786,
-            }
+    def _evaluate_direction(self,direction,price,atr,adx,mtf,d1,h4,h1,m15,btc_bullish,volume_24h_usd):
+        long=direction=='LONG'; same='BULLISH' if long else 'BEARISH'; opposite='BEARISH' if long else 'BULLISH'
+        # Fibonacci impulse: use confirmed 4H swing range; LONG retraces high->low, SHORT low->high.
+        look=h4.iloc[-80:]; hi=float(look.high.max()); lo=float(look.low.min()); span=hi-lo
+        if span<=0:return None
+        if long:
+            fib50=hi-span*.50; fib618=hi-span*.618; zlo,zhi=sorted((fib618,fib50))
+            impulse_ok=float(h4.close.iloc[-1])>float(h4.close.iloc[max(0,len(h4)-20)]) and self._tf_bias(h4)!='BEARISH'
         else:
-            fibs = {
-                '0.500': lo + rng * 0.500,
-                '0.618': lo + rng * 0.618,
-                '0.705': lo + rng * 0.705,
-                '0.786': lo + rng * 0.786,
-            }
-        return wave, hi, lo, fibs
-
-    def _smc_checks(self, side, h1, m15):
-        h_high = h1.high.astype(float)
-        h_low = h1.low.astype(float)
-        h_close = h1.close.astype(float)
-        h_open = h1.open.astype(float)
-
-        m_high = m15.high.astype(float)
-        m_low = m15.low.astype(float)
-        m_close = m15.close.astype(float)
-        m_open = m15.open.astype(float)
-
-        checks = {}
-        if side == 'LONG':
-            prev_low_4h_proxy = float(h_low.iloc[-12:-2].min())
-            sweep = bool(float(h_low.iloc[-1]) < prev_low_4h_proxy and float(h_close.iloc[-1]) > prev_low_4h_proxy)
-            bos = bool(float(m_close.iloc[-1]) > float(m_high.iloc[-8:-1].max()))
-            choch = bool(float(h_close.iloc[-1]) > float(h_high.iloc[-6:-1].max()) and float(h_open.iloc[-2]) > float(h_close.iloc[-2]))
-            fvg = bool(float(m_low.iloc[-1]) > float(m_high.iloc[-3]))
-            ob_idx = int((m_close.iloc[-12:-2] < m_open.iloc[-12:-2]).values.nonzero()[0][-1]) if (m_close.iloc[-12:-2] < m_open.iloc[-12:-2]).any() else None
-            ob = False
-            if ob_idx is not None:
-                ob_zone_lo = float(m_low.iloc[-12:-2].iloc[ob_idx])
-                ob_zone_hi = float(m_high.iloc[-12:-2].iloc[ob_idx])
-                ob = bool(float(m_low.iloc[-1]) <= ob_zone_hi * 1.003 and float(m_close.iloc[-1]) >= ob_zone_lo * 0.997)
+            fib50=lo+span*.50; fib618=lo+span*.618; zlo,zhi=sorted((fib50,fib618))
+            impulse_ok=float(h4.close.iloc[-1])<float(h4.close.iloc[max(0,len(h4)-20)]) and self._tf_bias(h4)!='BULLISH'
+        # price and latest closed 15m candle must be in/near the Golden Pocket.
+        last=float(m15.close.iloc[-1]); zone_mid=(zlo+zhi)/2
+        in_zone=(zlo*.997<=last<=zhi*1.003)
+        # Structural 1H BOS/CHoCH and 15M trigger.
+        h1h=float(h1.high.iloc[-9:-1].max()); h1l=float(h1.low.iloc[-9:-1].min())
+        bos=float(h1.close.iloc[-1])>h1h if long else float(h1.close.iloc[-1])<h1l
+        m15h=float(m15.high.iloc[-7:-1].max()); m15l=float(m15.low.iloc[-7:-1].min())
+        trig=(last>float(m15.open.iloc[-1]) and last>float(m15.close.iloc[-2]) and last>=m15h*.998) if long else (last<float(m15.open.iloc[-1]) and last<float(m15.close.iloc[-2]) and last<=m15l*1.002)
+        d_bias=self._tf_bias(d1); h4_bias=self._tf_bias(h4)
+        aligned=sum(x==same for x in (d_bias,h4_bias,self._tf_bias(h1)))
+        score=0; reasons=[]; rejects=[]
+        for ok,pts,label in [(d_bias==same,15,'اتجاه 1D'),(h4_bias==same,20,'اتجاه 4H'),(impulse_ok,10,'اندفاع سوينغ'),(in_zone,20,'Golden Pocket 0.50–0.618'),(bos,15,'BOS/CHoCH على 1H'),(trig,10,'تفعيل 15M'),(adx>=self.min_adx,4,'ADX'),(self._momentum_metrics(h1)['bull_momentum' if long else 'bear_momentum'] or self._momentum_metrics(h1)['ema_stack_bull' if long else 'ema_stack_bear'],3,'الزخم')]:
+            if ok:score+=pts; reasons.append(label)
+            else:rejects.append('غياب '+label)
+        if btc_bullish is not None and ((long and not btc_bullish) or (not long and btc_bullish)):score-=4; reasons.append('تعارض محدود مع سياق BTC')
+        if volume_24h_usd is not None and volume_24h_usd<self.min_volume_24h_usd:rejects.append('السيولة أقل من الحد')
+        # SL beyond local structure + ATR buffer. TP2 is mathematically >=2R.
+        pad=max(atr*.22,price*.001)
+        if long:
+            struct=float(min(h4.low.iloc[-12:].min(),m15.low.iloc[-8:].min(),zlo)); sl=struct-pad
+            if sl>=zone_mid:sl=zone_mid-max(atr*.8,zone_mid*.003)
+            risk=zone_mid-sl; tps=[zone_mid+risk,zone_mid+2*risk,zone_mid+3*risk]
         else:
-            prev_high_proxy = float(h_high.iloc[-12:-2].max())
-            sweep = bool(float(h_high.iloc[-1]) > prev_high_proxy and float(h_close.iloc[-1]) < prev_high_proxy)
-            bos = bool(float(m_close.iloc[-1]) < float(m_low.iloc[-8:-1].min()))
-            choch = bool(float(h_close.iloc[-1]) < float(h_low.iloc[-6:-1].min()) and float(h_open.iloc[-2]) < float(h_close.iloc[-2]))
-            fvg = bool(float(m_high.iloc[-1]) < float(m_low.iloc[-3]))
-            ob_idx = int((m_close.iloc[-12:-2] > m_open.iloc[-12:-2]).values.nonzero()[0][-1]) if (m_close.iloc[-12:-2] > m_open.iloc[-12:-2]).any() else None
-            ob = False
-            if ob_idx is not None:
-                ob_zone_lo = float(m_low.iloc[-12:-2].iloc[ob_idx])
-                ob_zone_hi = float(m_high.iloc[-12:-2].iloc[ob_idx])
-                ob = bool(float(m_high.iloc[-1]) >= ob_zone_lo * 0.997 and float(m_close.iloc[-1]) <= ob_zone_hi * 1.003)
+            struct=float(max(h4.high.iloc[-12:].max(),m15.high.iloc[-8:].max(),zhi)); sl=struct+pad
+            if sl<=zone_mid:sl=zone_mid+max(atr*.8,zone_mid*.003)
+            risk=sl-zone_mid; tps=[zone_mid-risk,zone_mid-2*risk,zone_mid-3*risk]
+        risk_pct=risk/max(zone_mid,1e-12)*100; rr=abs(tps[1]-zone_mid)/max(risk,1e-12)
+        if risk_pct>.0 and risk_pct>self.max_stop_pct:rejects.append('وقف الخسارة يتجاوز الحد المسموح')
+        if risk_pct<.15:rejects.append('وقف ضيق وغير واقعي')
+        if not self.allow_counter_trend and h4_bias==opposite:rejects.append('اتجاه 4H معاكس')
+        if score<self.min_score:rejects.append(f'التقييم أقل من {self.min_score}')
+        if not in_zone:rejects.append('السعر خارج Golden Pocket')
+        return {'direction':direction,'score':max(0,min(100,int(score))),'entry_low':zlo,'entry_high':zhi,'entry_price':zone_mid,
+                'stop_loss':sl,'take_profits':tps,'risk_pct':risk_pct,'rr_ratio':f'1 : {rr:.2f}','rr_ratio_num':rr,
+                'reasons':reasons,'rejects':rejects,'aligned':aligned,'fib50':fib50,'fib618':fib618,'bias':f'1D {d_bias} / 4H {h4_bias}',
+                'setup_type':'FIBONACCI_GOLDEN_POCKET_BOS','adx':adx}
 
-        checks['sweep'] = sweep
-        checks['ob'] = ob
-        checks['fvg'] = fvg
-        checks['bos'] = bos
-        checks['choch'] = choch
-        checks['count'] = sum(1 for k in ('sweep', 'ob', 'fvg', 'bos', 'choch') if checks[k])
-        return checks
+    def calculate_risk_management(self,entry_price,stop_loss,risk_pct=None,regime='4H',halve_size=False):
+        entry=max(float(entry_price or 0),1e-12); sl=float(stop_loss or entry*.98); dist=abs(entry-sl)
+        req=self.default_risk_pct if risk_pct is None else float(risk_pct); req=req/100 if req>1 else req
+        eff=min(max(req,.001),self.max_risk_cap_pct); eff*=.5 if halve_size else 1
+        drag=self.fee_rate*2+self.slippage_rate+self.funding_buffer_rate
+        units=self.capital*eff/max(dist+entry*drag,1e-12)
+        return {'capital':self.capital,'effective_risk_budget_pct':round(eff*100,2),'risk_cash':round(self.capital*eff,2),
+                'risk_pct':round(dist/entry*100,2),'position_size_units':round(units,6),'suggested_leverage':'2x - 4x','estimated_cost_drag_pct':round(drag*100,3)}
+    def evaluate_open_position(self,direction,entry_price,stop_loss,take_profits,current_price,candles_15m=None):
+        e,s,p=float(entry_price),float(stop_loss),float(current_price); t=list(take_profits or []); long=direction=='LONG'
+        if not e or not p:return {'action':'HOLD','new_stop_loss':s,'r_result':0,'message':''}
+        hit=lambda x: p>=x if long else p<=x
+        if (p<=s if long else p>=s):return {'action':'STOP_HIT','new_stop_loss':s,'r_result':-1,'message':'وقف الخسارة'}
+        for i in range(min(3,len(t))-1,-1,-1):
+            if hit(float(t[i])):return {'action':f'TP{i+1}_REACHED','new_stop_loss':e if i==0 else float(t[i-1]),'r_result':round(abs(p-e)/max(abs(e-s),1e-12),2),'message':f'TP{i+1} تحقق'}
+        return {'action':'HOLD','new_stop_loss':s,'r_result':0,'message':''}
 
-    def _wait(self, px, why):
-        return (
-            'WAIT',
-            float(px or 0.0),
-            {
-                'direction': 'WAIT',
-                'score': 0,
-                'reason': why,
-                'details': {'regime': 'SMC_FIB_WAIT', 'risk_pct': 0.0},
-            },
-        )
-
-    def _evaluate_side(self, side, trend_1d, wave_4h, hi_4h, lo_4h, fibs, h1, m15, vol, is_btc, btc_bullish):
-        px = float(m15.close.iloc[-1])
-        ema50_1h = float(self._ema(h1.close, 50).iloc[-1])
-        vwap_15m = self._vwap(m15)
-
-        vol_avg = float(m15.volume.iloc[-21:-1].mean())
-        rvol = float(m15.volume.iloc[-1]) / max(vol_avg, 1e-12)
-        smc = self._smc_checks(side, h1, m15)
-
-        against_trend = (side == 'LONG' and trend_1d == 'BEAR') or (side == 'SHORT' and trend_1d == 'BULL')
-        strong_reversal = smc['choch'] and smc['sweep'] and (smc['bos'] or smc['fvg'])
-        if against_trend and not strong_reversal:
-            return None, f'عكس اتجاه 1D ({trend_1d}) بدون انعكاس قوي', 0
-
-        fib_vals = sorted(fibs.values())
-        fib_min, fib_max = fib_vals[0], fib_vals[-1]
-        in_fib_zone = (fib_min * 0.985) <= px <= (fib_max * 1.015)
-
-        if side == 'LONG':
-            golden_lo = min(fibs['0.618'], fibs['0.705'])
-            golden_hi = max(fibs['0.618'], fibs['0.705'])
-            in_golden = (golden_lo * 0.992) <= px <= (golden_hi * 1.008)
-        else:
-            golden_lo = min(fibs['0.618'], fibs['0.705'])
-            golden_hi = max(fibs['0.618'], fibs['0.705'])
-            in_golden = (golden_lo * 0.992) <= px <= (golden_hi * 1.008)
-
-        if not in_fib_zone:
-            return None, f'خارج منطقة فيبوناتشي (0.500-0.786) لـ {side}', 0
-
-        if smc['count'] < 2:
-            return None, f'تأكيدات SMC غير كافية ({smc["count"]}/5)', 25
-
-        score = 30
-        reasons = ['Fib 0.5-0.786']
-        if in_golden:
-            score += 15
-            reasons.append('Golden 0.618-0.705')
-
-        for flag, label, pts in (
-            ('sweep', 'Sweep', 10),
-            ('ob', 'OB', 10),
-            ('fvg', 'FVG', 8),
-            ('bos', 'BOS', 8),
-            ('choch', 'CHoCH', 10),
-        ):
-            if smc[flag]:
-                score += pts
-                reasons.append(label)
-
-        filter_ok = (px >= ema50_1h and px >= vwap_15m) if side == 'LONG' else (px <= ema50_1h and px <= vwap_15m)
-        if filter_ok:
-            score += 12
-            reasons.append('EMA50+VWAP')
-        elif (px >= ema50_1h) if side == 'LONG' else (px <= ema50_1h):
-            score += 6
-            reasons.append('EMA50')
-
-        if rvol >= self.min_rvol:
-            score += 5 if vol < self.preferred_liquidity_usd else 9
-            reasons.append(f'RVOL {rvol:.2f}x')
-
-        if against_trend:
-            score -= 8
-            reasons.append('Reversal')
-        elif not is_btc and btc_bullish is not None:
-            if (side == 'LONG' and not btc_bullish) or (side == 'SHORT' and btc_bullish):
-                score -= 6
-                reasons.append('BTC-Filter')
-
-        score = min(100, max(0, score))
-        if score < self.min_score:
-            return None, f'الدرجة {score} أقل من {self.min_score}', score
-
-        if side == 'LONG':
-            sl_cand = min(float(m15.low.iloc[-5:].min()) * 0.995, fibs['0.786'] * 0.992)
-            sl = sl_cand if sl_cand < px else px * (1.0 - self.min_stop_pct / 100.0)
-            risk = (px - sl) / px * 100.0
-            if sl >= px or risk < self.min_stop_pct or risk > self.max_stop_pct:
-                return None, f'وقف LONG خارج النطاق ({risk:.2f}%)', score
-            dist = px - sl
-            tp1 = max(px + dist * 1.5, fibs['0.500'] if fibs['0.500'] > px * 1.01 else px + dist * 1.5)
-            tp2 = max(tp1 * 1.015, hi_4h * 0.985 if hi_4h > tp1 * 1.01 else px + dist * 2.5)
-            tp3 = max(tp2 * 1.015, px + dist * 3.5)
-            rr = (tp2 - px) / dist
-        else:
-            sl_cand = max(float(m15.high.iloc[-5:].max()) * 1.005, fibs['0.786'] * 1.008)
-            sl = sl_cand if sl_cand > px else px * (1.0 + self.min_stop_pct / 100.0)
-            risk = (sl - px) / px * 100.0
-            if sl <= px or risk < self.min_stop_pct or risk > self.max_stop_pct:
-                return None, f'وقف SHORT خارج النطاق ({risk:.2f}%)', score
-            dist = sl - px
-            tp1 = min(px - dist * 1.5, fibs['0.500'] if fibs['0.500'] < px * 0.99 else px - dist * 1.5)
-            tp2 = min(tp1 * 0.985, lo_4h * 1.015 if lo_4h < tp1 * 0.99 else px - dist * 2.5)
-            tp3 = min(tp2 * 0.985, px - dist * 3.5)
-            rr = (px - tp2) / dist
-
-        if rr < 1.5 or rr > self.max_rr or min(tp1, tp2, tp3) <= 0:
-            return None, f'R:R ({rr:.2f}) خارج النطاق', score
-
-        pad = px * 0.0025
-        return {
-            'signal_id': uuid.uuid4().hex[:16],
-            'direction': side,
-            'score': score,
-            'entry_low': round(px - pad, 10),
-            'entry_high': round(px + pad, 10),
-            'entry_price': round(px, 10),
-            'stop_loss': round(sl, 10),
-            'take_profits': [round(tp1, 10), round(tp2, 10), round(tp3, 10)],
-            'rr_ratio': f'1 : {rr:.2f}',
-            'reason': ' | '.join(reasons),
-            'details': {
-                'regime': f'1D:{trend_1d} | 4H:{wave_4h} | SMC:{smc["count"]}/5',
-                'risk_pct': round(risk, 2),
-            },
-        }, None, score
-
-    def analyze_multi_timeframe(
-        self,
-        ohlcv_daily=None,
-        ohlcv_4h=None,
-        ohlcv_1h=None,
-        ohlcv_15m=None,
-        asset_type='crypto',
-        btc_bullish=None,
-        volume_24h_usd=None,
-        is_btc=False,
-    ):
-        if str(asset_type).lower() != 'crypto':
-            return self._wait(0.0, 'غير مؤهل')
-        try:
-            vol = float(volume_24h_usd)
-        except Exception:
-            return self._wait(0.0, 'حجم 24h غير متاح')
-        if not math.isfinite(vol) or vol < self.min_liquidity_usd:
-            return self._wait(0.0, f'سيولة أقل من {self.min_liquidity_usd / 1e6:.1f}M')
-
-        d1 = self._closed(self.prepare_dataframe(ohlcv_daily))
-        h4 = self._closed(self.prepare_dataframe(ohlcv_4h))
-        h1 = self._closed(self.prepare_dataframe(ohlcv_1h))
-        m15 = self._closed(self.prepare_dataframe(ohlcv_15m))
-        if len(d1) < 50 or len(h4) < 50 or len(h1) < 50 or len(m15) < 30:
-            return self._wait(float(m15.close.iloc[-1]) if len(m15) else 0.0, 'بيانات غير كافية')
-
-        px = float(m15.close.iloc[-1])
-        trend_1d = self._trend_1d(d1)
-        wave_4h, hi_4h, lo_4h, fibs = self._wave_4h(h4)
-
-        best = None
-        best_why = 'لا توجد فرصة'
-        best_sc = -1
-        for side in ('LONG', 'SHORT'):
-            payload, why, sc = self._evaluate_side(
-                side, trend_1d, wave_4h, hi_4h, lo_4h, fibs, h1, m15, vol, is_btc, btc_bullish
-            )
-            if payload and (best is None or payload['score'] > best['score']):
-                best = payload
-            elif why and sc >= best_sc:
-                best_sc = sc
-                best_why = why
-
-        if best:
-            return best['direction'], px, best
-        return self._wait(px, best_why)
-
-    def calculate_risk_management(self, entry_price=None, stop_loss=None):
-        risk_usd = self.capital * self.default_risk_pct
-        out = {
-            'capital': round(self.capital, 2),
-            'risk_pct': round(self.default_risk_pct * 100.0, 2),
-            'risk_amount_usd': round(risk_usd, 2),
-            'max_stop_pct': self.max_stop_pct,
-        }
-        if entry_price and stop_loss:
-            dist = abs(float(entry_price) - float(stop_loss))
-            if dist > 0:
-                qty = risk_usd / dist
-                out['position_qty'] = round(qty, 6)
-                out['notional_usd'] = round(qty * float(entry_price), 2)
-        return out
+    def analyze_multi_timeframe(self,ohlcv_daily=None,ohlcv_4h=None,ohlcv_1h=None,ohlcv_15m=None,asset_type='crypto',btc_bullish=True,btc_closes=None,funding_rate=None,volume_24h_usd=None,order_book=None):
+        raw=[self.prepare_dataframe(x) for x in (ohlcv_daily,ohlcv_4h,ohlcv_1h,ohlcv_15m)]
+        d,h4,h1,m15=[self._closed_df(x) for x in raw]
+        price=float(m15.close.iloc[-1]) if len(m15) else 0
+        if min(map(len,(d,h4,h1,m15)))<20:return 'WAIT',price,{'direction':'WAIT','score':0,'reason':'بيانات شموع مغلقة غير كافية','details':{}}
+        atr=float(self._calculate_atr(h4).iloc[-1]); adx=self._calculate_adx(h4)
+        mtf=self._mtf_alignment_summary(d,h4,h1,m15)
+        candidates=[self._evaluate_direction(x,price,atr,adx,mtf,d,h4,h1,m15,btc_bullish,volume_24h_usd) for x in ('LONG','SHORT')]
+        candidates=[x for x in candidates if x]
+        best=max(candidates,key=lambda x:x['score'])
+        ok=not best['rejects'] and best['rr_ratio_num']>=2 and asset_type=='crypto'
+        detail={'risk_pct':round(best['risk_pct'],2),'regime':best['bias'],'setup_type':best['setup_type'],'mtf_summary':best['bias'],
+                'fib_0_50':best['fib50'],'fib_0_618':best['fib618'],'confirmation_evidence':'، '.join(best['reasons'])}
+        payload={'signal_id':uuid.uuid4().hex[:16],'direction':best['direction'],'score':best['score'],'entry_low':best['entry_low'],
+                 'entry_high':best['entry_high'],'entry_price':best['entry_price'],'stop_loss':best['stop_loss'],'take_profits':best['take_profits'],
+                 'rr_ratio':best['rr_ratio'],'reason':' | '.join(best['reasons']),'details':detail,'setup_type':best['setup_type']}
+        if ok:return best['direction'],price,payload
+        return 'WAIT',price,{'direction':'WAIT','score':best['score'],'reason':'WAIT — '+(' | '.join(best['rejects']) or 'NO TRADE'),'details':detail}
