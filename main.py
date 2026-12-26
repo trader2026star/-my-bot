@@ -9,8 +9,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger('MY_EXPERT_MTF')
 app = Flask(__name__)
 
-STRATEGY_NAME = 'MY_EXPERT_FIBONACCI_SWING'
-STRATEGY_TITLE = 'MY EXPERT FIBONACCI SWING (1D/4H/1H/15M)'
+STRATEGY_NAME = 'MY_EXPERT_ICT_OTE_SWING'
+STRATEGY_TITLE = 'MY EXPERT ICT OTE (0.618–0.786 | 1D/4H/1H/15M)'
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '').strip()
 ALLOWED_CHAT_IDS = {x.strip() for x in os.getenv('ALLOWED_CHAT_IDS', '').split(',') if x.strip()}
@@ -108,7 +108,6 @@ def init_db():
 
 
 def prepare_performance_report():
-    """Create durable, non-duplicating batches of exactly 10 newly closed trades."""
     with lock:
         c = db()
         try:
@@ -254,17 +253,17 @@ def btc_context():
     return bias != 'SHORT', [float(x) for x in d.close.tolist()]
 
 
-def analyze(sym, chat=None, manual=False, counts=None, btc=None):
+def analyze(sym, chat=None, manual=False, verbose=True, counts=None, btc=None, shortlist=None):
     try:
         b = base_symbol(sym)
         t = ticker(b)
         vol = t['volume']
         if vol is None:
-            if manual:
+            if manual and verbose:
                 tg(f'{b}: حجم التداول 24h غير متاح؛ تم إيقاف التوصية احتياطياً.', chat)
             return False
         if vol < MIN_LIQUIDITY_USD:
-            if manual:
+            if manual and verbose:
                 tg(f'{b}: مستبعد، السيولة أقل من 5M USD.', chat)
             return False
 
@@ -273,7 +272,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
         h1 = candles(b, '1h', 180)
         m15 = candles(b, '15m', 120)
         if not all((d1, h4, h1, m15)):
-            if manual:
+            if manual and verbose:
                 tg(f'{b}: بيانات فريمات MTF غير مكتملة.', chat)
             return False
 
@@ -291,11 +290,15 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
         d_fmt = 10 if live < .0001 else 8 if live < .01 else 6 if live < 1 else 4 if live < 100 else 2
         fmt = lambda x: f'{float(x):.{d_fmt}f}'
 
-        if direction == 'PENDING_ZONE' and manual and sig:
+        if shortlist is not None and score >= 45 and direction in ('PENDING_ZONE', 'WAIT'):
+            shortlist.append((score, b, direction, live, sig.get('reason', '')))
+
+        if direction == 'PENDING_ZONE' and manual and verbose and sig:
             msg = (
-                f'👀 <b>مراقبة Golden Pocket — {sig.get("direction")}</b>\n━━━━━━━━━━━━━━━━━━\n'
+                f'👀 <b>مراقبة ICT OTE (0.618–0.786) — {sig.get("status")}</b>\n━━━━━━━━━━━━━━━━━━\n'
                 f'💎 <b>{b}/USDT</b> | السعر: <code>{fmt(live)}</code>\n⭐ التقييم: <code>{score}/100</code>\n'
-                f'📍 المنطقة: <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
+                f'📍 منطقة OTE: <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
+                f'🎯 نقطة 0.705: <code>{fmt(sig["entry_price"])}</code>\n'
                 f'🛑 الوقف المقترح: <code>{fmt(sig["stop_loss"])}</code>\n'
                 f'🧠 {sig.get("reason", "")}'
             )
@@ -305,8 +308,8 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
 
         min_req = BASE_MIN_SCORE if manual else AUTO_MIN_SCORE
         if direction not in ('LONG', 'SHORT') or score < min_req or not sig:
-            if manual:
-                tg(f'{b}: لا توجد إشارة مكتملة ({direction} | {score}/100).', chat)
+            if manual and verbose:
+                tg(f'{b}: لا توجد إشارة مكتملة ({direction} | {score}/100)\n{sig.get("reason", "")}', chat)
             return False
 
         risk = float(details.get('risk_pct') or 0)
@@ -336,9 +339,12 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
             f'⚡ <b>{STRATEGY_TITLE} — {direction}</b>\n━━━━━━━━━━━━━━━━━━\n'
             f'💎 <b>{b}/USDT</b> | السعر: <code>{fmt(live)}</code>\n⭐ التقييم: <code>{score}/100</code>\n'
             f'🧭 <code>{details.get("regime", "MTF")}</code>\n'
-            f'📍 الدخول: <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
+            f'📍 OTE (0.618–0.786): <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
+            f'🎯 Sweet Spot (0.705): <code>{fmt(entry)}</code>\n'
             f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
-            f'🥇 TP1: <code>{fmt(tp[0])}</code>\n🥈 TP2: <code>{fmt(tp[1])}</code>\n🏆 TP3: <code>{fmt(tp[2])}</code>\n'
+            f'🥇 TP1 (1.272): <code>{fmt(tp[0])}</code>\n'
+            f'🥈 TP2 (1.618): <code>{fmt(tp[1])}</code>\n'
+            f'🏆 TP3 (2.000): <code>{fmt(tp[2])}</code>\n'
             f'⚖️ R:R: <code>{sig.get("rr_ratio")}</code>\n🧠 {sig.get("reason", "")}'
         )
         if tg(msg, chat):
@@ -390,12 +396,12 @@ def monitor():
                 newsl = entry
                 q('UPDATE positions SET sl=?,stage=? WHERE signal_id=?', (newsl, 'TP1', p['signal_id']))
                 if abs(newsl - sl) > 1e-12:
-                    tg(f'🛡️ {p["symbol"]} {side}: TP1 تحقق — تم نقل الوقف الافتراضي للتعادل.')
+                    tg(f'🛡️ {p["symbol"]} {side}: TP1 (1.272) تحقق — تم نقل الوقف الافتراضي للتعادل.')
             elif action == 'TP2':
                 newsl = float(p['tp1'])
                 q('UPDATE positions SET sl=?,stage=? WHERE signal_id=?', (newsl, 'TP2', p['signal_id']))
                 if abs(newsl - sl) > 1e-12:
-                    tg(f'🛡️ {p["symbol"]} {side}: TP2 تحقق — تم تأمين ربح TP1 افتراضياً.')
+                    tg(f'🛡️ {p["symbol"]} {side}: TP2 (1.618) تحقق — تم تأمين ربح TP1 افتراضياً.')
             else:
                 if action == 'TP3':
                     pnl = .25 * ret(p['tp1']) + .35 * ret(p['tp2']) + .40 * ret(p['tp3'])
@@ -428,15 +434,21 @@ def run_scan(chat=None):
         syms.sort(key=lambda s: (0 if base_symbol(s) in PRIORITY else 1, s))
         syms = syms[:MAX_MANUAL if chat else MAX_AUTO]
         counts = {'TOTAL': 0, 'LONG': 0, 'SHORT': 0}
+        shortlist = [] if chat else None
         if chat:
-            tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}', chat)
+            tg(f'⏳ بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}', chat)
         for s in syms:
             if not chat and counts['TOTAL'] >= 3:
                 break
-            analyze(s, chat, chat is not None, counts, btc)
+            analyze(s, chat, chat is not None, verbose=False, counts=counts, btc=btc, shortlist=shortlist)
             time.sleep(.04)
         if chat:
-            tg(f'انتهى الفحص. المفحوص: {stats["scanned_pairs"]} | الإشارات: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})', chat)
+            summary = f'✅ انتهى الفحص. المفحوص: {stats["scanned_pairs"]} | الإشارات: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})'
+            if shortlist:
+                shortlist.sort(key=lambda x: x[0], reverse=True)
+                top_lines = '\n'.join([f'• <b>{b}</b> ({st} | <code>{sc}/100</code>)' for sc, b, st, _, _ in shortlist[:5]])
+                summary += f'\n\n👀 <b>أقرب العملات للتفعيل:</b>\n{top_lines}'
+            tg(summary, chat)
     finally:
         scan_lock.release()
 
@@ -456,8 +468,8 @@ def scheduler():
 
 HELP = (
     f'{STRATEGY_TITLE}\n'
-    'أرسل رمز العملة للفحص.\n'
-    '/scan فحص السوق\n'
+    'أرسل رمز العملة للفحص التفصيلي.\n'
+    '/scan فحص السوق (ملخص بدون إغراق)\n'
     '/positions الصفقات المتابعة\n'
     '/stats سجل النتائج\n'
     '/report إرسال التقارير المعلقة\n'
@@ -494,7 +506,7 @@ def handle(data):
         q('DELETE FROM positions')
         tg('تم مسح الصفقات المتابعة.', chat)
     else:
-        analyze(txt.split()[0], chat, True)
+        analyze(txt.split()[0], chat, manual=True, verbose=True)
 
 
 @app.route('/')
