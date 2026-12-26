@@ -157,10 +157,8 @@ class StrategyEngine:
         sub = df.iloc[-lookback:].reset_index(drop=True)
         for i in range(2, len(sub)):
             if long:
-                # Bullish FVG: Low[i] > High[i-2]
                 g_lo, g_hi = float(sub.high.iloc[i - 2]), float(sub.low.iloc[i])
             else:
-                # Bearish FVG: High[i] < Low[i-2]
                 g_lo, g_hi = float(sub.high.iloc[i]), float(sub.low.iloc[i - 2])
             if g_hi > g_lo and max(g_lo, zlo) <= min(g_hi, zhi):
                 return True
@@ -217,7 +215,7 @@ class StrategyEngine:
             zlo, zhi = sorted((fib786, fib618))
             sweet = fib705
             impulse_ok = (lo_idx < hi_idx) and (self._tf_bias(h4) != 'BEARISH')
-            tps = [hi + span * .272, hi + span * .618, hi + span * 1.0]  # 1.272, 1.618, 2.0 Extensions
+            tps = [hi + span * .272, hi + span * .618, hi + span * 1.0]
         else:
             fib50 = lo + span * .50
             fib618 = lo + span * .618
@@ -226,7 +224,7 @@ class StrategyEngine:
             zlo, zhi = sorted((fib618, fib786))
             sweet = fib705
             impulse_ok = (hi_idx < lo_idx) and (self._tf_bias(h4) != 'BULLISH')
-            tps = [lo - span * .272, lo - span * .618, lo - span * 1.0]  # 1.272, 1.618, 2.0 Extensions
+            tps = [lo - span * .272, lo - span * .618, lo - span * 1.0]
 
         last = float(m15.close.iloc[-1])
         in_ote = (zlo * .997 <= last <= zhi * 1.003)
@@ -377,7 +375,7 @@ class StrategyEngine:
         d, h4, h1, m15 = [self._closed_df(x) for x in raw]
         price = float(m15.close.iloc[-1]) if len(m15) else 0
         if min(map(len, (d, h4, h1, m15))) < 20:
-            return 'WAIT', price, {'direction': 'WAIT', 'status': 'WAIT', 'score': 0, 'reason': 'بيانات شموع مغلقة غير كافية', 'details': {}}
+            return 'WAIT', price, {'direction': 'WAIT', 'candidate_direction': '', 'status': 'WAIT', 'score': 0, 'reason': 'بيانات شموع مغلقة غير كافية', 'details': {}}
         atr = float(self._calculate_atr(h4).iloc[-1])
         adx = self._calculate_adx(h4)
         mtf = self._mtf_alignment_summary(d, h4, h1, m15)
@@ -399,6 +397,7 @@ class StrategyEngine:
         payload = {
             'signal_id': uuid.uuid4().hex[:16],
             'direction': best['direction'],
+            'candidate_direction': best['direction'],
             'status': best['status'],
             'score': best['score'],
             'entry_low': best['entry_low'],
@@ -417,5 +416,6 @@ class StrategyEngine:
         return out_status, price, {
             **payload,
             'direction': out_status,
+            'candidate_direction': best['direction'],
             'reason': f'{out_status} — ' + (' | '.join(best['rejects']) or 'NO TRADE')
         }
