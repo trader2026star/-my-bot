@@ -59,7 +59,8 @@ COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
 PENDING_COOLDOWN = int(os.getenv('PENDING_COOLDOWN_SECONDS', '10800'))
 MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '100'))
 MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
-MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '3'))
+MAX_AUTO_SIGNALS = int(os.getenv('MAX_AUTO_SIGNALS_PER_SCAN', '10'))
+MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '10'))
 stats = {'scanned_pairs': 0, 'signals_sent': 0, 'watch_sent': 0, 'errors': 0}
 
 PRIORITY = [
@@ -293,14 +294,23 @@ def analyze(sym, chat=None, manual=False, verbose=True, counts=None, btc=None, s
         d_fmt = 10 if live < .0001 else 8 if live < .01 else 6 if live < 1 else 4 if live < 100 else 2
         fmt = lambda x: f'{float(x):.{d_fmt}f}'
         cand_dir = (sig or {}).get('candidate_direction') or (sig or {}).get('direction') or ''
+        tp_list = list((sig or {}).get('take_profits') or [])
 
         if shortlist is not None and score >= 45 and direction in ('PENDING_ZONE', 'WAIT'):
-            shortlist.append((score, b, direction, cand_dir, live, (sig or {}).get('reason', '')))
+            shortlist.append((
+                score, b, direction, cand_dir, live,
+                (sig or {}).get('entry_low'), (sig or {}).get('entry_high'),
+                (sig or {}).get('stop_loss'), tp_list[0] if len(tp_list) > 0 else None,
+                tp_list[1] if len(tp_list) > 1 else None, tp_list[2] if len(tp_list) > 2 else None,
+            ))
 
         now = time.time()
         if direction == 'PENDING_ZONE' and sig:
             pkey = f'{b}:{cand_dir}'
-            should_send_pending = (manual and verbose) or (not manual and AUTO_PENDING_ALERTS and vol >= ENTRY_MIN_LIQUIDITY_USD and now - pending_cache.get(pkey, 0) >= PENDING_COOLDOWN)
+            should_send_pending = (manual and verbose) or (
+                not manual and AUTO_PENDING_ALERTS and vol >= ENTRY_MIN_LIQUIDITY_USD
+                and now - pending_cache.get(pkey, 0) >= PENDING_COOLDOWN
+            )
             if should_send_pending:
                 msg = (
                     f'👀 <b>مراقبة ICT OTE (0.618–0.786) — {cand_dir}</b>\n━━━━━━━━━━━━━━━━━━\n'
@@ -308,6 +318,7 @@ def analyze(sym, chat=None, manual=False, verbose=True, counts=None, btc=None, s
                     f'📍 منطقة OTE: <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
                     f'🎯 نقطة 0.705: <code>{fmt(sig["entry_price"])}</code>\n'
                     f'🛑 الوقف المقترح: <code>{fmt(sig["stop_loss"])}</code>\n'
+                    f'🥇 TP1: <code>{fmt(tp_list[0])}</code> | 🥈 TP2: <code>{fmt(tp_list[1])}</code> | 🏆 TP3: <code>{fmt(tp_list[2])}</code>\n'
                     f'🧠 {sig.get("reason", "")}'
                 )
                 if tg(msg, chat):
@@ -322,14 +333,13 @@ def analyze(sym, chat=None, manual=False, verbose=True, counts=None, btc=None, s
             return False
 
         risk = float(details.get('risk_pct') or 0)
-        if risk <= 0 or risk > MAX_STOP_PCT or len(sig.get('take_profits') or []) < 3:
+        if risk <= 0 or risk > MAX_STOP_PCT or len(tp_list) < 3:
             return False
 
         sl = float(sig['stop_loss'])
         entry = float(sig['entry_price'])
-        tp = list(sig['take_profits'])
-        if (direction == 'LONG' and (live <= sl or live >= entry + (tp[0] - entry) * .85)) or (
-            direction == 'SHORT' and (live >= sl or live <= entry - (entry - tp[0]) * .85)
+        if (direction == 'LONG' and (live <= sl or live >= entry + (tp_list[0] - entry) * .85)) or (
+            direction == 'SHORT' and (live >= sl or live <= entry - (entry - tp_list[0]) * .85)
         ):
             return False
 
@@ -350,9 +360,9 @@ def analyze(sym, chat=None, manual=False, verbose=True, counts=None, btc=None, s
             f'📍 OTE (0.618–0.786): <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
             f'🎯 Sweet Spot (0.705): <code>{fmt(entry)}</code>\n'
             f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
-            f'🥇 TP1 (1.272): <code>{fmt(tp[0])}</code>\n'
-            f'🥈 TP2 (1.618): <code>{fmt(tp[1])}</code>\n'
-            f'🏆 TP3 (2.000): <code>{fmt(tp[2])}</code>\n'
+            f'🥇 TP1 (1.272): <code>{fmt(tp_list[0])}</code>\n'
+            f'🥈 TP2 (1.618): <code>{fmt(tp_list[1])}</code>\n'
+            f'🏆 TP3 (2.000): <code>{fmt(tp_list[2])}</code>\n'
             f'⚖️ R:R: <code>{sig.get("rr_ratio")}</code>\n🧠 {sig.get("reason", "")}'
         )
         if tg(msg, chat):
@@ -360,7 +370,7 @@ def analyze(sym, chat=None, manual=False, verbose=True, counts=None, btc=None, s
             sent_cache[key] = now
             q(
                 'INSERT OR REPLACE INTO positions(signal_id,symbol,direction,entry,sl,tp1,tp2,tp3,stage,created) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                (sig.get('signal_id') or uuid.uuid4().hex[:16], b, direction, entry, sl, *tp[:3], 'NEW', now)
+                (sig.get('signal_id') or uuid.uuid4().hex[:16], b, direction, entry, sl, *tp_list[:3], 'NEW', now)
             )
             if counts is not None:
                 counts['TOTAL'] += 1
@@ -446,7 +456,7 @@ def run_scan(chat=None):
         if chat:
             tg(f'⏳ بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}', chat)
         for s in syms:
-            if not chat and counts['TOTAL'] >= 3:
+            if not chat and counts['TOTAL'] >= MAX_AUTO_SIGNALS:
                 break
             analyze(s, chat, chat is not None, verbose=False, counts=counts, btc=btc, shortlist=shortlist)
             time.sleep(.04)
@@ -454,11 +464,16 @@ def run_scan(chat=None):
             summary = f'✅ انتهى الفحص. المفحوص: {stats["scanned_pairs"]} | الإشارات: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})'
             if shortlist:
                 shortlist.sort(key=lambda x: x[0], reverse=True)
-                top_lines = '\n'.join([
-                    f'• <b>{b}</b> {"🟢 LONG" if d == "LONG" else "🔴 SHORT" if d == "SHORT" else d} ({st} | <code>{sc}/100</code>)'
-                    for sc, b, st, d, _, _ in shortlist[:5]
-                ])
-                summary += f'\n\n👀 <b>أقرب العملات للتفعيل:</b>\n{top_lines}'
+                lines = []
+                for sc, b, st, d, live, elo, ehi, sl, tp1, tp2, tp3 in shortlist[:10]:
+                    badge = '🟢 LONG' if d == 'LONG' else '🔴 SHORT' if d == 'SHORT' else d
+                    lvls = (
+                        f'\n   E: <code>{elo:.4g}-{ehi:.4g}</code> | SL: <code>{sl:.4g}</code>'
+                        f' | TP: <code>{tp1:.4g}/{tp2:.4g}/{tp3:.4g}</code>'
+                        if all(v is not None for v in (elo, ehi, sl, tp1, tp2, tp3)) else ''
+                    )
+                    lines.append(f'• <b>{b}</b> {badge} ({st} | <code>{sc}/100</code>){lvls}')
+                summary += '\n\n👀 <b>أقرب 10 عملات للتفعيل (مسودة مراقبة):</b>\n' + '\n'.join(lines)
             tg(summary, chat)
     finally:
         scan_lock.release()
@@ -480,7 +495,7 @@ def scheduler():
 HELP = (
     f'{STRATEGY_TITLE}\n'
     'أرسل رمز العملة للفحص التفصيلي.\n'
-    '/scan فحص السوق (ملخص بدون إغراق)\n'
+    '/scan فحص السوق (ملخص 10 عملات + إشارات)\n'
     '/positions الصفقات المتابعة\n'
     '/stats سجل النتائج\n'
     '/report إرسال التقارير المعلقة\n'
