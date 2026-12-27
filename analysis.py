@@ -7,8 +7,8 @@ import pandas as pd
 log = logging.getLogger('MtfProEngine')
 
 class StrategyEngine:
-    def __init__(self, capital=10000.0, risk_per_trade=0.015, min_score=80,
-                 max_stop_pct=6.5, auto_min_score=80, max_auto_risk_pct=2.0,
+    def __init__(self, capital=10000.0, risk_per_trade=0.015, min_score=72,
+                 max_stop_pct=6.5, auto_min_score=72, max_auto_risk_pct=2.0,
                  allow_counter_trend=False, min_adx=16.0, min_rvol=1.0,
                  min_liquidity_usd=1_000_000, entry_min_liquidity_usd=3_000_000,
                  preferred_liquidity_usd=8_000_000, **kwargs):
@@ -78,7 +78,6 @@ class StrategyEngine:
 
     def _evaluate_direction(self,direction,price,atr,adx,mtf,d1,h4,h1,m15,btc_bullish,volume_24h_usd):
         long=direction=='LONG'; same='BULLISH' if long else 'BEARISH'; opposite='BEARISH' if long else 'BULLISH'
-        # Fibonacci impulse: use confirmed 4H swing range; LONG retraces high->low, SHORT low->high.
         look=h4.iloc[-80:]; hi=float(look.high.max()); lo=float(look.low.min()); span=hi-lo
         if span<=0:return None
         if long:
@@ -87,42 +86,60 @@ class StrategyEngine:
         else:
             fib50=lo+span*.50; fib618=lo+span*.618; zlo,zhi=sorted((fib50,fib618))
             impulse_ok=float(h4.close.iloc[-1])<float(h4.close.iloc[max(0,len(h4)-20)]) and self._tf_bias(h4)!='BULLISH'
-        # price and latest closed 15m candle must be in/near the Golden Pocket.
         last=float(m15.close.iloc[-1]); zone_mid=(zlo+zhi)/2
-        in_zone=(zlo*.997<=last<=zhi*1.003)
-        # Structural 1H BOS/CHoCH and 15M trigger.
+        # Accept a modest ATR/percentage buffer and a recent zone touch followed by a reclaim.
+        tol=max(atr*.35,price*.006)
+        near_zone=(zlo-tol<=last<=zhi+tol)
+        recent=m15.iloc[-9:]
+        touched=bool(((recent.low<=zhi+tol)&(recent.high>=zlo-tol)).any())
+        zone_setup=near_zone or (touched and abs(last-zone_mid)/max(zone_mid,1e-12)<=.025)
         h1h=float(h1.high.iloc[-9:-1].max()); h1l=float(h1.low.iloc[-9:-1].min())
-        bos=float(h1.close.iloc[-1])>h1h if long else float(h1.close.iloc[-1])<h1l
-        m15h=float(m15.high.iloc[-7:-1].max()); m15l=float(m15.low.iloc[-7:-1].min())
-        trig=(last>float(m15.open.iloc[-1]) and last>float(m15.close.iloc[-2]) and last>=m15h*.998) if long else (last<float(m15.open.iloc[-1]) and last<float(m15.close.iloc[-2]) and last<=m15l*1.002)
-        d_bias=self._tf_bias(d1); h4_bias=self._tf_bias(h4)
-        aligned=sum(x==same for x in (d_bias,h4_bias,self._tf_bias(h1)))
+        h1c=float(h1.close.iloc[-1]); h1lo=float(h1.low.iloc[-1]); h1hi=float(h1.high.iloc[-1])
+        # BOS or liquidity-sweep reclaim / CHoCH are accepted as structural evidence.
+        if long:
+            bos=h1c>h1h
+            sweep=(h1lo<float(h1.low.iloc[-9:-1].min()) and h1c>float(h1.close.iloc[-2]))
+            trig=(last>float(m15.open.iloc[-1]) and last>float(m15.close.iloc[-2])) or (last>float(m15.high.iloc[-2]) and last>float(m15.open.iloc[-1]))
+        else:
+            bos=h1c<h1l
+            sweep=(h1hi>float(h1.high.iloc[-9:-1].max()) and h1c<float(h1.close.iloc[-2]))
+            trig=(last<float(m15.open.iloc[-1]) and last<float(m15.close.iloc[-2])) or (last<float(m15.low.iloc[-2]) and last<float(m15.open.iloc[-1]))
+        structure_ok=bos or sweep
+        d_bias=self._tf_bias(d1); h4_bias=self._tf_bias(h4); h1_bias=self._tf_bias(h1)
+        mom=self._momentum_metrics(h1)
+        momentum_ok=mom['bull_momentum' if long else 'bear_momentum'] or mom['ema_stack_bull' if long else 'ema_stack_bear']
+        # 1D, ADX and momentum are weighted context, not mandatory vetoes.
         score=0; reasons=[]; rejects=[]
-        for ok,pts,label in [(d_bias==same,15,'اتجاه 1D'),(h4_bias==same,20,'اتجاه 4H'),(impulse_ok,10,'اندفاع سوينغ'),(in_zone,20,'Golden Pocket 0.50–0.618'),(bos,15,'BOS/CHoCH على 1H'),(trig,10,'تفعيل 15M'),(adx>=self.min_adx,4,'ADX'),(self._momentum_metrics(h1)['bull_momentum' if long else 'bear_momentum'] or self._momentum_metrics(h1)['ema_stack_bull' if long else 'ema_stack_bear'],3,'الزخم')]:
-            if ok:score+=pts; reasons.append(label)
-            else:rejects.append('غياب '+label)
-        if btc_bullish is not None and ((long and not btc_bullish) or (not long and btc_bullish)):score-=4; reasons.append('تعارض محدود مع سياق BTC')
-        if volume_24h_usd is not None and volume_24h_usd<self.min_volume_24h_usd:rejects.append('السيولة أقل من الحد')
-        # SL beyond local structure + ATR buffer. TP2 is mathematically >=2R.
+        checks=[(d_bias==same,8,'اتجاه 1D'),(h4_bias==same,18,'اتجاه 4H'),(impulse_ok,10,'اندفاع سوينغ'),(zone_setup,18,'منطقة Fibonacci'),(structure_ok,18,'BOS/CHoCH أو سحب سيولة 1H'),(trig,12,'تفعيل 15M'),(adx>=self.min_adx,4,'ADX'),(momentum_ok,8,'الزخم')]
+        for ok,pts,label in checks:
+            if ok: score+=pts; reasons.append(label)
+        if btc_bullish is not None and ((long and not btc_bullish) or (not long and btc_bullish)): score-=3
+        if volume_24h_usd is not None and volume_24h_usd<self.min_volume_24h_usd: rejects.append('السيولة أقل من الحد')
+        # Structural stop uses the actual local swing, with a volatility buffer.
         pad=max(atr*.22,price*.001)
         if long:
             struct=float(min(h4.low.iloc[-12:].min(),m15.low.iloc[-8:].min(),zlo)); sl=struct-pad
-            if sl>=zone_mid:sl=zone_mid-max(atr*.8,zone_mid*.003)
+            if sl>=zone_mid: sl=zone_mid-max(atr*.8,zone_mid*.003)
             risk=zone_mid-sl; tps=[zone_mid+risk,zone_mid+2*risk,zone_mid+3*risk]
         else:
             struct=float(max(h4.high.iloc[-12:].max(),m15.high.iloc[-8:].max(),zhi)); sl=struct+pad
-            if sl<=zone_mid:sl=zone_mid+max(atr*.8,zone_mid*.003)
+            if sl<=zone_mid: sl=zone_mid+max(atr*.8,zone_mid*.003)
             risk=sl-zone_mid; tps=[zone_mid-risk,zone_mid-2*risk,zone_mid-3*risk]
         risk_pct=risk/max(zone_mid,1e-12)*100; rr=abs(tps[1]-zone_mid)/max(risk,1e-12)
-        if risk_pct>.0 and risk_pct>self.max_stop_pct:rejects.append('وقف الخسارة يتجاوز الحد المسموح')
-        if risk_pct<.15:rejects.append('وقف ضيق وغير واقعي')
-        if not self.allow_counter_trend and h4_bias==opposite:rejects.append('اتجاه 4H معاكس')
-        if score<self.min_score:rejects.append(f'التقييم أقل من {self.min_score}')
-        if not in_zone:rejects.append('السعر خارج Golden Pocket')
+        if risk_pct>self.max_stop_pct: rejects.append('وقف الخسارة يتجاوز الحد المسموح')
+        if risk_pct<.15: rejects.append('وقف ضيق وغير واقعي')
+        if h4_bias==opposite: rejects.append('اتجاه 4H معاكس')
+        if not zone_setup: rejects.append('السعر بعيد عن منطقة Fibonacci')
+        if not structure_ok: rejects.append('لا يوجد تأكيد هيكلي أو سحب سيولة 1H')
+        if not trig: rejects.append('لا يوجد تفعيل 15M')
+        if rr<2: rejects.append('العائد إلى المخاطرة أقل من 2R')
+        if score<self.min_score: rejects.append(f'التقييم أقل من {self.min_score}')
         return {'direction':direction,'score':max(0,min(100,int(score))),'entry_low':zlo,'entry_high':zhi,'entry_price':zone_mid,
                 'stop_loss':sl,'take_profits':tps,'risk_pct':risk_pct,'rr_ratio':f'1 : {rr:.2f}','rr_ratio_num':rr,
-                'reasons':reasons,'rejects':rejects,'aligned':aligned,'fib50':fib50,'fib618':fib618,'bias':f'1D {d_bias} / 4H {h4_bias}',
-                'setup_type':'FIBONACCI_GOLDEN_POCKET_BOS','adx':adx}
+                'reasons':reasons,'rejects':rejects,'aligned':sum(x==same for x in (d_bias,h4_bias,h1_bias)),
+                'fib50':fib50,'fib618':fib618,'bias':f'1D {d_bias} / 4H {h4_bias}',
+                'setup_type':'FIBONACCI_GOLDEN_POCKET_BOS_SWEEP','adx':adx,
+                'diagnostics':{'d1':d_bias==same,'h4':h4_bias==same,'impulse':impulse_ok,'zone':zone_setup,'structure':structure_ok,'trigger15m':trig,'adx':adx>=self.min_adx,'momentum':momentum_ok}}
 
     def calculate_risk_management(self,entry_price,stop_loss,risk_pct=None,regime='4H',halve_size=False):
         entry=max(float(entry_price or 0),1e-12); sl=float(stop_loss or entry*.98); dist=abs(entry-sl)
@@ -156,6 +173,6 @@ class StrategyEngine:
                 'fib_0_50':best['fib50'],'fib_0_618':best['fib618'],'confirmation_evidence':'، '.join(best['reasons'])}
         payload={'signal_id':uuid.uuid4().hex[:16],'direction':best['direction'],'score':best['score'],'entry_low':best['entry_low'],
                  'entry_high':best['entry_high'],'entry_price':best['entry_price'],'stop_loss':best['stop_loss'],'take_profits':best['take_profits'],
-                 'rr_ratio':best['rr_ratio'],'reason':' | '.join(best['reasons']),'details':detail,'setup_type':best['setup_type']}
+                 'rr_ratio':best['rr_ratio'],'reason':' | '.join(best['reasons']),'details':{**detail,'diagnostics':best.get('diagnostics',{})},'setup_type':best['setup_type']}
         if ok:return best['direction'],price,payload
-        return 'WAIT',price,{'direction':'WAIT','score':best['score'],'reason':'WAIT — '+(' | '.join(best['rejects']) or 'NO TRADE'),'details':detail}
+        return 'WAIT',price,{'direction':'WAIT','score':best['score'],'reason':'WAIT — '+(' | '.join(best['rejects']) or 'NO TRADE'),'details':{**detail,'diagnostics':best.get('diagnostics',{})}}
