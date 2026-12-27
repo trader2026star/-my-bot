@@ -10,8 +10,8 @@ class StrategyEngine:
     def __init__(self, capital=10000.0, risk_per_trade=0.015, min_score=80,
                  max_stop_pct=6.5, auto_min_score=80, max_auto_risk_pct=2.0,
                  allow_counter_trend=False, min_adx=16.0, min_rvol=1.0,
-                 min_liquidity_usd=5_000_000, entry_min_liquidity_usd=10_000_000,
-                 preferred_liquidity_usd=20_000_000, **kwargs):
+                 min_liquidity_usd=1_000_000, entry_min_liquidity_usd=3_000_000,
+                 preferred_liquidity_usd=8_000_000, **kwargs):
         self.capital=max(float(capital or 10000),100)
         r=float(risk_per_trade or .015); self.default_risk_pct=min(max(r/100 if r>1 else r,.001),.02)
         cap=float(max_auto_risk_pct or 2); self.max_risk_cap_pct=min(max(cap/100 if cap>1 else cap,.001),.02)
