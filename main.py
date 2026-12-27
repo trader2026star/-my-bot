@@ -24,8 +24,8 @@ SET_WEBHOOK_ON_BOOT = os.getenv('SET_WEBHOOK_ON_BOOT', '1') == '1'
 bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
 sess = requests.Session()
 
-BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '70'))
-AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '70'))
+BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '60'))
+AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '60'))
 AUTO_PENDING_ALERTS = os.getenv('AUTO_PENDING_ALERTS', '1') == '1'
 MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '6.5'))
 MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '5000000'))
@@ -73,6 +73,12 @@ PRIORITY = [
 def base_symbol(s):
     sym = str(s or '').upper().strip().split(':')[0].split('/')[0]
     return sym[:-4] if sym.endswith('USDT') and len(sym) > 4 else sym
+
+
+def fmt_lvl(x):
+    v = float(x)
+    d = 6 if abs(v) < 1 else 4 if abs(v) < 100 else 2
+    return f'{v:.{d}f}'
 
 
 def db():
@@ -291,8 +297,7 @@ def analyze(sym, chat=None, manual=False, verbose=True, counts=None, btc=None, s
         details = (sig or {}).get('details') or {}
         score = int((sig or {}).get('score') or 0)
         live = t['price'] or closed_px
-        d_fmt = 10 if live < .0001 else 8 if live < .01 else 6 if live < 1 else 4 if live < 100 else 2
-        fmt = lambda x: f'{float(x):.{d_fmt}f}'
+        fmt = lambda x: fmt_lvl(x)
         cand_dir = (sig or {}).get('candidate_direction') or (sig or {}).get('direction') or ''
         tp_list = list((sig or {}).get('take_profits') or [])
 
@@ -338,10 +343,6 @@ def analyze(sym, chat=None, manual=False, verbose=True, counts=None, btc=None, s
 
         sl = float(sig['stop_loss'])
         entry = float(sig['entry_price'])
-        if (direction == 'LONG' and (live <= sl or live >= entry + (tp_list[0] - entry) * .85)) or (
-            direction == 'SHORT' and (live >= sl or live <= entry - (entry - tp_list[0]) * .85)
-        ):
-            return False
 
         if not manual:
             if len(q('SELECT signal_id FROM positions')) >= MAX_POS:
@@ -468,8 +469,8 @@ def run_scan(chat=None):
                 for sc, b, st, d, live, elo, ehi, sl, tp1, tp2, tp3 in shortlist[:10]:
                     badge = '🟢 LONG' if d == 'LONG' else '🔴 SHORT' if d == 'SHORT' else d
                     lvls = (
-                        f'\n   E: <code>{elo:.4g}-{ehi:.4g}</code> | SL: <code>{sl:.4g}</code>'
-                        f' | TP: <code>{tp1:.4g}/{tp2:.4g}/{tp3:.4g}</code>'
+                        f'\n   E: <code>{fmt_lvl(elo)}-{fmt_lvl(ehi)}</code> | SL: <code>{fmt_lvl(sl)}</code>'
+                        f' | TP: <code>{fmt_lvl(tp1)}/{fmt_lvl(tp2)}/{fmt_lvl(tp3)}</code>'
                         if all(v is not None for v in (elo, ehi, sl, tp1, tp2, tp3)) else ''
                     )
                     lines.append(f'• <b>{b}</b> {badge} ({st} | <code>{sc}/100</code>){lvls}')
