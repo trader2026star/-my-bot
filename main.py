@@ -16,7 +16,7 @@ DB_PATH=os.getenv('DB_PATH','/tmp/my_expert_fibonacci.db')
 WEBHOOK_URL=(os.getenv('WEBHOOK_URL') or os.getenv('RENDER_EXTERNAL_URL') or '').strip().rstrip('/')
 bingx=ccxt.bingx({'enableRateLimit':True,'timeout':20000,'options':{'defaultType':'swap'}})
 sess=requests.Session()
-BASE_MIN_SCORE=int(os.getenv('MIN_SIGNAL_SCORE','80')); AUTO_MIN_SCORE=int(os.getenv('AUTO_MIN_SCORE','80'))
+BASE_MIN_SCORE=int(os.getenv('MIN_SIGNAL_SCORE','72')); AUTO_MIN_SCORE=int(os.getenv('AUTO_MIN_SCORE','72'))
 MAX_STOP_PCT=float(os.getenv('MAX_STOP_PCT','6.5')); MIN_LIQUIDITY_USD=float(os.getenv('MIN_LIQUIDITY_USD','1000000'))
 ENTRY_MIN_LIQUIDITY_USD=float(os.getenv('ENTRY_MIN_LIQUIDITY_USD','3000000')); PREFERRED_LIQUIDITY_USD=float(os.getenv('PREFERRED_LIQUIDITY_USD','8000000'))
 engine=StrategyEngine(capital=float(os.getenv('BOT_CAPITAL','10000')),risk_per_trade=float(os.getenv('BOT_RISK_PER_TRADE','.015')),min_score=BASE_MIN_SCORE,auto_min_score=AUTO_MIN_SCORE,max_stop_pct=MAX_STOP_PCT,min_liquidity_usd=MIN_LIQUIDITY_USD,entry_min_liquidity_usd=ENTRY_MIN_LIQUIDITY_USD,preferred_liquidity_usd=PREFERRED_LIQUIDITY_USD)
@@ -24,6 +24,7 @@ lock=threading.RLock(); scan_lock=threading.Lock(); ex_lock=threading.RLock(); s
 SCAN_INTERVAL=int(os.getenv('SCAN_INTERVAL_SECONDS','900')); COOLDOWN=int(os.getenv('SIGNAL_COOLDOWN_SECONDS','7200'))
 MAX_AUTO=int(os.getenv('MAX_AUTO_SCAN_SYMBOLS','100')); MAX_MANUAL=int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS','140'))
 MAX_POS=int(os.getenv('MAX_TRACKED_POSITIONS','3')); stats={'scanned_pairs':0,'signals_sent':0,'errors':0}
+STAGE_NAMES=('d1','h4','impulse','zone','structure','trigger15m','adx','momentum')
 PRIORITY=['BTC','ETH','SOL','BNB','XRP','SUI','LINK','AAVE','ADA','LTC','NEAR','RENDER','TAO','DOGE','PEPE','WLD','ONDO','PENDLE','INJ','TIA','AVAX','TRX','TON','ARB','OP','SEI','KAS']
 
 def base_symbol(s): return str(s or '').upper().strip().split(':')[0].split('/')[0].replace('USDT','')
@@ -146,6 +147,11 @@ def analyze(sym,chat=None,manual=False,counts=None,btc=None):
         bullish,closes=btc if btc is not None else btc_context()
         direction,closed_px,sig=engine.analyze_multi_timeframe(ohlcv_daily=d1,ohlcv_4h=h4,ohlcv_1h=h1,ohlcv_15m=m15,asset_type='crypto',btc_bullish=bullish,btc_closes=closes,order_book=ob,volume_24h_usd=vol)
         stats['scanned_pairs']+=1; details=(sig or {}).get('details') or {}; score=int((sig or {}).get('score') or 0)
+        if counts is not None:
+            diag=details.get('diagnostics') or {}
+            counts['EVALUATED']+=1
+            for stage in STAGE_NAMES:
+                if diag.get(stage): counts[stage]+=1
         if direction not in ('LONG','SHORT') or score<(BASE_MIN_SCORE if manual else AUTO_MIN_SCORE) or not sig:
             if manual:
                 why=(sig or {}).get('reason','لا يوجد إعداد مكتمل')
@@ -217,12 +223,14 @@ def run_scan(chat=None):
     try:
         monitor(); btc=btc_context(); syms=markets(); syms=syms[:MAX_MANUAL if chat else MAX_AUTO]
         syms.sort(key=lambda s:0 if base_symbol(s) in PRIORITY else 1)
-        counts={'TOTAL':0,'LONG':0,'SHORT':0}
+        counts={'TOTAL':0,'LONG':0,'SHORT':0,'EVALUATED':0,**{k:0 for k in STAGE_NAMES}}
         if chat:tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\nحد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$ | دفتر الأوامر من: {ENTRY_MIN_LIQUIDITY_USD/1_000_000:.1f}M$ | المفضل: {PREFERRED_LIQUIDITY_USD/1_000_000:.1f}M$',chat)
         for s in syms:
             if not chat and counts['TOTAL']>=3:break
             analyze(s,chat,chat is not None,counts,btc); time.sleep(.04)
-        if chat:tg(f'انتهى الفحص. المفحوص: {stats["scanned_pairs"]} | الإشارات: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})',chat)
+        if chat:
+            stages=' | '.join(f'{k}:{counts[k]}' for k in STAGE_NAMES)
+            tg(f'انتهى الفحص. المفحوص: {counts["EVALUATED"]} | الإشارات: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})\nمراحل التأكيد: {stages}',chat)
     finally:scan_lock.release()
 def scheduler():
     time.sleep(15)
