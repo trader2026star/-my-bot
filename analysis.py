@@ -7,8 +7,8 @@ log = logging.getLogger('MtfProEngine')
 
 
 class StrategyEngine:
-    def __init__(self, capital=10000.0, risk_per_trade=0.015, min_score=70,
-                 max_stop_pct=6.5, auto_min_score=70, max_auto_risk_pct=2.0,
+    def __init__(self, capital=10000.0, risk_per_trade=0.015, min_score=60,
+                 max_stop_pct=6.5, auto_min_score=60, max_auto_risk_pct=2.0,
                  allow_counter_trend=False, min_adx=16.0, min_rvol=1.0,
                  min_liquidity_usd=5_000_000, entry_min_liquidity_usd=10_000_000,
                  preferred_liquidity_usd=20_000_000, **kwargs):
@@ -18,8 +18,8 @@ class StrategyEngine:
         cap = float(max_auto_risk_pct or 2)
         self.max_risk_cap_pct = min(max(cap / 100 if cap > 1 else cap, .001), .02)
         self.risk_per_trade = self.default_risk_pct
-        self.min_score = max(55, min(100, int(min_score or 70)))
-        self.auto_min_score = max(55, min(100, int(auto_min_score or 70)))
+        self.min_score = max(50, min(100, int(min_score or 60)))
+        self.auto_min_score = max(50, min(100, int(auto_min_score or 60)))
         self.max_stop_pct = min(max(float(max_stop_pct or 6.5), .3), 12)
         self.allow_counter_trend = bool(allow_counter_trend)
         self.min_adx = float(min_adx)
@@ -27,7 +27,7 @@ class StrategyEngine:
         self.min_volume_24h_usd = float(min_liquidity_usd)
         self.entry_min_liquidity_usd = float(entry_min_liquidity_usd)
         self.preferred_liquidity_usd = float(preferred_liquidity_usd)
-        self.min_tp2_rr = 1.6
+        self.min_tp2_rr = 1.35
         self.fee_rate = .0006
         self.slippage_rate = .0005
         self.funding_buffer_rate = .0004
@@ -144,7 +144,7 @@ class StrategyEngine:
         sub = df.iloc[-lookback:]
         for _, row in sub.iterrows():
             body = abs(float(row.close) - float(row.open))
-            if body >= atr * 1.1:
+            if body >= atr * 1.05:
                 if long and float(row.close) > float(row.open):
                     return True
                 if (not long) and float(row.close) < float(row.open):
@@ -189,13 +189,13 @@ class StrategyEngine:
         rng = max(h - l, 1e-12)
         if long:
             wick = min(o, cl) - l
-            touched = (l <= zhi * 1.008 and l >= zlo * .985)
-            closed_away = cl > o and cl >= zlo * 1.001
-            return touched and (wick / rng >= .22) and closed_away
+            touched = (l <= zhi * 1.015 and l >= zlo * .975)
+            closed_away = cl >= o * .999 and cl >= zlo * .995
+            return touched and (wick / rng >= .20) and closed_away
         wick = h - max(o, cl)
-        touched = (h >= zlo * .992 and h <= zhi * 1.015)
-        closed_away = cl < o and cl <= zhi * .999
-        return touched and (wick / rng >= .22) and closed_away
+        touched = (h >= zlo * .985 and h <= zhi * 1.025)
+        closed_away = cl <= o * 1.001 and cl <= zhi * 1.005
+        return touched and (wick / rng >= .20) and closed_away
 
     def _evaluate_direction(self, direction, price, atr, adx, mtf, d1, h4, h1, m15, btc_bullish, volume_24h_usd):
         long = direction == 'LONG'
@@ -225,8 +225,8 @@ class StrategyEngine:
             tps = [lo - span * .272, lo - span * .618, lo - span * 1.0]
 
         last = float(m15.close.iloc[-1])
-        in_ote = (zlo * .992 <= last <= zhi * 1.008)
-        near_ote = (zlo * .970 <= last <= zhi * 1.030)
+        in_ote = (zlo * .985 <= last <= zhi * 1.015)
+        near_ote = (zlo * .950 <= last <= zhi * 1.050)
 
         h1h = float(h1.high.iloc[-10:-1].max())
         h1l = float(h1.low.iloc[-10:-1].min())
@@ -246,12 +246,12 @@ class StrategyEngine:
         rejects = []
         checks = [
             (d_bias == same, 12, 'اتجاه 1D'),
-            (h4_bias == same, 18, 'اتجاه 4H'),
+            (h4_bias == same, 20, 'اتجاه 4H'),
             (sweep, 10, 'Liquidity Sweep'),
-            (bos, 15, 'BOS/MSS على 1H'),
+            (bos, 16, 'BOS/MSS على 1H'),
             (disp, 10, 'Displacement'),
-            (in_ote or near_ote, 15, 'منطقة OTE/فيبوناتشي'),
-            (fvg_ok or ob_ok, 10, 'FVG/OB متداخل'),
+            (in_ote or near_ote, 14, 'منطقة OTE/فيبوناتشي'),
+            (fvg_ok or ob_ok, 12, 'FVG/OB متداخل'),
             (rej_ok, 10, 'شمعة رفض + إغلاق 15M'),
         ]
         for ok, pts, label in checks:
@@ -266,7 +266,7 @@ class StrategyEngine:
             reasons.append('ADX')
 
         if btc_bullish is not None and ((long and not btc_bullish) or (not long and btc_bullish)):
-            score -= 5
+            score -= 4
             reasons.append('تعارض مع سياق BTC')
 
         if volume_24h_usd is not None and volume_24h_usd < self.min_volume_24h_usd:
@@ -278,15 +278,11 @@ class StrategyEngine:
             sl = lo - pad
             if sl >= entry_mid:
                 sl = entry_mid - max(atr * .8, entry_mid * .004)
-            if sl >= last:
-                rejects.append('وقف الخسارة أعلى من السعر الحالي أو يساويه')
             risk = entry_mid - sl
         else:
             sl = hi + pad
             if sl <= entry_mid:
                 sl = entry_mid + max(atr * .8, entry_mid * .004)
-            if sl <= last:
-                rejects.append('وقف الخسارة أقل من السعر الحالي أو يساويه')
             risk = sl - entry_mid
 
         risk_pct = risk / max(entry_mid, 1e-12) * 100
@@ -301,16 +297,15 @@ class StrategyEngine:
         if score < self.min_score:
             rejects.append(f'التقييم أقل من {self.min_score}')
 
-        hard_rejects = [r for r in rejects if 'OTE' not in r and 'شمعة رفض' not in r]
+        hard_rejects = [r for r in rejects if 'OTE' not in r and 'شمعة رفض' not in r and 'التقييم' not in r]
         status = 'SIGNAL'
-        if not in_ote:
+        if score < self.min_score:
+            status = 'PENDING_ZONE' if (not hard_rejects and near_ote and score >= max(50, self.min_score - 12)) else 'WAIT'
+        elif not in_ote:
             rejects.append('السعر خارج OTE 0.618–0.786')
-            if not hard_rejects and near_ote and score >= max(55, self.min_score - 15):
-                status = 'PENDING_ZONE'
-            else:
-                status = 'WAIT'
+            status = 'PENDING_ZONE' if (not hard_rejects and near_ote) else 'WAIT'
         elif not rej_ok or hard_rejects:
-            status = 'PENDING_ZONE' if (not hard_rejects and score >= max(60, self.min_score - 10)) else 'WAIT'
+            status = 'PENDING_ZONE' if not hard_rejects else 'WAIT'
 
         return {
             'direction': direction, 'status': status,
