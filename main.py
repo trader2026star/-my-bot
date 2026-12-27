@@ -24,8 +24,9 @@ SET_WEBHOOK_ON_BOOT = os.getenv('SET_WEBHOOK_ON_BOOT', '1') == '1'
 bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
 sess = requests.Session()
 
-BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '80'))
-AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '80'))
+BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '70'))
+AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '70'))
+AUTO_PENDING_ALERTS = os.getenv('AUTO_PENDING_ALERTS', '1') == '1'
 MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '6.5'))
 MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '5000000'))
 ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000'))
@@ -51,9 +52,11 @@ seen_set = set()
 cache = {}
 ticker_cache = {}
 sent_cache = {}
+pending_cache = {}
 
 SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '900'))
 COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
+PENDING_COOLDOWN = int(os.getenv('PENDING_COOLDOWN_SECONDS', '10800'))
 MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '100'))
 MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
 MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '3'))
@@ -289,28 +292,33 @@ def analyze(sym, chat=None, manual=False, verbose=True, counts=None, btc=None, s
         live = t['price'] or closed_px
         d_fmt = 10 if live < .0001 else 8 if live < .01 else 6 if live < 1 else 4 if live < 100 else 2
         fmt = lambda x: f'{float(x):.{d_fmt}f}'
+        cand_dir = (sig or {}).get('candidate_direction') or (sig or {}).get('direction') or ''
 
         if shortlist is not None and score >= 45 and direction in ('PENDING_ZONE', 'WAIT'):
-            cand_dir = (sig or {}).get('candidate_direction') or (sig or {}).get('direction') or ''
             shortlist.append((score, b, direction, cand_dir, live, (sig or {}).get('reason', '')))
 
-        if direction == 'PENDING_ZONE' and manual and verbose and sig:
-            msg = (
-                f'👀 <b>مراقبة ICT OTE (0.618–0.786) — {sig.get("status")}</b>\n━━━━━━━━━━━━━━━━━━\n'
-                f'💎 <b>{b}/USDT</b> | السعر: <code>{fmt(live)}</code>\n⭐ التقييم: <code>{score}/100</code>\n'
-                f'📍 منطقة OTE: <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
-                f'🎯 نقطة 0.705: <code>{fmt(sig["entry_price"])}</code>\n'
-                f'🛑 الوقف المقترح: <code>{fmt(sig["stop_loss"])}</code>\n'
-                f'🧠 {sig.get("reason", "")}'
-            )
-            tg(msg, chat)
-            stats['watch_sent'] += 1
+        now = time.time()
+        if direction == 'PENDING_ZONE' and sig:
+            pkey = f'{b}:{cand_dir}'
+            should_send_pending = (manual and verbose) or (not manual and AUTO_PENDING_ALERTS and vol >= ENTRY_MIN_LIQUIDITY_USD and now - pending_cache.get(pkey, 0) >= PENDING_COOLDOWN)
+            if should_send_pending:
+                msg = (
+                    f'👀 <b>مراقبة ICT OTE (0.618–0.786) — {cand_dir}</b>\n━━━━━━━━━━━━━━━━━━\n'
+                    f'💎 <b>{b}/USDT</b> | السعر: <code>{fmt(live)}</code>\n⭐ التقييم: <code>{score}/100</code>\n'
+                    f'📍 منطقة OTE: <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
+                    f'🎯 نقطة 0.705: <code>{fmt(sig["entry_price"])}</code>\n'
+                    f'🛑 الوقف المقترح: <code>{fmt(sig["stop_loss"])}</code>\n'
+                    f'🧠 {sig.get("reason", "")}'
+                )
+                if tg(msg, chat):
+                    pending_cache[pkey] = now
+                    stats['watch_sent'] += 1
             return False
 
         min_req = BASE_MIN_SCORE if manual else AUTO_MIN_SCORE
         if direction not in ('LONG', 'SHORT') or score < min_req or not sig:
             if manual and verbose:
-                tg(f'{b}: لا توجد إشارة مكتملة ({direction} | {score}/100)\n{sig.get("reason", "")}', chat)
+                tg(f'{b}: لا توجد إشارة مكتملة ({direction} | {cand_dir} | {score}/100)\n{(sig or {}).get("reason", "")}', chat)
             return False
 
         risk = float(details.get('risk_pct') or 0)
@@ -332,7 +340,6 @@ def analyze(sym, chat=None, manual=False, verbose=True, counts=None, btc=None, s
                 return False
 
         key = f'{b}:{direction}'
-        now = time.time()
         if not manual and now - sent_cache.get(key, 0) < COOLDOWN:
             return False
 
