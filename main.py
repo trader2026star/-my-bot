@@ -17,8 +17,8 @@ WEBHOOK_URL=(os.getenv('WEBHOOK_URL') or os.getenv('RENDER_EXTERNAL_URL') or '')
 bingx=ccxt.bingx({'enableRateLimit':True,'timeout':20000,'options':{'defaultType':'swap'}})
 sess=requests.Session()
 BASE_MIN_SCORE=int(os.getenv('MIN_SIGNAL_SCORE','80')); AUTO_MIN_SCORE=int(os.getenv('AUTO_MIN_SCORE','80'))
-MAX_STOP_PCT=float(os.getenv('MAX_STOP_PCT','6.5')); MIN_LIQUIDITY_USD=float(os.getenv('MIN_LIQUIDITY_USD','5000000'))
-ENTRY_MIN_LIQUIDITY_USD=float(os.getenv('ENTRY_MIN_LIQUIDITY_USD','10000000')); PREFERRED_LIQUIDITY_USD=float(os.getenv('PREFERRED_LIQUIDITY_USD','20000000'))
+MAX_STOP_PCT=float(os.getenv('MAX_STOP_PCT','6.5')); MIN_LIQUIDITY_USD=float(os.getenv('MIN_LIQUIDITY_USD','1000000'))
+ENTRY_MIN_LIQUIDITY_USD=float(os.getenv('ENTRY_MIN_LIQUIDITY_USD','3000000')); PREFERRED_LIQUIDITY_USD=float(os.getenv('PREFERRED_LIQUIDITY_USD','8000000'))
 engine=StrategyEngine(capital=float(os.getenv('BOT_CAPITAL','10000')),risk_per_trade=float(os.getenv('BOT_RISK_PER_TRADE','.015')),min_score=BASE_MIN_SCORE,auto_min_score=AUTO_MIN_SCORE,max_stop_pct=MAX_STOP_PCT,min_liquidity_usd=MIN_LIQUIDITY_USD,entry_min_liquidity_usd=ENTRY_MIN_LIQUIDITY_USD,preferred_liquidity_usd=PREFERRED_LIQUIDITY_USD)
 lock=threading.RLock(); scan_lock=threading.Lock(); ex_lock=threading.RLock(); seen=deque(maxlen=500); cache={}; ticker_cache={}; sent_cache={}
 SCAN_INTERVAL=int(os.getenv('SCAN_INTERVAL_SECONDS','900')); COOLDOWN=int(os.getenv('SIGNAL_COOLDOWN_SECONDS','7200'))
@@ -91,8 +91,11 @@ def ticker(sym,force=False):
     for s in (f'{b}/USDT:USDT',f'{b}/USDT'):
         try:
             t=ex(bingx.fetch_ticker,s); p=float(t.get('last') or t.get('close') or 0); v=t.get('quoteVolume')
-            # CCXT quoteVolume is quote-currency volume; USDT quote market => USD notional approximation.
-            data={'price':p,'volume':float(v) if v is not None else None}
+            # BingX/CCXT may omit quoteVolume; derive notional from baseVolume * last price.
+            if v is None and t.get('baseVolume') is not None and p>0:
+                v=float(t.get('baseVolume') or 0)*p
+            # For USDT perpetuals, quote turnover is the best available 24h USD liquidity proxy.
+            data={'price':p,'volume':max(0.0,float(v)) if v is not None else None}
             ticker_cache[b]=(now,data); return data
         except Exception:pass
     return {'price':0,'volume':None}
@@ -129,10 +132,10 @@ def analyze(sym,chat=None,manual=False,counts=None,btc=None):
     try:
         b=base_symbol(sym); t=ticker(b); vol=t['volume']
         if vol is None:
-            if manual:tg(f'{b}: حجم التداول 24h غير متاح؛ تم إيقاف التوصية احتياطياً.',chat)
+            if manual:tg(f'{b}: حجم التداول 24h غير متاح من BingX؛ لم يتم اختراع قيمة للسيولة.',chat)
             return False
         if vol<MIN_LIQUIDITY_USD:
-            if manual:tg(f'{b}: مستبعد، السيولة أقل من 5M USD.',chat)
+            if manual:tg(f'{b}: مستبعد، تداول 24 ساعة أقل من الحد الأدنى {MIN_LIQUIDITY_USD/1_000_000:.1f}M USD.',chat)
             return False
         # Fetch higher timeframes only after liquidity gate; cached per symbol/timeframe.
         d1=candles(b,'1d',120); h4=candles(b,'4h',180); h1=candles(b,'1h',180); m15=candles(b,'15m',120)
@@ -143,7 +146,11 @@ def analyze(sym,chat=None,manual=False,counts=None,btc=None):
         bullish,closes=btc if btc is not None else btc_context()
         direction,closed_px,sig=engine.analyze_multi_timeframe(ohlcv_daily=d1,ohlcv_4h=h4,ohlcv_1h=h1,ohlcv_15m=m15,asset_type='crypto',btc_bullish=bullish,btc_closes=closes,order_book=ob,volume_24h_usd=vol)
         stats['scanned_pairs']+=1; details=(sig or {}).get('details') or {}; score=int((sig or {}).get('score') or 0)
-        if direction not in ('LONG','SHORT') or score<(BASE_MIN_SCORE if manual else AUTO_MIN_SCORE) or not sig:return False
+        if direction not in ('LONG','SHORT') or score<(BASE_MIN_SCORE if manual else AUTO_MIN_SCORE) or not sig:
+            if manual:
+                why=(sig or {}).get('reason','لا يوجد إعداد مكتمل')
+                tg(f'{b}: لا توجد صفقة مؤكدة حالياً. التقييم {score}/100. السبب: {why}',chat)
+            return False
         risk=float(details.get('risk_pct') or 0)
         if risk<=0 or risk>MAX_STOP_PCT or len(sig.get('take_profits') or [])<3:return False
         live=t['price'] or closed_px; sl=float(sig['stop_loss']); entry=float(sig['entry_price']); tp=list(sig['take_profits'])
@@ -211,7 +218,7 @@ def run_scan(chat=None):
         monitor(); btc=btc_context(); syms=markets(); syms=syms[:MAX_MANUAL if chat else MAX_AUTO]
         syms.sort(key=lambda s:0 if base_symbol(s) in PRIORITY else 1)
         counts={'TOTAL':0,'LONG':0,'SHORT':0}
-        if chat:tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}',chat)
+        if chat:tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\nحد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$ | دفتر الأوامر من: {ENTRY_MIN_LIQUIDITY_USD/1_000_000:.1f}M$ | المفضل: {PREFERRED_LIQUIDITY_USD/1_000_000:.1f}M$',chat)
         for s in syms:
             if not chat and counts['TOTAL']>=3:break
             analyze(s,chat,chat is not None,counts,btc); time.sleep(.04)
@@ -241,7 +248,7 @@ def handle(data):
     elif cmd=='/clearpos':q('DELETE FROM positions'); tg('تم مسح الصفقات المتابعة.',chat)
     else:analyze(txt.split()[0],chat,True)
 @app.route('/')
-def index():return jsonify({'status':'running','strategy':STRATEGY_NAME,'min_score':AUTO_MIN_SCORE,'stats':stats})
+def index():return jsonify({'status':'running','strategy':STRATEGY_NAME,'min_score':AUTO_MIN_SCORE,'liquidity_usd':{'exclude_below':MIN_LIQUIDITY_USD,'orderbook_from':ENTRY_MIN_LIQUIDITY_USD,'preferred_from':PREFERRED_LIQUIDITY_USD},'stats':stats})
 @app.route('/health')
 def health():return 'OK',200
 @app.route('/tg-webhook',methods=['POST'])
