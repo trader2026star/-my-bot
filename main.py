@@ -145,7 +145,7 @@ def analyze(sym,chat=None,manual=False,counts=None,btc=None):
             return False
         ob=orderbook(b) if vol>=ENTRY_MIN_LIQUIDITY_USD else None
         bullish,closes=btc if btc is not None else btc_context()
-        direction,closed_px,sig=engine.analyze_multi_timeframe(ohlcv_daily=d1,ohlcv_4h=h4,ohlcv_1h=h1,ohlcv_15m=m15,asset_type='crypto',btc_bullish=bullish,btc_closes=closes,order_book=ob,volume_24h_usd=vol)
+        direction,closed_px,sig=engine.analyze_multi_timeframe(ohlcv_daily=d1,ohlcv_4h=h4,ohlcv_1h=h1,ohlcv_15m=m15,asset_type='crypto',btc_bullish=bullish,btc_closes=closes,order_book=ob,volume_24h_usd=vol,required_score=(BASE_MIN_SCORE if manual else AUTO_MIN_SCORE))
         stats['scanned_pairs']+=1; details=(sig or {}).get('details') or {}; score=int((sig or {}).get('score') or 0)
         if counts is not None:
             diag=details.get('diagnostics') or {}
@@ -160,7 +160,16 @@ def analyze(sym,chat=None,manual=False,counts=None,btc=None):
         risk=float(details.get('risk_pct') or 0)
         if risk<=0 or risk>MAX_STOP_PCT or len(sig.get('take_profits') or [])<3:return False
         live=t['price'] or closed_px; sl=float(sig['stop_loss']); entry=float(sig['entry_price']); tp=list(sig['take_profits'])
-        if (direction=='LONG' and (live<=sl or live>=entry+(tp[0]-entry)*.85)) or (direction=='SHORT' and (live>=sl or live<=entry-(entry-tp[0])*.85)):return False
+        # Confirm the live ticker is still inside the Fibonacci entry band (0.15% tolerance).
+        band_low=float(sig['entry_low']); band_high=float(sig['entry_high'])
+        band_tol=max(live*0.0015,1e-12)
+        if live<band_low-band_tol or live>band_high+band_tol:
+            if manual:
+                tg(f'{b}: الإعداد مؤكد فنياً لكن السعر الحالي خارج نطاق الدخول؛ لم يتم إرسال توصية متأخرة. السعر {live:.8g} / النطاق {band_low:.8g}–{band_high:.8g}.',chat)
+            return False
+        if (direction=='LONG' and (live<=sl or live>=entry+(tp[0]-entry)*.85)) or (direction=='SHORT' and (live>=sl or live<=entry-(entry-tp[0])*.85)):
+            if manual: tg(f'{b}: السعر تحرك بعيداً عن نقطة الدخول أو اقترب من TP1؛ انتظر إعادة اختبار المنطقة.',chat)
+            return False
         if not manual:
             if len(q('SELECT signal_id FROM positions'))>=MAX_POS:return False
             if q('SELECT signal_id FROM positions WHERE symbol=?',(b,),one=True):return False
