@@ -17,13 +17,14 @@ WEBHOOK_URL=(os.getenv('WEBHOOK_URL') or os.getenv('RENDER_EXTERNAL_URL') or '')
 bingx=ccxt.bingx({'enableRateLimit':True,'timeout':20000,'options':{'defaultType':'swap'}})
 sess=requests.Session()
 BASE_MIN_SCORE=int(os.getenv('MIN_SIGNAL_SCORE','80')); AUTO_MIN_SCORE=int(os.getenv('AUTO_MIN_SCORE','80'))
-MAX_STOP_PCT=float(os.getenv('MAX_STOP_PCT','6.5')); MIN_LIQUIDITY_USD=float(os.getenv('MIN_LIQUIDITY_USD','5000000'))
+MAX_STOP_PCT=float(os.getenv('MAX_STOP_PCT','6.5')); MIN_LIQUIDITY_USD=float(os.getenv('MIN_LIQUIDITY_USD','1000000'))
 ENTRY_MIN_LIQUIDITY_USD=float(os.getenv('ENTRY_MIN_LIQUIDITY_USD','10000000')); PREFERRED_LIQUIDITY_USD=float(os.getenv('PREFERRED_LIQUIDITY_USD','20000000'))
 engine=StrategyEngine(capital=float(os.getenv('BOT_CAPITAL','10000')),risk_per_trade=float(os.getenv('BOT_RISK_PER_TRADE','.015')),min_score=BASE_MIN_SCORE,auto_min_score=AUTO_MIN_SCORE,max_stop_pct=MAX_STOP_PCT,min_liquidity_usd=MIN_LIQUIDITY_USD,entry_min_liquidity_usd=ENTRY_MIN_LIQUIDITY_USD,preferred_liquidity_usd=PREFERRED_LIQUIDITY_USD)
 lock=threading.RLock(); scan_lock=threading.Lock(); ex_lock=threading.RLock(); seen=deque(maxlen=500); cache={}; ticker_cache={}; sent_cache={}
 SCAN_INTERVAL=int(os.getenv('SCAN_INTERVAL_SECONDS','900')); COOLDOWN=int(os.getenv('SIGNAL_COOLDOWN_SECONDS','7200'))
 MAX_AUTO=int(os.getenv('MAX_AUTO_SCAN_SYMBOLS','100')); MAX_MANUAL=int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS','140'))
-MAX_POS=int(os.getenv('MAX_TRACKED_POSITIONS','3')); stats={'scanned_pairs':0,'signals_sent':0,'errors':0}
+DISCOVERY_MIN_LIQUIDITY_USD=float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD','1000000')); DISCOVERY_RVOL=float(os.getenv('DISCOVERY_MIN_RVOL','1.20')); BREAKOUT_RVOL=float(os.getenv('BREAKOUT_MIN_RVOL','1.50')); DISCOVERY_NEAR_HIGH_PCT=float(os.getenv('DISCOVERY_NEAR_HIGH_PCT','4.0'))
+discovery_cache={}; MAX_POS=int(os.getenv('MAX_TRACKED_POSITIONS','3')); stats={'scanned_pairs':0,'signals_sent':0,'errors':0}
 STAGE_NAMES=('d1','h4','impulse','zone','structure','trigger15m','adx','momentum')
 PRIORITY=['BTC','ETH','SOL','BNB','XRP','SUI','LINK','AAVE','ADA','LTC','NEAR','RENDER','TAO','DOGE','PEPE','WLD','ONDO','PENDLE','INJ','TIA','AVAX','TRX','TON','ARB','OP','SEI','KAS']
 
@@ -129,17 +130,57 @@ def btc_context():
     if not bars:return True,None
     d=engine._closed_df(engine.prepare_dataframe(bars)); bias=engine._htf_bias_4h(d)
     return bias!='SHORT',[float(x) for x in d.close.tolist()]
+def discover_setup(sym, volume_24h_usd, h4_bars):
+    """Identify watch-only pre-breakout and confirmed early-breakout conditions."""
+    try:
+        df=engine._closed_df(engine.prepare_dataframe(h4_bars))
+        if len(df)<55 or volume_24h_usd is None or volume_24h_usd<DISCOVERY_MIN_LIQUIDITY_USD:return None
+        last=df.iloc[-1]; prev=df.iloc[-21:-1]
+        resistance=float(prev.high.max()); support=float(prev.low.min()); close=float(last.close)
+        avg=float(prev.volume.mean()); rvol=float(last.volume/max(avg,1e-12))
+        dist=(resistance-close)/max(resistance,1e-12)*100
+        ema20=float(engine.calculate_ema(df.close,20).iloc[-1]); ema50=float(engine.calculate_ema(df.close,50).iloc[-1])
+        recent_low=float(df.low.iloc[-6:].min()); prior_low=float(df.low.iloc[-20:-6].min())
+        higher_lows=recent_low>prior_low
+        # Compression: latest 6-bar range is smaller than the preceding 14-bar range.
+        recent_range=float(df.high.iloc[-6:].max()-df.low.iloc[-6:].min())
+        prior_range=float(df.high.iloc[-20:-6].max()-df.low.iloc[-20:-6].min())
+        compressed=recent_range<prior_range*.75 if prior_range>0 else False
+        breakout=close>resistance and rvol>=BREAKOUT_RVOL
+        prebreak=(0<=dist<=DISCOVERY_NEAR_HIGH_PCT and rvol>=DISCOVERY_RVOL and (higher_lows or compressed) and close>=ema20)
+        if not (breakout or prebreak):return None
+        return {'symbol':base_symbol(sym),'stage':'EARLY_BREAKOUT' if breakout else 'PRE_BREAKOUT','price':close,
+                'volume_24h':float(volume_24h_usd),'rvol':rvol,'distance_pct':dist,'resistance':resistance,
+                'support':support,'reason':('إغلاق 4H فوق قمة آخر 20 شمعة مع حجم قوي' if breakout else 'قرب مقاومة 20 شمعة مع تحسن الحجم وبنية/انكماش داعم')}
+    except Exception as e:
+        log.debug('Discovery %s: %s',sym,e); return None
+
+def format_discovery(items, title='قائمة العملات تحت المراقبة'):
+    if not items:return 'لا توجد حالياً عملات اجتازت شروط المراقبة.'
+    lines=[f'🔎 <b>{title}</b> — ليست توصيات دخول مؤكدة']
+    for x in sorted(items,key=lambda z:(z['stage']!='EARLY_BREAKOUT',-z['rvol']))[:15]:
+        lines.append(f"• <b>{x['symbol']}</b> | {x['stage']} | RVOL {x['rvol']:.2f}x | 24h {x['volume_24h']/1e6:.1f}M$ | بُعد المقاومة {x['distance_pct']:.2f}% | {x['reason']}")
+    return '\n'.join(lines)
+
 def analyze(sym,chat=None,manual=False,counts=None,btc=None):
     try:
         b=base_symbol(sym); t=ticker(b); vol=t['volume']
         if vol is None:
             if manual:tg(f'{b}: حجم التداول 24h غير متاح من BingX؛ لم يتم اختراع قيمة للسيولة.',chat)
             return False
+        # Fetch 4H first so rising-volume leaders can be watched even before they meet entry liquidity.
+        h4=candles(b,'4h',180)
+        candidate=discover_setup(b,vol,h4) if h4 else None
+        if candidate:
+            discovery_cache[b]=candidate
+            if counts is not None: counts.setdefault('DISCOVERY',{})[b]=candidate
         if vol<MIN_LIQUIDITY_USD:
-            if manual:tg(f'{b}: مستبعد، تداول 24 ساعة أقل من الحد الأدنى {MIN_LIQUIDITY_USD/1_000_000:.1f}M USD.',chat)
+            if manual:
+                if candidate:
+                    tg(f"{b}: <b>{candidate['stage']}</b> للمراقبة فقط. تداول 24h {vol/1e6:.2f}M$، RVOL {candidate['rvol']:.2f}x، بُعد المقاومة {candidate['distance_pct']:.2f}%. لا توجد توصية دخول؛ السيولة أقل من حد الصفقات {MIN_LIQUIDITY_USD/1e6:.1f}M$.",chat)
+                else: tg(f'{b}: مستبعد، تداول 24 ساعة أقل من الحد الأدنى {MIN_LIQUIDITY_USD/1_000_000:.1f}M USD.',chat)
             return False
-        # Fetch higher timeframes only after liquidity gate; cached per symbol/timeframe.
-        d1=candles(b,'1d',120); h4=candles(b,'4h',180); h1=candles(b,'1h',180); m15=candles(b,'15m',120)
+        d1=candles(b,'1d',120); h1=candles(b,'1h',180); m15=candles(b,'15m',120)
         if not all((d1,h4,h1,m15)):
             if manual:tg(f'{b}: بيانات فريمات MTF غير مكتملة.',chat)
             return False
@@ -236,14 +277,15 @@ def run_scan(chat=None):
     try:
         monitor(); btc=btc_context(); syms=markets(); syms=syms[:MAX_MANUAL if chat else MAX_AUTO]
         syms.sort(key=lambda s:0 if base_symbol(s) in PRIORITY else 1)
-        counts={'TOTAL':0,'LONG':0,'SHORT':0,'EVALUATED':0,**{k:0 for k in STAGE_NAMES}}
+        counts={'TOTAL':0,'LONG':0,'SHORT':0,'EVALUATED':0,'DISCOVERY':{},**{k:0 for k in STAGE_NAMES}}
         if chat:tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\nحد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$ | دفتر الأوامر من: {ENTRY_MIN_LIQUIDITY_USD/1_000_000:.1f}M$ | المفضل: {PREFERRED_LIQUIDITY_USD/1_000_000:.1f}M$',chat)
         for s in syms:
             if not chat and counts['TOTAL']>=3:break
             analyze(s,chat,chat is not None,counts,btc); time.sleep(.04)
         if chat:
             stages=' | '.join(f'{k}:{counts[k]}' for k in STAGE_NAMES)
-            tg(f'انتهى الفحص. المفحوص: {counts["EVALUATED"]} | الإشارات: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})\nمراحل التأكيد: {stages}',chat)
+            tg(f'انتهى الفحص. المفحوص فعلياً: {counts["EVALUATED"]} | الإشارات: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})\nمراحل التأكيد: {stages}',chat)
+            tg(format_discovery(list(counts['DISCOVERY'].values())),chat)
     finally:scan_lock.release()
 def scheduler():
     time.sleep(15)
@@ -254,13 +296,14 @@ def scheduler():
             if TELEGRAM_CHAT_ID:run_scan()
         except Exception:log.exception('Scheduler')
         time.sleep(max(60,SCAN_INTERVAL))
-HELP=f'{STRATEGY_TITLE}\nأرسل رمز العملة للفحص.\n/scan فحص السوق\n/positions الصفقات المتابعة\n/stats سجل النتائج\n/health حالة البوت'
+HELP=f'{STRATEGY_TITLE}\nأرسل رمز العملة للفحص.\n/scan فحص السوق\n/leaders العملات قبل/بداية الاختراق\n/positions الصفقات المتابعة\n/stats سجل النتائج\n/health حالة البوت'
 def handle(data):
     m=data.get('message') or data.get('edited_message') or {}; chat=m.get('chat',{}).get('id'); txt=(m.get('text') or '').strip()
     if not chat or not txt or (ALLOWED_CHAT_IDS and str(chat) not in ALLOWED_CHAT_IDS):return
     cmd=txt.split()[0].split('@')[0].lower()
     if cmd in ('/start','/help'):tg(HELP,chat)
     elif cmd=='/health':tg('🟢 BOT ONLINE — '+STRATEGY_TITLE,chat)
+    elif cmd=='/leaders':tg(format_discovery(list(discovery_cache.values())),chat)
     elif cmd in ('/scan','/gainers'):threading.Thread(target=run_scan,args=(chat,),daemon=True).start()
     elif cmd=='/positions':
         ps=q('SELECT * FROM positions'); tg('\n'.join([f'{p["symbol"]} {p["direction"]} entry {p["entry"]} SL {p["sl"]} TP {p["tp1"]}/{p["tp2"]}/{p["tp3"]} [{p["stage"]}]' for p in ps]) or 'لا توجد صفقات متابعة.',chat)
@@ -269,7 +312,7 @@ def handle(data):
     elif cmd=='/clearpos':q('DELETE FROM positions'); tg('تم مسح الصفقات المتابعة.',chat)
     else:analyze(txt.split()[0],chat,True)
 @app.route('/')
-def index():return jsonify({'status':'running','strategy':STRATEGY_NAME,'min_score':AUTO_MIN_SCORE,'liquidity_usd':{'exclude_below':MIN_LIQUIDITY_USD,'orderbook_from':ENTRY_MIN_LIQUIDITY_USD,'preferred_from':PREFERRED_LIQUIDITY_USD},'stats':stats})
+def index():return jsonify({'status':'running','strategy':STRATEGY_NAME,'min_score':AUTO_MIN_SCORE,'liquidity_usd':{'exclude_below':MIN_LIQUIDITY_USD,'discovery_from':DISCOVERY_MIN_LIQUIDITY_USD,'orderbook_from':ENTRY_MIN_LIQUIDITY_USD,'preferred_from':PREFERRED_LIQUIDITY_USD},'stats':stats})
 @app.route('/health')
 def health():return 'OK',200
 @app.route('/tg-webhook',methods=['POST'])
