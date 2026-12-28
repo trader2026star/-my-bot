@@ -7,8 +7,8 @@ import pandas as pd
 log = logging.getLogger('MtfProEngine')
 
 class StrategyEngine:
-    def __init__(self, capital=10000.0, risk_per_trade=0.015, min_score=72,
-                 max_stop_pct=6.5, auto_min_score=72, max_auto_risk_pct=2.0,
+    def __init__(self, capital=10000.0, risk_per_trade=0.015, min_score=80,
+                 max_stop_pct=6.5, auto_min_score=80, max_auto_risk_pct=2.0,
                  allow_counter_trend=False, min_adx=16.0, min_rvol=1.0,
                  min_liquidity_usd=1_000_000, entry_min_liquidity_usd=3_000_000,
                  preferred_liquidity_usd=8_000_000, **kwargs):
@@ -81,10 +81,10 @@ class StrategyEngine:
         look=h4.iloc[-80:]; hi=float(look.high.max()); lo=float(look.low.min()); span=hi-lo
         if span<=0:return None
         if long:
-            fib50=hi-span*.50; fib618=hi-span*.618; zlo,zhi=sorted((fib618,fib50))
+            fib50=hi-span*.50; fib618=hi-span*.618; fib786=hi-span*.786; zlo,zhi=sorted((fib786,fib50))
             impulse_ok=float(h4.close.iloc[-1])>float(h4.close.iloc[max(0,len(h4)-20)]) and self._tf_bias(h4)!='BEARISH'
         else:
-            fib50=lo+span*.50; fib618=lo+span*.618; zlo,zhi=sorted((fib50,fib618))
+            fib50=lo+span*.50; fib618=lo+span*.618; fib786=lo+span*.786; zlo,zhi=sorted((fib50,fib786))
             impulse_ok=float(h4.close.iloc[-1])<float(h4.close.iloc[max(0,len(h4)-20)]) and self._tf_bias(h4)!='BULLISH'
         last=float(m15.close.iloc[-1]); zone_mid=(zlo+zhi)/2
         # Accept a modest ATR/percentage buffer and a recent zone touch followed by a reclaim.
@@ -95,22 +95,38 @@ class StrategyEngine:
         zone_setup=near_zone or (touched and abs(last-zone_mid)/max(zone_mid,1e-12)<=.025)
         h1h=float(h1.high.iloc[-9:-1].max()); h1l=float(h1.low.iloc[-9:-1].min())
         h1c=float(h1.close.iloc[-1]); h1lo=float(h1.low.iloc[-1]); h1hi=float(h1.high.iloc[-1])
-        # BOS or liquidity-sweep reclaim / CHoCH are accepted as structural evidence.
+        # Structure is confirmed by ANY one valid 1H event, or a fresh 15M
+        # break after the Fibonacci zone was touched. This avoids requiring BOS,
+        # CHoCH and sweep simultaneously while retaining directional confirmation.
+        prev_h1 = h1.iloc[-9:-1]
+        prev_m15 = m15.iloc[-7:-1]
         if long:
-            bos=h1c>h1h
-            sweep=(h1lo<float(h1.low.iloc[-9:-1].min()) and h1c>float(h1.close.iloc[-2]))
+            bos=h1c>float(prev_h1.high.max())
+            sweep=(h1lo<float(prev_h1.low.min()) and h1c>float(h1.close.iloc[-2]) and h1c>float(h1.open.iloc[-1]))
+            choch=h1c>float(h1.high.iloc[-5:-1].max()) and h1c>float(h1.open.iloc[-1])
+            m15_structure=(last>float(prev_m15.high.max()) and last>float(m15.open.iloc[-1]))
             trig=(last>float(m15.open.iloc[-1]) and last>float(m15.close.iloc[-2])) or (last>float(m15.high.iloc[-2]) and last>float(m15.open.iloc[-1]))
         else:
-            bos=h1c<h1l
-            sweep=(h1hi>float(h1.high.iloc[-9:-1].max()) and h1c<float(h1.close.iloc[-2]))
+            bos=h1c<float(prev_h1.low.min())
+            sweep=(h1hi>float(prev_h1.high.max()) and h1c<float(h1.close.iloc[-2]) and h1c<float(h1.open.iloc[-1]))
+            choch=h1c<float(h1.low.iloc[-5:-1].min()) and h1c<float(h1.open.iloc[-1])
+            m15_structure=(last<float(prev_m15.low.min()) and last<float(m15.open.iloc[-1]))
             trig=(last<float(m15.open.iloc[-1]) and last<float(m15.close.iloc[-2])) or (last<float(m15.low.iloc[-2]) and last<float(m15.open.iloc[-1]))
-        structure_ok=bos or sweep
+        structure_ok=bos or sweep or choch or (zone_setup and m15_structure)
+        # Lightweight demand/supply proxy: recent 4H base candle cluster around a pivot.
+        base=h4.iloc[-24:-2]
+        if long:
+            demand_low=float(base.low.nsmallest(3).min()); demand_high=float(base.loc[base.low<=base.low.quantile(.20),'high'].max())
+            sd_ok=(demand_low-tol<=last<=demand_high+tol) if demand_high>=demand_low else abs(last-demand_low)<=tol
+        else:
+            supply_high=float(base.high.nlargest(3).max()); supply_low=float(base.loc[base.high>=base.high.quantile(.80),'low'].min())
+            sd_ok=(supply_low-tol<=last<=supply_high+tol) if supply_high<=supply_low else abs(last-supply_high)<=tol
         d_bias=self._tf_bias(d1); h4_bias=self._tf_bias(h4); h1_bias=self._tf_bias(h1)
         mom=self._momentum_metrics(h1)
         momentum_ok=mom['bull_momentum' if long else 'bear_momentum'] or mom['ema_stack_bull' if long else 'ema_stack_bear']
         # 1D, ADX and momentum are weighted context, not mandatory vetoes.
         score=0; reasons=[]; rejects=[]
-        checks=[(d_bias==same,8,'اتجاه 1D'),(h4_bias==same,18,'اتجاه 4H'),(impulse_ok,10,'اندفاع سوينغ'),(zone_setup,18,'منطقة Fibonacci'),(structure_ok,18,'BOS/CHoCH أو سحب سيولة 1H'),(trig,12,'تفعيل 15M'),(adx>=self.min_adx,4,'ADX'),(momentum_ok,8,'الزخم')]
+        checks=[(d_bias==same,8,'اتجاه 1D'),(h4_bias==same,16,'اتجاه 4H'),(impulse_ok,8,'اندفاع سوينغ'),(zone_setup,16,'Golden Pocket 0.50–0.786'),(sd_ok,8,'Supply/Demand'),(structure_ok,18,'BOS/CHoCH أو سحب سيولة 1H'),(trig,10,'تفعيل 15M'),(adx>=self.min_adx,4,'ADX'),(momentum_ok,8,'الزخم')]
         for ok,pts,label in checks:
             if ok: score+=pts; reasons.append(label)
         if btc_bullish is not None and ((long and not btc_bullish) or (not long and btc_bullish)): score-=3
@@ -138,9 +154,9 @@ class StrategyEngine:
         return {'direction':direction,'score':max(0,min(100,int(score))),'entry_low':zlo,'entry_high':zhi,'entry_price':zone_mid,
                 'stop_loss':sl,'take_profits':tps,'risk_pct':risk_pct,'rr_ratio':f'1 : {rr:.2f}','rr_ratio_num':rr,
                 'reasons':reasons,'rejects':rejects,'aligned':sum(x==same for x in (d_bias,h4_bias,h1_bias)),
-                'fib50':fib50,'fib618':fib618,'bias':f'1D {d_bias} / 4H {h4_bias}',
-                'setup_type':'FIBONACCI_GOLDEN_POCKET_BOS_SWEEP','adx':adx,
-                'diagnostics':{'d1':d_bias==same,'h4':h4_bias==same,'impulse':impulse_ok,'zone':zone_setup,'structure':structure_ok,'trigger15m':trig,'adx':adx>=self.min_adx,'momentum':momentum_ok}}
+                'fib50':fib50,'fib618':fib618,'fib786':fib786,'fib_ext_1618':(lo+span*1.618 if long else hi-span*.618),'fib_ext_2618':(lo+span*2.618 if long else hi-span*1.618),'fib_ext_3618':(lo+span*3.618 if long else hi-span*2.618),'sd_ok':sd_ok,'choch':choch,'bias':f'1D {d_bias} / 4H {h4_bias}',
+                'setup_type':'FIBONACCI_GOLDEN_POCKET_SD_BOS_CHOCH_SWEEP','adx':adx,
+                'diagnostics':{'d1':d_bias==same,'h4':h4_bias==same,'impulse':impulse_ok,'zone':zone_setup,'structure':structure_ok,'trigger15m':trig,'adx':adx>=self.min_adx,'momentum':momentum_ok,'structure_source':('1H_BOS' if bos else '1H_SWEEP' if sweep else '1H_CHOCH' if choch else '15M_ZONE_BOS' if m15_structure and zone_setup else 'NONE')}}
 
     def calculate_risk_management(self,entry_price,stop_loss,risk_pct=None,regime='4H',halve_size=False):
         entry=max(float(entry_price or 0),1e-12); sl=float(stop_loss or entry*.98); dist=abs(entry-sl)
@@ -176,7 +192,7 @@ class StrategyEngine:
         best=max(valid,key=lambda x:x['score']) if valid else min(candidates,key=lambda x:(len(x['rejects']),-x['score']))
         ok=bool(valid) and asset_type=='crypto'
         detail={'risk_pct':round(best['risk_pct'],2),'regime':best['bias'],'setup_type':best['setup_type'],'mtf_summary':best['bias'],
-                'fib_0_50':best['fib50'],'fib_0_618':best['fib618'],'confirmation_evidence':'، '.join(best['reasons'])}
+                'fib_0_50':best['fib50'],'fib_0_618':best['fib618'],'fib_0_786':best['fib786'],'fib_extensions':{'1.618':best['fib_ext_1618'],'2.618':best['fib_ext_2618'],'3.618':best['fib_ext_3618']},'supply_demand_confirmed':best['sd_ok'],'choch_confirmed':best['choch'],'confirmation_evidence':'، '.join(best['reasons']),'structure_source':best.get('diagnostics',{}).get('structure_source','NONE')}
         payload={'signal_id':uuid.uuid4().hex[:16],'direction':best['direction'],'score':best['score'],'entry_low':best['entry_low'],
                  'entry_high':best['entry_high'],'entry_price':best['entry_price'],'stop_loss':best['stop_loss'],'take_profits':best['take_profits'],
                  'rr_ratio':best['rr_ratio'],'reason':' | '.join(best['reasons']),'details':{**detail,'diagnostics':best.get('diagnostics',{})},'setup_type':best['setup_type']}
