@@ -175,6 +175,79 @@ class StrategyEngine:
             if hit(float(t[i])):return {'action':f'TP{i+1}_REACHED','new_stop_loss':e if i==0 else float(t[i-1]),'r_result':round(abs(p-e)/max(abs(e-s),1e-12),2),'message':f'TP{i+1} تحقق'}
         return {'action':'HOLD','new_stop_loss':s,'r_result':0,'message':''}
 
+    def _evaluate_breakout_retest(self, direction, d, h4, h1, m15, atr, adx, btc_bullish, volume_24h_usd, threshold):
+        """Independent breakout-retest setup; it does not require a Fibonacci pullback."""
+        long = direction == 'LONG'
+        if min(len(d), len(h4), len(h1), len(m15)) < 55:
+            return None
+        # Resistance/support comes only from completed candles before the latest 4H bar.
+        prior = h4.iloc[-21:-1]
+        level = float(prior.high.max() if long else prior.low.min())
+        last4 = h4.iloc[-1]
+        c4 = float(last4.close)
+        rvol = float(last4.volume / max(float(prior.volume.mean()), 1e-12))
+        pad = max(atr * 0.18, c4 * 0.0015)
+        # Require a real 4H close beyond the level, then an hourly retest/hold.
+        broke = c4 > level if long else c4 < level
+        if not broke or rvol < 1.50:
+            return None
+        last1 = h1.iloc[-1]
+        c1, lo1, hi1 = float(last1.close), float(last1.low), float(last1.high)
+        retest = (lo1 <= level * 1.012 and c1 > level) if long else (hi1 >= level * 0.988 and c1 < level)
+        if not retest:
+            return None
+        last15 = m15.iloc[-1]
+        c15, o15 = float(last15.close), float(last15.open)
+        prior15 = m15.iloc[-7:-1]
+        trigger = (c15 > o15 and c15 > float(prior15.high.max())) if long else (c15 < o15 and c15 < float(prior15.low.min()))
+        d_bias, h4_bias, h1_bias = self._tf_bias(d), self._tf_bias(h4), self._tf_bias(h1)
+        same = 'BULLISH' if long else 'BEARISH'
+        mom = self._momentum_metrics(h1)
+        momentum = mom['bull_momentum' if long else 'bear_momentum'] or mom['ema_stack_bull' if long else 'ema_stack_bear']
+        score = 0; reasons = []
+        checks = [(d_bias == same, 8, 'اتجاه 1D'), (h4_bias == same, 16, 'اتجاه 4H'),
+                  (h1_bias == same, 10, 'اتجاه 1H'), (rvol >= 1.5, 14, 'حجم الاختراق أعلى من المتوسط 1.5x'),
+                  (retest, 20, 'إعادة اختبار المستوى المخترق والثبات فوقه/تحته'),
+                  (trigger, 14, 'تفعيل هيكلي 15M'), (adx >= self.min_adx, 6, 'ADX'),
+                  (momentum, 8, 'الزخم')]
+        for ok, pts, label in checks:
+            if ok: score += pts; reasons.append(label)
+        if btc_bullish is not None and ((long and not btc_bullish) or (not long and btc_bullish)):
+            score -= 3
+        entry = c1
+        # Stop is beyond the retest swing and the broken level, with ATR buffer.
+        if long:
+            sl = min(float(h1.low.iloc[-5:].min()), level - pad) - pad
+            risk = entry - sl
+            tps = [entry + risk, entry + 2*risk, entry + 3*risk]
+            band_low, band_high = level * 0.998, max(level * 1.012, entry * 1.002)
+        else:
+            sl = max(float(h1.high.iloc[-5:].max()), level + pad) + pad
+            risk = sl - entry
+            tps = [entry - risk, entry - 2*risk, entry - 3*risk]
+            band_low, band_high = min(level * 0.988, entry * 0.998), level * 1.002
+        risk_pct = risk / max(entry, 1e-12) * 100
+        rr = abs(tps[1] - entry) / max(risk, 1e-12)
+        rejects = []
+        if volume_24h_usd is not None and volume_24h_usd < self.min_volume_24h_usd: rejects.append('السيولة أقل من الحد')
+        if risk_pct > self.max_stop_pct: rejects.append('وقف الخسارة يتجاوز الحد المسموح')
+        if risk_pct < .15: rejects.append('وقف ضيق وغير واقعي')
+        if h4_bias != same: rejects.append('اتجاه 4H غير مؤيد للاختراق')
+        if not trigger: rejects.append('لا يوجد تأكيد تفعيل 15M')
+        if rr < self.min_tp2_rr: rejects.append('العائد إلى المخاطرة أقل من 2R')
+        if score < threshold: rejects.append(f'التقييم أقل من {threshold}')
+        return {'direction': direction, 'score': max(0, min(100, int(score))), 'entry_low': band_low,
+                'entry_high': band_high, 'entry_price': entry, 'stop_loss': sl, 'take_profits': tps,
+                'risk_pct': risk_pct, 'rr_ratio': f'1 : {rr:.2f}', 'rr_ratio_num': rr,
+                'reasons': reasons, 'rejects': rejects, 'fib50': None, 'fib618': None, 'fib786': None,
+                'fib_ext_1618': None, 'fib_ext_2618': None, 'fib_ext_3618': None, 'sd_ok': False,
+                'choch': False, 'bias': f'1D {d_bias} / 4H {h4_bias} / 1H {h1_bias}',
+                'setup_type': 'BREAKOUT_RETEST_4H_1H_15M', 'adx': adx,
+                'diagnostics': {'d1': d_bias == same, 'h4': h4_bias == same, 'impulse': True,
+                                'zone': True, 'structure': retest, 'trigger15m': trigger,
+                                'adx': adx >= self.min_adx, 'momentum': momentum,
+                                'structure_source': '4H_BREAKOUT_1H_RETEST'}}
+
     def analyze_multi_timeframe(self,ohlcv_daily=None,ohlcv_4h=None,ohlcv_1h=None,ohlcv_15m=None,asset_type='crypto',btc_bullish=True,btc_closes=None,funding_rate=None,volume_24h_usd=None,order_book=None,required_score=None):
         raw=[self.prepare_dataframe(x) for x in (ohlcv_daily,ohlcv_4h,ohlcv_1h,ohlcv_15m)]
         d,h4,h1,m15=[self._closed_df(x) for x in raw]
@@ -183,8 +256,9 @@ class StrategyEngine:
         atr=float(self._calculate_atr(h4).iloc[-1]); adx=self._calculate_adx(h4)
         mtf=self._mtf_alignment_summary(d,h4,h1,m15)
         threshold=self.min_score if required_score is None else max(60,min(100,int(required_score)))
-        candidates=[self._evaluate_direction(x,price,atr,adx,mtf,d,h4,h1,m15,btc_bullish,volume_24h_usd,threshold) for x in ('LONG','SHORT')]
-        candidates=[x for x in candidates if x]
+        fib_candidates=[self._evaluate_direction(x,price,atr,adx,mtf,d,h4,h1,m15,btc_bullish,volume_24h_usd,threshold) for x in ('LONG','SHORT')]
+        breakout_candidates=[self._evaluate_breakout_retest(x,d,h4,h1,m15,atr,adx,btc_bullish,volume_24h_usd,threshold) for x in ('LONG','SHORT')]
+        candidates=[x for x in (fib_candidates + breakout_candidates) if x]
         if not candidates:
             return 'WAIT',price,{'direction':'WAIT','score':0,'reason':'WAIT — تعذر تكوين مرشح صالح','details':{}}
         # Evaluate each side independently: a rejected high-score side must not hide a valid opposite side.
@@ -192,7 +266,7 @@ class StrategyEngine:
         best=max(valid,key=lambda x:x['score']) if valid else min(candidates,key=lambda x:(len(x['rejects']),-x['score']))
         ok=bool(valid) and asset_type=='crypto'
         detail={'risk_pct':round(best['risk_pct'],2),'regime':best['bias'],'setup_type':best['setup_type'],'mtf_summary':best['bias'],
-                'fib_0_50':best['fib50'],'fib_0_618':best['fib618'],'fib_0_786':best['fib786'],'fib_extensions':{'1.618':best['fib_ext_1618'],'2.618':best['fib_ext_2618'],'3.618':best['fib_ext_3618']},'supply_demand_confirmed':best['sd_ok'],'choch_confirmed':best['choch'],'confirmation_evidence':'، '.join(best['reasons']),'structure_source':best.get('diagnostics',{}).get('structure_source','NONE')}
+                'fib_0_50':best['fib50'],'fib_0_618':best['fib618'],'fib_0_786':best['fib786'],'fib_extensions':{'1.618':best['fib_ext_1618'],'2.618':best['fib_ext_2618'],'3.618':best['fib_ext_3618']},'supply_demand_confirmed':best['sd_ok'],'choch_confirmed':best['choch'],'confirmation_evidence':'، '.join(best['reasons']),'structure_source':best.get('diagnostics',{}).get('structure_source','NONE'),'entry_model':best['setup_type']}
         payload={'signal_id':uuid.uuid4().hex[:16],'direction':best['direction'],'score':best['score'],'entry_low':best['entry_low'],
                  'entry_high':best['entry_high'],'entry_price':best['entry_price'],'stop_loss':best['stop_loss'],'take_profits':best['take_profits'],
                  'rr_ratio':best['rr_ratio'],'reason':' | '.join(best['reasons']),'details':{**detail,'diagnostics':best.get('diagnostics',{})},'setup_type':best['setup_type']}
