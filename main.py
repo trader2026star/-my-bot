@@ -8,7 +8,7 @@ warnings.filterwarnings('ignore',category=FutureWarning)
 logging.basicConfig(level=logging.INFO,format='%(asctime)s [%(levelname)s] %(message)s')
 log=logging.getLogger('MY_EXPERT_MTF')
 app=Flask(__name__)
-STRATEGY_NAME='MY_EXPERT_FIBONACCI_SWING'; STRATEGY_TITLE='MY EXPERT FIBONACCI SWING (1D/4H/1H/15M)'
+STRATEGY_NAME='MY_EXPERT_FIBONACCI_SWING_PRO'; STRATEGY_TITLE='MY EXPERT FIBONACCI SWING PRO (1D/4H/1H/15M)'
 TELEGRAM_BOT_TOKEN=os.getenv('TELEGRAM_BOT_TOKEN','').strip(); TELEGRAM_CHAT_ID=os.getenv('TELEGRAM_CHAT_ID','').strip()
 ALLOWED_CHAT_IDS={x.strip() for x in os.getenv('ALLOWED_CHAT_IDS','').split(',') if x.strip()}
 if TELEGRAM_CHAT_ID: ALLOWED_CHAT_IDS.add(TELEGRAM_CHAT_ID)
@@ -16,9 +16,9 @@ DB_PATH=os.getenv('DB_PATH','/tmp/my_expert_fibonacci.db')
 WEBHOOK_URL=(os.getenv('WEBHOOK_URL') or os.getenv('RENDER_EXTERNAL_URL') or '').strip().rstrip('/')
 bingx=ccxt.bingx({'enableRateLimit':True,'timeout':20000,'options':{'defaultType':'swap'}})
 sess=requests.Session()
-BASE_MIN_SCORE=int(os.getenv('MIN_SIGNAL_SCORE','72')); AUTO_MIN_SCORE=int(os.getenv('AUTO_MIN_SCORE','72'))
-MAX_STOP_PCT=float(os.getenv('MAX_STOP_PCT','6.5')); MIN_LIQUIDITY_USD=float(os.getenv('MIN_LIQUIDITY_USD','1000000'))
-ENTRY_MIN_LIQUIDITY_USD=float(os.getenv('ENTRY_MIN_LIQUIDITY_USD','3000000')); PREFERRED_LIQUIDITY_USD=float(os.getenv('PREFERRED_LIQUIDITY_USD','8000000'))
+BASE_MIN_SCORE=int(os.getenv('MIN_SIGNAL_SCORE','80')); AUTO_MIN_SCORE=int(os.getenv('AUTO_MIN_SCORE','80'))
+MAX_STOP_PCT=float(os.getenv('MAX_STOP_PCT','6.5')); MIN_LIQUIDITY_USD=float(os.getenv('MIN_LIQUIDITY_USD','5000000'))
+ENTRY_MIN_LIQUIDITY_USD=float(os.getenv('ENTRY_MIN_LIQUIDITY_USD','10000000')); PREFERRED_LIQUIDITY_USD=float(os.getenv('PREFERRED_LIQUIDITY_USD','20000000'))
 engine=StrategyEngine(capital=float(os.getenv('BOT_CAPITAL','10000')),risk_per_trade=float(os.getenv('BOT_RISK_PER_TRADE','.015')),min_score=BASE_MIN_SCORE,auto_min_score=AUTO_MIN_SCORE,max_stop_pct=MAX_STOP_PCT,min_liquidity_usd=MIN_LIQUIDITY_USD,entry_min_liquidity_usd=ENTRY_MIN_LIQUIDITY_USD,preferred_liquidity_usd=PREFERRED_LIQUIDITY_USD)
 lock=threading.RLock(); scan_lock=threading.Lock(); ex_lock=threading.RLock(); seen=deque(maxlen=500); cache={}; ticker_cache={}; sent_cache={}
 SCAN_INTERVAL=int(os.getenv('SCAN_INTERVAL_SECONDS','900')); COOLDOWN=int(os.getenv('SIGNAL_COOLDOWN_SECONDS','7200'))
@@ -159,6 +159,8 @@ def analyze(sym,chat=None,manual=False,counts=None,btc=None):
             return False
         risk=float(details.get('risk_pct') or 0)
         if risk<=0 or risk>MAX_STOP_PCT or len(sig.get('take_profits') or [])<3:return False
+        rr=float(sig.get('rr_ratio_num') or 2.0)
+        if rr < 2.0:return False
         live=t['price'] or closed_px; sl=float(sig['stop_loss']); entry=float(sig['entry_price']); tp=list(sig['take_profits'])
         # Confirm the live ticker is still inside the Fibonacci entry band (0.15% tolerance).
         band_low=float(sig['entry_low']); band_high=float(sig['entry_high'])
@@ -182,7 +184,9 @@ def analyze(sym,chat=None,manual=False,counts=None,btc=None):
              f'🧭 <code>{details.get("regime","MTF")}</code>\n📍 الدخول: <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
              f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
              f'🥇 TP1: <code>{fmt(tp[0])}</code>\n🥈 TP2: <code>{fmt(tp[1])}</code>\n🏆 TP3: <code>{fmt(tp[2])}</code>\n'
-             f'⚖️ R:R: <code>{sig.get("rr_ratio")}</code>\n🧠 {sig.get("reason","")}')
+             f'⚖️ TP2 R:R: <code>{sig.get("rr_ratio","1 : 2.00")}</code> (≥2R)\n'
+             f'🧩 Fib 0.50/0.618/0.786 | Extensions 1.618/2.618/3.618\n'
+             f'🧠 {sig.get("reason","")}')
         if tg(msg,chat):
             stats['signals_sent']+=1; sent_cache[key]=now
             q('INSERT OR REPLACE INTO positions VALUES(?,?,?,?,?,?,?,?,?,?)',(sig.get('signal_id') or uuid.uuid4().hex[:16],b,direction,entry,sl,*tp[:3],'NEW',now))
