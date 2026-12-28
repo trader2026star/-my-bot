@@ -76,7 +76,7 @@ class StrategyEngine:
         return {'bull_momentum':ret>.25 and c.iloc[-1]>e21,'bear_momentum':ret<-.25 and c.iloc[-1]<e21,
                 'ema_stack_bull':c.iloc[-1]>e8>e21,'ema_stack_bear':c.iloc[-1]<e8<e21,'ret_pct':ret}
 
-    def _evaluate_direction(self,direction,price,atr,adx,mtf,d1,h4,h1,m15,btc_bullish,volume_24h_usd):
+    def _evaluate_direction(self,direction,price,atr,adx,mtf,d1,h4,h1,m15,btc_bullish,volume_24h_usd,required_score=None):
         long=direction=='LONG'; same='BULLISH' if long else 'BEARISH'; opposite='BEARISH' if long else 'BULLISH'
         look=h4.iloc[-80:]; hi=float(look.high.max()); lo=float(look.low.min()); span=hi-lo
         if span<=0:return None
@@ -133,7 +133,8 @@ class StrategyEngine:
         if not structure_ok: rejects.append('لا يوجد تأكيد هيكلي أو سحب سيولة 1H')
         if not trig: rejects.append('لا يوجد تفعيل 15M')
         if rr<2: rejects.append('العائد إلى المخاطرة أقل من 2R')
-        if score<self.min_score: rejects.append(f'التقييم أقل من {self.min_score}')
+        threshold=self.min_score if required_score is None else max(60,min(100,int(required_score)))
+        if score<threshold: rejects.append(f'التقييم أقل من {threshold}')
         return {'direction':direction,'score':max(0,min(100,int(score))),'entry_low':zlo,'entry_high':zhi,'entry_price':zone_mid,
                 'stop_loss':sl,'take_profits':tps,'risk_pct':risk_pct,'rr_ratio':f'1 : {rr:.2f}','rr_ratio_num':rr,
                 'reasons':reasons,'rejects':rejects,'aligned':sum(x==same for x in (d_bias,h4_bias,h1_bias)),
@@ -158,17 +159,22 @@ class StrategyEngine:
             if hit(float(t[i])):return {'action':f'TP{i+1}_REACHED','new_stop_loss':e if i==0 else float(t[i-1]),'r_result':round(abs(p-e)/max(abs(e-s),1e-12),2),'message':f'TP{i+1} تحقق'}
         return {'action':'HOLD','new_stop_loss':s,'r_result':0,'message':''}
 
-    def analyze_multi_timeframe(self,ohlcv_daily=None,ohlcv_4h=None,ohlcv_1h=None,ohlcv_15m=None,asset_type='crypto',btc_bullish=True,btc_closes=None,funding_rate=None,volume_24h_usd=None,order_book=None):
+    def analyze_multi_timeframe(self,ohlcv_daily=None,ohlcv_4h=None,ohlcv_1h=None,ohlcv_15m=None,asset_type='crypto',btc_bullish=True,btc_closes=None,funding_rate=None,volume_24h_usd=None,order_book=None,required_score=None):
         raw=[self.prepare_dataframe(x) for x in (ohlcv_daily,ohlcv_4h,ohlcv_1h,ohlcv_15m)]
         d,h4,h1,m15=[self._closed_df(x) for x in raw]
         price=float(m15.close.iloc[-1]) if len(m15) else 0
         if min(map(len,(d,h4,h1,m15)))<20:return 'WAIT',price,{'direction':'WAIT','score':0,'reason':'بيانات شموع مغلقة غير كافية','details':{}}
         atr=float(self._calculate_atr(h4).iloc[-1]); adx=self._calculate_adx(h4)
         mtf=self._mtf_alignment_summary(d,h4,h1,m15)
-        candidates=[self._evaluate_direction(x,price,atr,adx,mtf,d,h4,h1,m15,btc_bullish,volume_24h_usd) for x in ('LONG','SHORT')]
+        threshold=self.min_score if required_score is None else max(60,min(100,int(required_score)))
+        candidates=[self._evaluate_direction(x,price,atr,adx,mtf,d,h4,h1,m15,btc_bullish,volume_24h_usd,threshold) for x in ('LONG','SHORT')]
         candidates=[x for x in candidates if x]
-        best=max(candidates,key=lambda x:x['score'])
-        ok=not best['rejects'] and best['rr_ratio_num']>=2 and asset_type=='crypto'
+        if not candidates:
+            return 'WAIT',price,{'direction':'WAIT','score':0,'reason':'WAIT — تعذر تكوين مرشح صالح','details':{}}
+        # Evaluate each side independently: a rejected high-score side must not hide a valid opposite side.
+        valid=[x for x in candidates if not x['rejects'] and x['rr_ratio_num']>=self.min_tp2_rr]
+        best=max(valid,key=lambda x:x['score']) if valid else min(candidates,key=lambda x:(len(x['rejects']),-x['score']))
+        ok=bool(valid) and asset_type=='crypto'
         detail={'risk_pct':round(best['risk_pct'],2),'regime':best['bias'],'setup_type':best['setup_type'],'mtf_summary':best['bias'],
                 'fib_0_50':best['fib50'],'fib_0_618':best['fib618'],'confirmation_evidence':'، '.join(best['reasons'])}
         payload={'signal_id':uuid.uuid4().hex[:16],'direction':best['direction'],'score':best['score'],'entry_low':best['entry_low'],
