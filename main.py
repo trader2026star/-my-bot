@@ -8,7 +8,7 @@ warnings.filterwarnings('ignore',category=FutureWarning)
 logging.basicConfig(level=logging.INFO,format='%(asctime)s [%(levelname)s] %(message)s')
 log=logging.getLogger('MY_EXPERT_MTF')
 app=Flask(__name__)
-STRATEGY_NAME='MY_EXPERT_FIBONACCI_SWING_PRO'; STRATEGY_TITLE='MY EXPERT FIBONACCI SWING PRO (1D/4H/1H/15M)'
+STRATEGY_NAME='MY_EXPERT_FIBONACCI_BREAKOUT_RETEST'; STRATEGY_TITLE='MY EXPERT FIBONACCI + BREAKOUT RETEST (1D/4H/1H/15M)'
 TELEGRAM_BOT_TOKEN=os.getenv('TELEGRAM_BOT_TOKEN','').strip(); TELEGRAM_CHAT_ID=os.getenv('TELEGRAM_CHAT_ID','').strip()
 ALLOWED_CHAT_IDS={x.strip() for x in os.getenv('ALLOWED_CHAT_IDS','').split(',') if x.strip()}
 if TELEGRAM_CHAT_ID: ALLOWED_CHAT_IDS.add(TELEGRAM_CHAT_ID)
@@ -203,7 +203,7 @@ def analyze(sym,chat=None,manual=False,counts=None,btc=None):
         rr=float(sig.get('rr_ratio_num') or 2.0)
         if rr < 2.0:return False
         live=t['price'] or closed_px; sl=float(sig['stop_loss']); entry=float(sig['entry_price']); tp=list(sig['take_profits'])
-        # Confirm the live ticker is still inside the Fibonacci entry band (0.15% tolerance).
+        # Confirm the live ticker is still inside the setup-specific entry band (0.15% tolerance).
         band_low=float(sig['entry_low']); band_high=float(sig['entry_high'])
         band_tol=max(live*0.0015,1e-12)
         if live<band_low-band_tol or live>band_high+band_tol:
@@ -226,7 +226,7 @@ def analyze(sym,chat=None,manual=False,counts=None,btc=None):
              f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
              f'🥇 TP1: <code>{fmt(tp[0])}</code>\n🥈 TP2: <code>{fmt(tp[1])}</code>\n🏆 TP3: <code>{fmt(tp[2])}</code>\n'
              f'⚖️ TP2 R:R: <code>{sig.get("rr_ratio","1 : 2.00")}</code> (≥2R)\n'
-             f'🧩 Fib 0.50/0.618/0.786 | Extensions 1.618/2.618/3.618\n'
+             f'🧩 نموذج الدخول: <code>{details.get("entry_model", sig.get("setup_type", "FIBONACCI"))}</code>\n'
              f'🧠 {sig.get("reason","")}')
         if tg(msg,chat):
             stats['signals_sent']+=1; sent_cache[key]=now
