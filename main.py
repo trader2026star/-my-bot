@@ -41,6 +41,8 @@ MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '5000000'))
 ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '5000000'))
 PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '10000000'))
 
+EXCLUDED_PREFIXES = ('NCSK', 'NCCOX')
+
 engine = StrategyEngine(
     capital=float(os.getenv('BOT_CAPITAL', '10000')),
     risk_per_trade=float(os.getenv('BOT_RISK_PER_TRADE', '.015')),
@@ -86,6 +88,11 @@ STAGE_NAMES = ('d1', 'h4', 'impulse', 'zone', 'structure', 'trigger15m', 'adx', 
 
 def base_symbol(s):
     return str(s or '').upper().strip().split(':')[0].split('/')[0].replace('USDT', '')
+
+def is_excluded_symbol(s):
+    u = str(s or '').upper().strip()
+    b = base_symbol(u)
+    return u.startswith(EXCLUDED_PREFIXES) or b.startswith(EXCLUDED_PREFIXES)
 
 def db():
     os.makedirs(os.path.dirname(DB_PATH) or '.', exist_ok=True)
@@ -227,6 +234,8 @@ def markets():
         ms = ex(bingx.load_markets)
         out = []
         for s, m in ms.items():
+            if is_excluded_symbol(s):
+                continue
             if m.get('swap') and m.get('active', True) and m.get('quote') == 'USDT' and m.get('settle') == 'USDT':
                 out.append(s)
         return out
@@ -291,12 +300,18 @@ def format_discovery(items, title='قائمة العملات تحت المراق
     return '\n'.join(lines)
 
 def analyze(sym, chat=None, manual=False, counts=None, btc=None):
+    is_single_manual = manual and counts is None
     try:
+        if is_excluded_symbol(sym):
+            if is_single_manual:
+                tg(f'{base_symbol(sym)}: مستبعد تلقائياً (عقد غير قياسي/اصطناعي).', chat)
+            return False
+
         b = base_symbol(sym)
         t = ticker(b)
         vol = t['volume']
         if vol is None:
-            if manual:
+            if is_single_manual:
                 tg(f'{b}: حجم التداول 24h غير متاح من BingX؛ لم يتم اختراع قيمة للسيولة.', chat)
             return False
 
@@ -308,7 +323,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
                 counts.setdefault('DISCOVERY', {})[b] = candidate
 
         if vol < MIN_LIQUIDITY_USD:
-            if manual:
+            if is_single_manual:
                 if candidate:
                     tg(f"{b}: <b>{candidate['stage']}</b> للمراقبة فقط. تداول 24h {vol/1e6:.2f}M$، RVOL {candidate['rvol']:.2f}x، بُعد المقاومة {candidate['distance_pct']:.2f}%. لا توجد توصية دخول؛ السيولة أقل من حد الصفقات {MIN_LIQUIDITY_USD/1e6:.1f}M$.", chat)
                 else:
@@ -319,7 +334,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
         h1 = candles(b, '1h', 180)
         m15 = candles(b, '15m', 120)
         if not all((d1, h4, h1, m15)):
-            if manual:
+            if is_single_manual:
                 tg(f'{b}: بيانات فريمات MTF غير مكتملة.', chat)
             return False
 
@@ -345,7 +360,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
                     counts[stage] += 1
 
         if direction not in ('LONG', 'SHORT') or score < req_score or not sig:
-            if manual:
+            if is_single_manual:
                 why = (sig or {}).get('reason', 'لا يوجد إعداد مكتمل')
                 tg(f'{b}: لا توجد صفقة مؤكدة حالياً. التقييم {score}/100 (الحد {req_score}). السبب: {why}', chat)
             return False
@@ -367,7 +382,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
         band_high = float(sig['entry_high'])
         band_tol = max(live * ENTRY_BAND_TOL_PCT, 1e-12)
         if live < band_low - band_tol or live > band_high + band_tol:
-            if manual:
+            if is_single_manual:
                 tg(f'{b}: الإعداد مؤكد فنياً (التقييم {score}/100) لكن السعر الحالي خارج نطاق الدخول. السعر {live:.8g} / النطاق {band_low:.8g}–{band_high:.8g}.', chat)
             return False
 
