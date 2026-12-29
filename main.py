@@ -20,11 +20,11 @@ if TELEGRAM_CHAT_ID:
 
 DB_PATH = os.getenv('DB_PATH', '/tmp/my_expert_fibonacci.db')
 WEBHOOK_URL = (os.getenv('WEBHOOK_URL') or os.getenv('RENDER_EXTERNAL_URL') or '').strip().rstrip('/')
+ENABLE_BACKGROUND_WORKERS = os.getenv('ENABLE_BACKGROUND_WORKERS', '1').strip() in ('1', 'true', 'yes')
 
 bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
 sess = requests.Session()
 
-# المتغيرات الأساسية مدمجة هنا (الحد 70، سقف الوقف 25%، فلاتر النطاق والـ RSI، وأكثر من 3 صفقات تلقائياً)
 BASE_MIN_SCORE = max(60, int(os.getenv('MIN_SIGNAL_SCORE', '70')))
 AUTO_MIN_SCORE = max(60, int(os.getenv('AUTO_MIN_SCORE', '70')))
 MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '25.0'))
@@ -37,9 +37,9 @@ RSI_SHORT_MIN = float(os.getenv('RSI_SHORT_MIN', '55.0'))
 RSI_LONG_MAX = float(os.getenv('RSI_LONG_MAX', '45.0'))
 REQUIRE_DEVIATION = os.getenv('REQUIRE_DEVIATION', '1').strip() in ('1', 'true', 'yes')
 
-MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '1000000'))
-ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000'))
-PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '20000000'))
+MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '5000000'))
+ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '5000000'))
+PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '10000000'))
 
 engine = StrategyEngine(
     capital=float(os.getenv('BOT_CAPITAL', '10000')),
@@ -61,6 +61,8 @@ engine = StrategyEngine(
 lock = threading.RLock()
 scan_lock = threading.Lock()
 ex_lock = threading.RLock()
+bootstrap_lock = threading.Lock()
+bootstrapped = False
 seen = deque(maxlen=500)
 cache = {}
 ticker_cache = {}
@@ -71,7 +73,7 @@ COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
 MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '120'))
 MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
 
-DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '1000000'))
+DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '5000000'))
 DISCOVERY_RVOL = float(os.getenv('DISCOVERY_MIN_RVOL', '1.20'))
 BREAKOUT_RVOL = float(os.getenv('BREAKOUT_MIN_RVOL', '1.25'))
 DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
@@ -81,7 +83,6 @@ discovery_cache = {}
 MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '10'))
 stats = {'scanned_pairs': 0, 'signals_sent': 0, 'errors': 0}
 STAGE_NAMES = ('d1', 'h4', 'impulse', 'zone', 'structure', 'trigger15m', 'adx', 'momentum')
-PRIORITY = ['BTC']
 
 def base_symbol(s):
     return str(s or '').upper().strip().split(':')[0].split('/')[0].replace('USDT', '')
@@ -235,10 +236,12 @@ def markets():
 def btc_context():
     bars = candles('BTC', '4h')
     if not bars:
-        return True, None
+        return None, None
     d = engine._closed_df(engine.prepare_dataframe(bars))
     bias = engine._htf_bias_4h(d)
-    return bias != 'SHORT', [float(x) for x in d.close.tolist()]
+    if bias == 'NEUTRAL':
+        return None, [float(x) for x in d.close.tolist()]
+    return bias == 'LONG', [float(x) for x in d.close.tolist()]
 
 def discover_setup(sym, volume_24h_usd, h4_bars):
     try:
@@ -357,7 +360,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
 
         live = t['price'] or closed_px
         sl = float(sig['stop_loss'])
-        entry = float(sig['entry_price'])
+        tracked_entry = float(live)
         tp = list(sig['take_profits'])
 
         band_low = float(sig['entry_low'])
@@ -394,7 +397,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
             stats['signals_sent'] += 1
             now = time.time()
             q('INSERT OR REPLACE INTO sent_signals(key_id,sent_ts) VALUES(?,?)', (f'{b}:{direction}', now))
-            q('INSERT OR REPLACE INTO positions VALUES(?,?,?,?,?,?,?,?,?,?)', (sig.get('signal_id') or uuid.uuid4().hex[:16], b, direction, entry, sl, *tp[:3], 'NEW', now))
+            q('INSERT OR REPLACE INTO positions VALUES(?,?,?,?,?,?,?,?,?,?)', (sig.get('signal_id') or uuid.uuid4().hex[:16], b, direction, tracked_entry, sl, *tp[:3], 'NEW', now))
             if counts is not None:
                 counts['TOTAL'] += 1
                 counts[direction] += 1
@@ -575,7 +578,14 @@ def webhook():
     return 'OK', 200
 
 def bootstrap():
+    global bootstrapped
+    with bootstrap_lock:
+        if bootstrapped:
+            return
+        bootstrapped = True
     init_db()
+    if not ENABLE_BACKGROUND_WORKERS:
+        return
     if TELEGRAM_BOT_TOKEN and WEBHOOK_URL:
         threading.Thread(target=lambda: sess.post(f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook', json={'url': WEBHOOK_URL + '/tg-webhook', 'drop_pending_updates': False}, timeout=15), daemon=True).start()
     if os.getenv('DISABLE_SCHEDULER', '0') != '1':
