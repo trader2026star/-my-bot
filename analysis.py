@@ -9,7 +9,7 @@ log = logging.getLogger('ReclaimEngine')
 
 class StrategyEngine:
     def __init__(self, capital=10000.0, risk_per_trade=0.015, min_score=70,
-                 max_stop_pct=6.5, auto_min_score=70, max_auto_risk_pct=2.0,
+                 max_stop_pct=10.0, auto_min_score=70, max_auto_risk_pct=2.0,
                  allow_counter_trend=True, min_adx=14.0, min_rvol=0.75,
                  min_liquidity_usd=1_000_000, entry_min_liquidity_usd=3_000_000,
                  preferred_liquidity_usd=8_000_000, **kwargs):
@@ -21,7 +21,7 @@ class StrategyEngine:
         self.risk_per_trade = self.default_risk_pct
         self.min_score = max(60, min(100, int(min_score or 70)))
         self.auto_min_score = max(60, min(100, int(auto_min_score or 70)))
-        self.max_stop_pct = min(max(float(max_stop_pct or 6.5), .3), 12)
+        self.max_stop_pct = min(max(float(max_stop_pct or 10.0), .3), 15)
         self.allow_counter_trend = bool(allow_counter_trend)
         self.min_adx = float(min_adx)
         self.min_rvol = float(min_rvol)
@@ -122,14 +122,10 @@ class StrategyEngine:
         same = 'BULLISH' if long else 'BEARISH'
         opposite = 'BEARISH' if long else 'BULLISH'
 
-        # نطاق التذبذب/الاستعادة على 4H و 1H
         h4_win = h4.iloc[-30:-1]
         h1_win = h1.iloc[-24:-1]
         if len(h4_win) < 10 or len(h1_win) < 10:
             return None
-
-        level_low = float(min(h4_win.low.quantile(0.20), h1_win.low.min()))
-        level_high = float(max(h4_win.high.quantile(0.80), h1_win.high.max()))
 
         c15 = float(m15.close.iloc[-1])
         o15 = float(m15.open.iloc[-1])
@@ -141,30 +137,38 @@ class StrategyEngine:
         rvol15 = self._rvol(m15, 20)
         rvol4 = self._rvol(h4, 20)
 
+        max_sl_dist = c15 * (self.max_stop_pct / 100.0)
+
         if long:
             pivot = float(h1.iloc[-12:-1].low.quantile(0.35))
             band_low = min(pivot * 0.995, c15 * 0.996)
             band_high = max(pivot * 1.005, c15 * 1.004)
+            entry = (band_low + band_high) / 2
             reclaimed_15m = (c15 >= pivot * 0.997) and (float(m15.low.iloc[-6:].min()) <= pivot * 1.01)
             reclaimed_1h = (c1 >= pivot * 0.995)
             h4_ok = c4 >= float(h4.low.iloc[-4:-1].min()) * 0.992
             rsi_ok = rsi15 >= 45.0
             candle_ok = c15 > o15 or c1 > o1
-            sl = min(float(h1.low.iloc[-10:].min()), pivot) * 0.988
-            entry = (band_low + band_high) / 2
+            raw_sl = min(float(h1.low.iloc[-10:].min()), pivot) * 0.988
+            sl = max(raw_sl, entry - max_sl_dist)
+            if sl >= entry:
+                sl = entry - max(max_sl_dist * 0.5, entry * 0.004)
             risk = max(entry - sl, entry * 0.004)
             tps = [entry + risk * 0.85, entry + risk * 1.70, entry + risk * 2.55]
         else:
             pivot = float(h1.iloc[-12:-1].high.quantile(0.65))
             band_low = min(pivot * 0.995, c15 * 0.996)
             band_high = max(pivot * 1.005, c15 * 1.004)
+            entry = (band_low + band_high) / 2
             reclaimed_15m = (c15 <= pivot * 1.003) and (float(m15.high.iloc[-6:].max()) >= pivot * 0.99)
             reclaimed_1h = (c1 <= pivot * 1.005)
             h4_ok = c4 <= float(h4.high.iloc[-4:-1].max()) * 1.008
             rsi_ok = rsi15 <= 55.0
             candle_ok = c15 < o15 or c1 < o1
-            sl = max(float(h1.high.iloc[-10:].max()), pivot) * 1.012
-            entry = (band_low + band_high) / 2
+            raw_sl = max(float(h1.high.iloc[-10:].max()), pivot) * 1.012
+            sl = min(raw_sl, entry + max_sl_dist)
+            if sl <= entry:
+                sl = entry + max(max_sl_dist * 0.5, entry * 0.004)
             risk = max(sl - entry, entry * 0.004)
             tps = [entry - risk * 0.85, entry - risk * 1.70, entry - risk * 2.55]
 
