@@ -24,12 +24,18 @@ WEBHOOK_URL = (os.getenv('WEBHOOK_URL') or os.getenv('RENDER_EXTERNAL_URL') or '
 bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
 sess = requests.Session()
 
-# المتغيرات الأساسية مدمجة هنا (الحد الأدنى 70، سقف الوقف 25%، وأكثر من 3 صفقات تلقائياً)
+# المتغيرات الأساسية مدمجة هنا (الحد 70، سقف الوقف 25%، فلاتر النطاق والـ RSI، وأكثر من 3 صفقات تلقائياً)
 BASE_MIN_SCORE = max(60, int(os.getenv('MIN_SIGNAL_SCORE', '70')))
 AUTO_MIN_SCORE = max(60, int(os.getenv('AUTO_MIN_SCORE', '70')))
 MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '25.0'))
 ALLOW_COUNTER_TREND = os.getenv('ALLOW_COUNTER_TREND', '0').strip() in ('1', 'true', 'yes')
 MAX_AUTO_SIGNALS = max(4, int(os.getenv('MAX_AUTO_SIGNALS', '8')))
+
+RANGE_EXTREME_LOW = float(os.getenv('RANGE_EXTREME_LOW', '0.25'))
+RANGE_EXTREME_HIGH = float(os.getenv('RANGE_EXTREME_HIGH', '0.75'))
+RSI_SHORT_MIN = float(os.getenv('RSI_SHORT_MIN', '55.0'))
+RSI_LONG_MAX = float(os.getenv('RSI_LONG_MAX', '45.0'))
+REQUIRE_DEVIATION = os.getenv('REQUIRE_DEVIATION', '1').strip() in ('1', 'true', 'yes')
 
 MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '1000000'))
 ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000'))
@@ -44,7 +50,12 @@ engine = StrategyEngine(
     allow_counter_trend=ALLOW_COUNTER_TREND,
     min_liquidity_usd=MIN_LIQUIDITY_USD,
     entry_min_liquidity_usd=ENTRY_MIN_LIQUIDITY_USD,
-    preferred_liquidity_usd=PREFERRED_LIQUIDITY_USD
+    preferred_liquidity_usd=PREFERRED_LIQUIDITY_USD,
+    range_extreme_low=RANGE_EXTREME_LOW,
+    range_extreme_high=RANGE_EXTREME_HIGH,
+    rsi_short_min=RSI_SHORT_MIN,
+    rsi_long_max=RSI_LONG_MAX,
+    require_deviation=REQUIRE_DEVIATION
 )
 
 lock = threading.RLock()
@@ -375,7 +386,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
             f'🧭 <code>{details.get("regime","MTF")}</code>\n📍 الدخول: <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
             f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
             f'🥇 TP1: <code>{fmt(tp[0])}</code>\n🥈 TP2: <code>{fmt(tp[1])}</code>\n🏆 TP3: <code>{fmt(tp[2])}</code>\n'
-            f'⚖️ TP2 R:R: <code>{sig.get("rr_ratio","1 : 1.70")}</code>\n'
+            f'⚖️ TP2 R:R: <code>{sig.get("rr_ratio","1 : 2.00")}</code>\n'
             f'🧩 نموذج الدخول: <code>{details.get("entry_model", sig.get("setup_type", "RECLAIM"))}</code>\n'
             f'🧠 {sig.get("reason","")}'
         )
@@ -530,6 +541,13 @@ def index():
         'max_stop_pct': MAX_STOP_PCT,
         'max_auto_signals': MAX_AUTO_SIGNALS,
         'allow_counter_trend': ALLOW_COUNTER_TREND,
+        'range_filters': {
+            'extreme_low': RANGE_EXTREME_LOW,
+            'extreme_high': RANGE_EXTREME_HIGH,
+            'rsi_short_min': RSI_SHORT_MIN,
+            'rsi_long_max': RSI_LONG_MAX,
+            'require_deviation': REQUIRE_DEVIATION
+        },
         'liquidity_usd': {
             'exclude_below': MIN_LIQUIDITY_USD,
             'discovery_from': DISCOVERY_MIN_LIQUIDITY_USD,
