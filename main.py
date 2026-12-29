@@ -1,7 +1,7 @@
 import logging, os, sqlite3, threading, time, uuid, warnings
 from collections import deque
 import ccxt, requests
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 from analysis import StrategyEngine
 
 warnings.filterwarnings('ignore', category=FutureWarning)
@@ -24,11 +24,12 @@ WEBHOOK_URL = (os.getenv('WEBHOOK_URL') or os.getenv('RENDER_EXTERNAL_URL') or '
 bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
 sess = requests.Session()
 
-# المتغيرات الأساسية مدمجة هنا (الحد الأدنى 70 وسقف الوقف 25% للعملات المنفجرة)
+# المتغيرات الأساسية مدمجة هنا (الحد الأدنى 70، سقف الوقف 25%، وأكثر من 3 صفقات تلقائياً)
 BASE_MIN_SCORE = max(60, int(os.getenv('MIN_SIGNAL_SCORE', '70')))
 AUTO_MIN_SCORE = max(60, int(os.getenv('AUTO_MIN_SCORE', '70')))
 MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '25.0'))
 ALLOW_COUNTER_TREND = os.getenv('ALLOW_COUNTER_TREND', '0').strip() in ('1', 'true', 'yes')
+MAX_AUTO_SIGNALS = max(4, int(os.getenv('MAX_AUTO_SIGNALS', '8')))
 
 MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '1000000'))
 ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000'))
@@ -52,10 +53,11 @@ ex_lock = threading.RLock()
 seen = deque(maxlen=500)
 cache = {}
 ticker_cache = {}
+scan_offset = 0
 
 SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '900'))
 COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
-MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '100'))
+MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '120'))
 MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
 
 DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '1000000'))
@@ -65,7 +67,7 @@ DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
 ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.015'))
 
 discovery_cache = {}
-MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '3'))
+MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '10'))
 stats = {'scanned_pairs': 0, 'signals_sent': 0, 'errors': 0}
 STAGE_NAMES = ('d1', 'h4', 'impulse', 'zone', 'structure', 'trigger15m', 'adx', 'momentum')
 PRIORITY = ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'SUI', 'LINK', 'AAVE', 'ADA', 'LTC', 'NEAR', 'RENDER', 'TAO', 'DOGE', 'PEPE', 'WLD', 'ONDO', 'PENDLE', 'INJ', 'TIA', 'AVAX', 'TRX', 'TON', 'ARB', 'OP', 'SEI', 'KAS']
@@ -444,6 +446,7 @@ def monitor():
             log.exception('Monitor position')
 
 def run_scan(chat=None):
+    global scan_offset
     if not scan_lock.acquire(False):
         if chat:
             tg('يوجد فحص آخر قيد التشغيل.', chat)
@@ -451,14 +454,19 @@ def run_scan(chat=None):
     try:
         monitor()
         btc = btc_context()
-        syms = markets()
-        syms = syms[:MAX_MANUAL if chat else MAX_AUTO]
-        syms.sort(key=lambda s: 0 if base_symbol(s) in PRIORITY else 1)
+        all_syms = markets()
+        prio = [s for s in all_syms if base_symbol(s) in PRIORITY]
+        rest = [s for s in all_syms if base_symbol(s) not in PRIORITY]
+        if rest:
+            off = scan_offset % len(rest)
+            rest = rest[off:] + rest[:off]
+            scan_offset = (scan_offset + 35) % len(rest)
+        syms = (prio + rest)[:MAX_MANUAL if chat else MAX_AUTO]
         counts = {'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'EVALUATED': 0, 'DISCOVERY': {}, **{k: 0 for k in STAGE_NAMES}}
         if chat:
             tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\nالحد الأدنى للتقييم: {BASE_MIN_SCORE}/100 | سقف الوقف: {MAX_STOP_PCT:.1f}% | حد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$', chat)
         for s in syms:
-            if not chat and counts['TOTAL'] >= 3:
+            if not chat and counts['TOTAL'] >= MAX_AUTO_SIGNALS:
                 break
             analyze(s, chat, chat is not None, counts, btc)
             time.sleep(.04)
@@ -520,6 +528,7 @@ def index():
         'strategy': STRATEGY_NAME,
         'min_score': AUTO_MIN_SCORE,
         'max_stop_pct': MAX_STOP_PCT,
+        'max_auto_signals': MAX_AUTO_SIGNALS,
         'allow_counter_trend': ALLOW_COUNTER_TREND,
         'liquidity_usd': {
             'exclude_below': MIN_LIQUIDITY_USD,
