@@ -9,8 +9,8 @@ log = logging.getLogger('ReclaimEngine')
 
 class StrategyEngine:
     def __init__(self, capital=10000.0, risk_per_trade=0.015, min_score=70,
-                 max_stop_pct=10.0, auto_min_score=70, max_auto_risk_pct=2.0,
-                 allow_counter_trend=True, min_adx=14.0, min_rvol=0.75,
+                 max_stop_pct=25.0, auto_min_score=70, max_auto_risk_pct=2.0,
+                 allow_counter_trend=False, min_adx=14.0, min_rvol=0.75,
                  min_liquidity_usd=1_000_000, entry_min_liquidity_usd=3_000_000,
                  preferred_liquidity_usd=8_000_000, **kwargs):
         self.capital = max(float(capital or 10000), 100)
@@ -21,14 +21,14 @@ class StrategyEngine:
         self.risk_per_trade = self.default_risk_pct
         self.min_score = max(60, min(100, int(min_score or 70)))
         self.auto_min_score = max(60, min(100, int(auto_min_score or 70)))
-        self.max_stop_pct = min(max(float(max_stop_pct or 10.0), .3), 15)
+        self.max_stop_pct = min(max(float(max_stop_pct or 25.0), .3), 60.0)
         self.allow_counter_trend = bool(allow_counter_trend)
         self.min_adx = float(min_adx)
         self.min_rvol = float(min_rvol)
         self.min_volume_24h_usd = float(min_liquidity_usd)
         self.entry_min_liquidity_usd = float(entry_min_liquidity_usd)
         self.preferred_liquidity_usd = float(preferred_liquidity_usd)
-        self.min_tp2_rr = 1.6
+        self.min_tp2_rr = 1.5
         self.fee_rate = .0006
         self.slippage_rate = .0005
         self.funding_buffer_rate = .0004
@@ -141,8 +141,10 @@ class StrategyEngine:
 
         if long:
             pivot = float(h1.iloc[-12:-1].low.quantile(0.35))
-            band_low = min(pivot * 0.995, c15 * 0.996)
-            band_high = max(pivot * 1.005, c15 * 1.004)
+            band_low = min(pivot * 0.996, c15 * 0.995)
+            band_high = max(pivot * 1.004, c15 * 1.005)
+            if (band_high - band_low) / max(c15, 1e-12) > 0.025:
+                band_low, band_high = c15 * 0.992, c15 * 1.008
             entry = (band_low + band_high) / 2
             reclaimed_15m = (c15 >= pivot * 0.997) and (float(m15.low.iloc[-6:].min()) <= pivot * 1.01)
             reclaimed_1h = (c1 >= pivot * 0.995)
@@ -157,8 +159,10 @@ class StrategyEngine:
             tps = [entry + risk * 0.85, entry + risk * 1.70, entry + risk * 2.55]
         else:
             pivot = float(h1.iloc[-12:-1].high.quantile(0.65))
-            band_low = min(pivot * 0.995, c15 * 0.996)
-            band_high = max(pivot * 1.005, c15 * 1.004)
+            band_low = min(pivot * 0.996, c15 * 0.995)
+            band_high = max(pivot * 1.004, c15 * 1.005)
+            if (band_high - band_low) / max(c15, 1e-12) > 0.025:
+                band_low, band_high = c15 * 0.992, c15 * 1.008
             entry = (band_low + band_high) / 2
             reclaimed_15m = (c15 <= pivot * 1.003) and (float(m15.high.iloc[-6:].max()) >= pivot * 0.99)
             reclaimed_1h = (c1 <= pivot * 1.005)
@@ -179,14 +183,14 @@ class StrategyEngine:
         score = 0
         reasons = []
         checks = [
-            (reclaimed_15m, 24, 'استعادة المستوى على 15M'),
-            (reclaimed_1h, 18, 'ثبات 1H قرب النطاق'),
-            (h4_ok, 16, 'عدم كسر إبطال 4H'),
+            (reclaimed_15m, 22, 'استعادة المستوى على 15M'),
+            (reclaimed_1h, 16, 'ثبات 1H قرب النطاق'),
+            (h4_ok, 14, 'عدم كسر إبطال 4H'),
             (candle_ok, 12, 'شمعة تأكيد'),
-            (rvol15 >= self.min_rvol or rvol4 >= 1.0, 12, f'فوليوم {max(rvol15, rvol4):.2f}x'),
+            (rvol15 >= self.min_rvol or rvol4 >= 1.0, 10, f'فوليوم {max(rvol15, rvol4):.2f}x'),
             (rsi_ok, 10, f'RSI15 {rsi15:.1f}'),
-            (h4_bias == same, 8, 'توافق 4H'),
-            (d_bias == same, 6, 'توافق 1D'),
+            (h4_bias == same, 10, 'توافق 4H'),
+            (d_bias == same, 8, 'توافق 1D'),
             (adx >= self.min_adx, 6, 'ADX'),
         ]
         for ok, pts, label in checks:
@@ -197,7 +201,7 @@ class StrategyEngine:
         if btc_bullish is not None and ((long and not btc_bullish) or (not long and btc_bullish)):
             score -= 4
         if h4_bias == opposite and not self.allow_counter_trend:
-            score -= 10
+            score -= 18
 
         score = max(0, min(100, int(score)))
         risk_pct = risk / max(entry, 1e-12) * 100
@@ -206,6 +210,8 @@ class StrategyEngine:
         rejects = []
         if volume_24h_usd is not None and volume_24h_usd < self.min_volume_24h_usd:
             rejects.append('السيولة أقل من الحد')
+        if not self.allow_counter_trend and d_bias == opposite and h4_bias == opposite and h1_bias == opposite:
+            rejects.append('عكس الاتجاه العام على كل الفريمات')
         if risk_pct > self.max_stop_pct:
             rejects.append('وقف الخسارة يتجاوز الحد المسموح')
         if risk_pct < 0.15:
