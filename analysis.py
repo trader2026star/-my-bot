@@ -104,7 +104,7 @@ class StrategyEngine:
         mdi = 100 * minus / atr
         dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
         z = float(dx.ewm(alpha=1 / period, adjust=False).mean().iloc[-1])
-        return round(z, 2) if math.isfinite(z) else 0
+        return round(z, 2) if math.isfinite(z) else 0.0
 
     def _tf_bias(self, df):
         if df is None or len(df) < 20:
@@ -149,11 +149,12 @@ class StrategyEngine:
         rvol15 = self._rvol(m15, 20)
         rvol4 = self._rvol(h4, 20)
         max_sl_dist = c15 * (self.max_stop_pct / 100.0)
+        atr_buf = float(atr or 0.0) * 0.5
 
         last3_15 = m15.iloc[-3:]
         if long:
             in_extreme_zone = range_pos <= self.range_extreme_low
-            deviation_ok = bool((last3_15.low < range_low * 1.002).any()) and (c15 >= range_low * 0.996)
+            deviation_ok = bool((last3_15.low < range_low * 0.999).any()) and (c15 >= range_low * 0.996)
             reclaimed_15m = deviation_ok and (c15 > o15)
             reclaimed_1h = (c1 >= range_low * 0.996)
             h4_ok = c4 >= float(h4.low.iloc[-4:-1].min()) * 0.992
@@ -161,7 +162,7 @@ class StrategyEngine:
             anchor = range_low
             band_low, band_high = anchor * 0.996, anchor * 1.004
             entry = (band_low + band_high) / 2
-            raw_sl = min(float(h1.low.iloc[-10:].min()), range_low) * 0.988
+            raw_sl = min(float(h1.low.iloc[-10:].min()), range_low - atr_buf) * 0.992
             sl = max(raw_sl, entry - max_sl_dist)
             if sl >= entry:
                 sl = entry - max(max_sl_dist * 0.5, entry * 0.004)
@@ -169,7 +170,7 @@ class StrategyEngine:
             tps = [entry + risk * 1.0, entry + risk * 2.0, entry + risk * 3.0]
         else:
             in_extreme_zone = range_pos >= self.range_extreme_high
-            deviation_ok = bool((last3_15.high > range_high * 0.998).any()) and (c15 <= range_high * 1.004)
+            deviation_ok = bool((last3_15.high > range_high * 1.001).any()) and (c15 <= range_high * 1.004)
             reclaimed_15m = deviation_ok and (c15 < o15)
             reclaimed_1h = (c1 <= range_high * 1.004)
             h4_ok = c4 <= float(h4.high.iloc[-4:-1].max()) * 1.008
@@ -177,7 +178,7 @@ class StrategyEngine:
             anchor = range_high
             band_low, band_high = anchor * 0.996, anchor * 1.004
             entry = (band_low + band_high) / 2
-            raw_sl = max(float(h1.high.iloc[-10:].max()), range_high) * 1.012
+            raw_sl = max(float(h1.high.iloc[-10:].max()), range_high + atr_buf) * 1.008
             sl = min(raw_sl, entry + max_sl_dist)
             if sl <= entry:
                 sl = entry + max(max_sl_dist * 0.5, entry * 0.004)
@@ -205,7 +206,8 @@ class StrategyEngine:
                 score += pts
                 reasons.append(label)
 
-        if btc_bullish is not None and ((long and not btc_bullish) or (not long and btc_bullish)):
+        # عقوبة BTC تطبق فقط عند وجود اتجاه واضح معاكس (وليس عند الحياد None)
+        if btc_bullish is not None and ((long and btc_bullish is False) or (not long and btc_bullish is True)):
             score -= 5
         if h4_bias == opposite and not self.allow_counter_trend:
             score -= 18
@@ -219,8 +221,8 @@ class StrategyEngine:
         rr = abs(tps[1] - entry) / max(risk, 1e-12)
 
         rejects = []
-        if volume_24h_usd is not None and volume_24h_usd < self.min_volume_24h_usd:
-            rejects.append('السيولة أقل من الحد')
+        if volume_24h_usd is None or volume_24h_usd < self.min_volume_24h_usd:
+            rejects.append('السيولة أقل من الحد أو غير متاحة')
         if not in_extreme_zone:
             rejects.append(f'السعر في منتصف النطاق (pos={range_pos:.2f})')
         if self.require_deviation and not deviation_ok:
@@ -256,7 +258,7 @@ class StrategyEngine:
         }
 
     def analyze_multi_timeframe(self, ohlcv_daily=None, ohlcv_4h=None, ohlcv_1h=None, ohlcv_15m=None,
-                                asset_type='crypto', btc_bullish=True, btc_closes=None,
+                                asset_type='crypto', btc_bullish=None, btc_closes=None,
                                 funding_rate=None, volume_24h_usd=None, order_book=None, required_score=None):
         raw = [self.prepare_dataframe(x) for x in (ohlcv_daily, ohlcv_4h, ohlcv_1h, ohlcv_15m)]
         d, h4, h1, m15 = [self._closed_df(x) for x in raw]
@@ -264,7 +266,8 @@ class StrategyEngine:
         if min(map(len, (d, h4, h1, m15))) < 20:
             return 'WAIT', price, {'direction': 'WAIT', 'score': 0, 'reason': 'بيانات شموع مغلقة غير كافية', 'details': {}}
 
-        atr = float(self._calculate_atr(h4).iloc[-1])
+        atr_series = self._calculate_atr(h4)
+        atr = float(atr_series.iloc[-1]) if len(atr_series) else 0.0
         adx = self._calculate_adx(h4)
         threshold = self.min_score if required_score is None else max(60, min(100, int(required_score)))
 
