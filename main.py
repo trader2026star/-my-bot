@@ -1,7 +1,7 @@
-import logging, os, re, sqlite3, threading, time, uuid, warnings
+import logging, os, sqlite3, threading, time, uuid, warnings
 from collections import deque
 import ccxt, requests
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify
 from analysis import StrategyEngine
 
 warnings.filterwarnings('ignore', category=FutureWarning)
@@ -9,8 +9,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger('MY_EXPERT_MTF')
 app = Flask(__name__)
 
-STRATEGY_NAME = 'MY_EXPERT_FIBONACCI_BREAKOUT_RETEST'
-STRATEGY_TITLE = 'MY EXPERT FIBONACCI + BREAKOUT RETEST (1D/4H/1H/15M)'
+STRATEGY_NAME = 'MY_EXPERT_RECLAIM_RANGE'
+STRATEGY_TITLE = 'MY EXPERT RECLAIM + RANGE (1D/4H/1H/15M)'
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '').strip()
@@ -24,10 +24,12 @@ WEBHOOK_URL = (os.getenv('WEBHOOK_URL') or os.getenv('RENDER_EXTERNAL_URL') or '
 bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
 sess = requests.Session()
 
+# المتغيرات الأساسية مدمجة هنا (الحد الأدنى 70 وسقف الوقف 25% للعملات المنفجرة)
 BASE_MIN_SCORE = max(60, int(os.getenv('MIN_SIGNAL_SCORE', '70')))
 AUTO_MIN_SCORE = max(60, int(os.getenv('AUTO_MIN_SCORE', '70')))
+MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '25.0'))
+ALLOW_COUNTER_TREND = os.getenv('ALLOW_COUNTER_TREND', '0').strip() in ('1', 'true', 'yes')
 
-MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '10.0'))
 MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '1000000'))
 ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000'))
 PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '20000000'))
@@ -38,6 +40,7 @@ engine = StrategyEngine(
     min_score=BASE_MIN_SCORE,
     auto_min_score=AUTO_MIN_SCORE,
     max_stop_pct=MAX_STOP_PCT,
+    allow_counter_trend=ALLOW_COUNTER_TREND,
     min_liquidity_usd=MIN_LIQUIDITY_USD,
     entry_min_liquidity_usd=ENTRY_MIN_LIQUIDITY_USD,
     preferred_liquidity_usd=PREFERRED_LIQUIDITY_USD
@@ -49,7 +52,6 @@ ex_lock = threading.RLock()
 seen = deque(maxlen=500)
 cache = {}
 ticker_cache = {}
-sent_cache = {}
 
 SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '900'))
 COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
@@ -60,7 +62,7 @@ DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '10
 DISCOVERY_RVOL = float(os.getenv('DISCOVERY_MIN_RVOL', '1.20'))
 BREAKOUT_RVOL = float(os.getenv('BREAKOUT_MIN_RVOL', '1.25'))
 DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
-ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.006'))
+ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.015'))
 
 discovery_cache = {}
 MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '3'))
@@ -92,6 +94,7 @@ def q(sql, args=(), one=False):
 def init_db():
     q('''CREATE TABLE IF NOT EXISTS positions(signal_id TEXT PRIMARY KEY,symbol TEXT,direction TEXT,entry REAL,sl REAL,tp1 REAL,tp2 REAL,tp3 REAL,stage TEXT,created REAL)''')
     q('''CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY AUTOINCREMENT,symbol TEXT,direction TEXT,outcome TEXT,pnl REAL,ts REAL)''')
+    q('''CREATE TABLE IF NOT EXISTS sent_signals(key_id TEXT PRIMARY KEY,sent_ts REAL)''')
     q('''CREATE TABLE IF NOT EXISTS report_state(id INTEGER PRIMARY KEY CHECK(id=1),last_reported_id INTEGER NOT NULL DEFAULT 0)''')
     q('INSERT OR IGNORE INTO report_state(id,last_reported_id) VALUES(1,0)')
     q('''CREATE TABLE IF NOT EXISTS report_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,first_id INTEGER NOT NULL,last_id INTEGER NOT NULL UNIQUE,message TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'PENDING',created REAL NOT NULL)''')
@@ -335,8 +338,8 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
         if risk <= 0 or risk > MAX_STOP_PCT or len(sig.get('take_profits') or []) < 3:
             return False
 
-        rr = float(sig.get('rr_ratio_num') or 1.6)
-        if rr < 1.6:
+        rr = float(sig.get('rr_ratio_num') or 1.5)
+        if rr < 1.5:
             return False
 
         live = t['price'] or closed_px
@@ -352,21 +355,15 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
                 tg(f'{b}: الإعداد مؤكد فنياً (التقييم {score}/100) لكن السعر الحالي خارج نطاق الدخول. السعر {live:.8g} / النطاق {band_low:.8g}–{band_high:.8g}.', chat)
             return False
 
-        if (direction == 'LONG' and (live <= sl or live >= entry + (tp[0] - entry) * .92)) or (direction == 'SHORT' and (live >= sl or live <= entry - (entry - tp[0]) * .92)):
-            if manual:
-                tg(f'{b}: السعر تحرك بعيداً عن نقطة الدخول أو اقترب جداً من TP1؛ انتظر إعادة اختبار المنطقة.', chat)
-            return False
-
         if not manual:
             if len(q('SELECT signal_id FROM positions')) >= MAX_POS:
                 return False
             if q('SELECT signal_id FROM positions WHERE symbol=?', (b,), one=True):
                 return False
-
-        key = f'{b}:{direction}'
-        now = time.time()
-        if not manual and now - sent_cache.get(key, 0) < COOLDOWN:
-            return False
+            key_id = f'{b}:{direction}'
+            row = q('SELECT sent_ts FROM sent_signals WHERE key_id=?', (key_id,), one=True)
+            if row and (time.time() - float(row['sent_ts'])) < COOLDOWN:
+                return False
 
         d = 10 if live < .0001 else 8 if live < .01 else 6 if live < 1 else 4 if live < 100 else 2
         fmt = lambda x: f'{float(x):.{d}f}'
@@ -382,7 +379,8 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
         )
         if tg(msg, chat):
             stats['signals_sent'] += 1
-            sent_cache[key] = now
+            now = time.time()
+            q('INSERT OR REPLACE INTO sent_signals(key_id,sent_ts) VALUES(?,?)', (f'{b}:{direction}', now))
             q('INSERT OR REPLACE INTO positions VALUES(?,?,?,?,?,?,?,?,?,?)', (sig.get('signal_id') or uuid.uuid4().hex[:16], b, direction, entry, sl, *tp[:3], 'NEW', now))
             if counts is not None:
                 counts['TOTAL'] += 1
@@ -522,6 +520,7 @@ def index():
         'strategy': STRATEGY_NAME,
         'min_score': AUTO_MIN_SCORE,
         'max_stop_pct': MAX_STOP_PCT,
+        'allow_counter_trend': ALLOW_COUNTER_TREND,
         'liquidity_usd': {
             'exclude_below': MIN_LIQUIDITY_USD,
             'discovery_from': DISCOVERY_MIN_LIQUIDITY_USD,
