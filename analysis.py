@@ -12,7 +12,10 @@ class StrategyEngine:
                  max_stop_pct=25.0, auto_min_score=70, max_auto_risk_pct=2.0,
                  allow_counter_trend=False, min_adx=14.0, min_rvol=0.75,
                  min_liquidity_usd=1_000_000, entry_min_liquidity_usd=3_000_000,
-                 preferred_liquidity_usd=8_000_000, **kwargs):
+                 preferred_liquidity_usd=8_000_000,
+                 range_extreme_low=0.25, range_extreme_high=0.75,
+                 rsi_short_min=55.0, rsi_long_max=45.0,
+                 require_deviation=True, **kwargs):
         self.capital = max(float(capital or 10000), 100)
         r = float(risk_per_trade or .015)
         self.default_risk_pct = min(max(r / 100 if r > 1 else r, .001), .02)
@@ -28,6 +31,11 @@ class StrategyEngine:
         self.min_volume_24h_usd = float(min_liquidity_usd)
         self.entry_min_liquidity_usd = float(entry_min_liquidity_usd)
         self.preferred_liquidity_usd = float(preferred_liquidity_usd)
+        self.range_extreme_low = min(max(float(range_extreme_low), 0.05), 0.45)
+        self.range_extreme_high = max(min(float(range_extreme_high), 0.95), 0.55)
+        self.rsi_short_min = float(rsi_short_min)
+        self.rsi_long_max = float(rsi_long_max)
+        self.require_deviation = bool(require_deviation)
         self.min_tp2_rr = 1.5
         self.fee_rate = .0006
         self.slippage_rate = .0005
@@ -127,54 +135,54 @@ class StrategyEngine:
         if len(h4_win) < 10 or len(h1_win) < 10:
             return None
 
+        range_low = float(min(h4_win.low.quantile(0.15), h1_win.low.min()))
+        range_high = float(max(h4_win.high.quantile(0.85), h1_win.high.max()))
+        span = max(range_high - range_low, 1e-12)
+
         c15 = float(m15.close.iloc[-1])
         o15 = float(m15.open.iloc[-1])
         c1 = float(h1.close.iloc[-1])
-        o1 = float(h1.open.iloc[-1])
         c4 = float(h4.close.iloc[-1])
 
+        range_pos = (c15 - range_low) / span
         rsi15 = self._calculate_rsi(m15.close, 14)
         rvol15 = self._rvol(m15, 20)
         rvol4 = self._rvol(h4, 20)
-
         max_sl_dist = c15 * (self.max_stop_pct / 100.0)
 
+        last3_15 = m15.iloc[-3:]
         if long:
-            pivot = float(h1.iloc[-12:-1].low.quantile(0.35))
-            band_low = min(pivot * 0.996, c15 * 0.995)
-            band_high = max(pivot * 1.004, c15 * 1.005)
-            if (band_high - band_low) / max(c15, 1e-12) > 0.025:
-                band_low, band_high = c15 * 0.992, c15 * 1.008
-            entry = (band_low + band_high) / 2
-            reclaimed_15m = (c15 >= pivot * 0.997) and (float(m15.low.iloc[-6:].min()) <= pivot * 1.01)
-            reclaimed_1h = (c1 >= pivot * 0.995)
+            in_extreme_zone = range_pos <= self.range_extreme_low
+            deviation_ok = bool((last3_15.low < range_low * 1.002).any()) and (c15 >= range_low * 0.996)
+            reclaimed_15m = deviation_ok and (c15 > o15)
+            reclaimed_1h = (c1 >= range_low * 0.996)
             h4_ok = c4 >= float(h4.low.iloc[-4:-1].min()) * 0.992
-            rsi_ok = rsi15 >= 45.0
-            candle_ok = c15 > o15 or c1 > o1
-            raw_sl = min(float(h1.low.iloc[-10:].min()), pivot) * 0.988
+            rsi_ok = rsi15 <= self.rsi_long_max
+            anchor = range_low
+            band_low, band_high = anchor * 0.996, anchor * 1.004
+            entry = (band_low + band_high) / 2
+            raw_sl = min(float(h1.low.iloc[-10:].min()), range_low) * 0.988
             sl = max(raw_sl, entry - max_sl_dist)
             if sl >= entry:
                 sl = entry - max(max_sl_dist * 0.5, entry * 0.004)
             risk = max(entry - sl, entry * 0.004)
-            tps = [entry + risk * 0.85, entry + risk * 1.70, entry + risk * 2.55]
+            tps = [entry + risk * 1.0, entry + risk * 2.0, entry + risk * 3.0]
         else:
-            pivot = float(h1.iloc[-12:-1].high.quantile(0.65))
-            band_low = min(pivot * 0.996, c15 * 0.995)
-            band_high = max(pivot * 1.004, c15 * 1.005)
-            if (band_high - band_low) / max(c15, 1e-12) > 0.025:
-                band_low, band_high = c15 * 0.992, c15 * 1.008
-            entry = (band_low + band_high) / 2
-            reclaimed_15m = (c15 <= pivot * 1.003) and (float(m15.high.iloc[-6:].max()) >= pivot * 0.99)
-            reclaimed_1h = (c1 <= pivot * 1.005)
+            in_extreme_zone = range_pos >= self.range_extreme_high
+            deviation_ok = bool((last3_15.high > range_high * 0.998).any()) and (c15 <= range_high * 1.004)
+            reclaimed_15m = deviation_ok and (c15 < o15)
+            reclaimed_1h = (c1 <= range_high * 1.004)
             h4_ok = c4 <= float(h4.high.iloc[-4:-1].max()) * 1.008
-            rsi_ok = rsi15 <= 55.0
-            candle_ok = c15 < o15 or c1 < o1
-            raw_sl = max(float(h1.high.iloc[-10:].max()), pivot) * 1.012
+            rsi_ok = rsi15 >= self.rsi_short_min
+            anchor = range_high
+            band_low, band_high = anchor * 0.996, anchor * 1.004
+            entry = (band_low + band_high) / 2
+            raw_sl = max(float(h1.high.iloc[-10:].max()), range_high) * 1.012
             sl = min(raw_sl, entry + max_sl_dist)
             if sl <= entry:
                 sl = entry + max(max_sl_dist * 0.5, entry * 0.004)
             risk = max(sl - entry, entry * 0.004)
-            tps = [entry - risk * 0.85, entry - risk * 1.70, entry - risk * 2.55]
+            tps = [entry - risk * 1.0, entry - risk * 2.0, entry - risk * 3.0]
 
         d_bias = self._tf_bias(d)
         h4_bias = self._tf_bias(h4)
@@ -183,15 +191,14 @@ class StrategyEngine:
         score = 0
         reasons = []
         checks = [
-            (reclaimed_15m, 22, 'استعادة المستوى على 15M'),
-            (reclaimed_1h, 16, 'ثبات 1H قرب النطاق'),
-            (h4_ok, 14, 'عدم كسر إبطال 4H'),
-            (candle_ok, 12, 'شمعة تأكيد'),
-            (rvol15 >= self.min_rvol or rvol4 >= 1.0, 10, f'فوليوم {max(rvol15, rvol4):.2f}x'),
-            (rsi_ok, 10, f'RSI15 {rsi15:.1f}'),
-            (h4_bias == same, 10, 'توافق 4H'),
-            (d_bias == same, 8, 'توافق 1D'),
-            (adx >= self.min_adx, 6, 'ADX'),
+            (in_extreme_zone, 20, f'موقع النطاق {range_pos:.2f}'),
+            (deviation_ok, 20, 'كسر كاذب/استرداد 15M'),
+            (reclaimed_15m, 14, 'شمعة تأكيد 15M'),
+            (reclaimed_1h, 10, 'ثبات 1H قرب النطاق'),
+            (rsi_ok, 12, f'RSI15 {rsi15:.1f}'),
+            (rvol15 >= max(self.min_rvol, 1.0) or rvol4 >= 1.1, 10, f'فوليوم {max(rvol15, rvol4):.2f}x'),
+            (h4_bias == same, 8, 'توافق 4H'),
+            (d_bias == same, 6, 'توافق 1D'),
         ]
         for ok, pts, label in checks:
             if ok:
@@ -199,17 +206,27 @@ class StrategyEngine:
                 reasons.append(label)
 
         if btc_bullish is not None and ((long and not btc_bullish) or (not long and btc_bullish)):
-            score -= 4
+            score -= 5
         if h4_bias == opposite and not self.allow_counter_trend:
             score -= 18
+        if not rsi_ok:
+            score -= 15
 
-        score = max(0, min(100, int(score)))
+        max_cap = 100 if (deviation_ok and rsi_ok and (rvol15 >= 1.0 or rvol4 >= 1.1)) else 92
+        score = max(0, min(max_cap, int(score)))
+
         risk_pct = risk / max(entry, 1e-12) * 100
         rr = abs(tps[1] - entry) / max(risk, 1e-12)
 
         rejects = []
         if volume_24h_usd is not None and volume_24h_usd < self.min_volume_24h_usd:
             rejects.append('السيولة أقل من الحد')
+        if not in_extreme_zone:
+            rejects.append(f'السعر في منتصف النطاق (pos={range_pos:.2f})')
+        if self.require_deviation and not deviation_ok:
+            rejects.append('لا يوجد كسر كاذب/استرداد مؤكد')
+        if not rsi_ok:
+            rejects.append(f'تعارض RSI15 ({rsi15:.1f}) مع الاتجاه')
         if not self.allow_counter_trend and d_bias == opposite and h4_bias == opposite and h1_bias == opposite:
             rejects.append('عكس الاتجاه العام على كل الفريمات')
         if risk_pct > self.max_stop_pct:
@@ -228,13 +245,13 @@ class StrategyEngine:
             'risk_pct': risk_pct, 'rr_ratio': f'1 : {rr:.2f}', 'rr_ratio_num': rr,
             'reasons': reasons, 'rejects': rejects,
             'bias': f'1D {d_bias} / 4H {h4_bias} / 1H {h1_bias}',
-            'setup_type': 'RECLAIM_RANGE_15M_1H_4H',
+            'setup_type': 'RECLAIM_DEVIATION_15M_1H_4H',
             'adx': adx,
             'diagnostics': {
                 'd1': d_bias == same, 'h4': h4_ok, 'impulse': h4_ok,
-                'zone': reclaimed_1h, 'structure': reclaimed_15m,
-                'trigger15m': candle_ok, 'adx': adx >= self.min_adx,
-                'momentum': rsi_ok, 'structure_source': 'RECLAIM_PIVOT'
+                'zone': in_extreme_zone, 'structure': deviation_ok,
+                'trigger15m': reclaimed_15m, 'adx': adx >= self.min_adx,
+                'momentum': rsi_ok, 'structure_source': 'DEVIATION_RECLAIM'
             }
         }
 
