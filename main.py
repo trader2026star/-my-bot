@@ -81,7 +81,7 @@ discovery_cache = {}
 MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '10'))
 stats = {'scanned_pairs': 0, 'signals_sent': 0, 'errors': 0}
 STAGE_NAMES = ('d1', 'h4', 'impulse', 'zone', 'structure', 'trigger15m', 'adx', 'momentum')
-PRIORITY = ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'SUI', 'LINK', 'AAVE', 'ADA', 'LTC', 'NEAR', 'RENDER', 'TAO', 'DOGE', 'PEPE', 'WLD', 'ONDO', 'PENDLE', 'INJ', 'TIA', 'AVAX', 'TRX', 'TON', 'ARB', 'OP', 'SEI', 'KAS']
+PRIORITY = ['BTC']
 
 def base_symbol(s):
     return str(s or '').upper().strip().split(':')[0].split('/')[0].replace('USDT', '')
@@ -230,7 +230,7 @@ def markets():
                 out.append(s)
         return out
     except Exception:
-        return [f'{x}/USDT:USDT' for x in PRIORITY]
+        return ['BTC/USDT:USDT']
 
 def btc_context():
     bars = candles('BTC', '4h')
@@ -466,13 +466,15 @@ def run_scan(chat=None):
         monitor()
         btc = btc_context()
         all_syms = markets()
-        prio = [s for s in all_syms if base_symbol(s) in PRIORITY]
-        rest = [s for s in all_syms if base_symbol(s) not in PRIORITY]
+        btc_syms = [s for s in all_syms if base_symbol(s) == 'BTC']
+        rest = [s for s in all_syms if base_symbol(s) != 'BTC']
         if rest:
             off = scan_offset % len(rest)
             rest = rest[off:] + rest[:off]
-            scan_offset = (scan_offset + 35) % len(rest)
-        syms = (prio + rest)[:MAX_MANUAL if chat else MAX_AUTO]
+            limit = MAX_MANUAL if chat else MAX_AUTO
+            step = max(1, min(len(rest), max(limit - len(btc_syms), 1)))
+            scan_offset = (scan_offset + step) % len(rest)
+        syms = (btc_syms + rest)[:MAX_MANUAL if chat else MAX_AUTO]
         counts = {'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'EVALUATED': 0, 'DISCOVERY': {}, **{k: 0 for k in STAGE_NAMES}}
         if chat:
             tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\nالحد الأدنى للتقييم: {BASE_MIN_SCORE}/100 | سقف الوقف: {MAX_STOP_PCT:.1f}% | حد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$', chat)
