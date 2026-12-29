@@ -24,11 +24,10 @@ WEBHOOK_URL = (os.getenv('WEBHOOK_URL') or os.getenv('RENDER_EXTERNAL_URL') or '
 bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
 sess = requests.Session()
 
-# الحد الأدنى للتقييم 70 افتراضياً (ويمكن تغييره من متغيرات البيئة في Render)
 BASE_MIN_SCORE = max(60, int(os.getenv('MIN_SIGNAL_SCORE', '70')))
 AUTO_MIN_SCORE = max(60, int(os.getenv('AUTO_MIN_SCORE', '70')))
 
-MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '6.5'))
+MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '10.0'))
 MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '1000000'))
 ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '10000000'))
 PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '20000000'))
@@ -61,7 +60,7 @@ DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '10
 DISCOVERY_RVOL = float(os.getenv('DISCOVERY_MIN_RVOL', '1.20'))
 BREAKOUT_RVOL = float(os.getenv('BREAKOUT_MIN_RVOL', '1.25'))
 DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
-ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.006'))  # 0.60% بدل 0.15%
+ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.006'))
 
 discovery_cache = {}
 MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '3'))
@@ -336,8 +335,8 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
         if risk <= 0 or risk > MAX_STOP_PCT or len(sig.get('take_profits') or []) < 3:
             return False
 
-        rr = float(sig.get('rr_ratio_num') or 2.0)
-        if rr < 2.0:
+        rr = float(sig.get('rr_ratio_num') or 1.6)
+        if rr < 1.6:
             return False
 
         live = t['price'] or closed_px
@@ -377,8 +376,8 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
             f'🧭 <code>{details.get("regime","MTF")}</code>\n📍 الدخول: <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
             f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
             f'🥇 TP1: <code>{fmt(tp[0])}</code>\n🥈 TP2: <code>{fmt(tp[1])}</code>\n🏆 TP3: <code>{fmt(tp[2])}</code>\n'
-            f'⚖️ TP2 R:R: <code>{sig.get("rr_ratio","1 : 2.00")}</code> (≥2R)\n'
-            f'🧩 نموذج الدخول: <code>{details.get("entry_model", sig.get("setup_type", "FIBONACCI"))}</code>\n'
+            f'⚖️ TP2 R:R: <code>{sig.get("rr_ratio","1 : 1.70")}</code>\n'
+            f'🧩 نموذج الدخول: <code>{details.get("entry_model", sig.get("setup_type", "RECLAIM"))}</code>\n'
             f'🧠 {sig.get("reason","")}'
         )
         if tg(msg, chat):
@@ -459,7 +458,7 @@ def run_scan(chat=None):
         syms.sort(key=lambda s: 0 if base_symbol(s) in PRIORITY else 1)
         counts = {'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'EVALUATED': 0, 'DISCOVERY': {}, **{k: 0 for k in STAGE_NAMES}}
         if chat:
-            tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\nالحد الأدنى للتقييم: {BASE_MIN_SCORE}/100 | حد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$ | دفتر الأوامر من: {ENTRY_MIN_LIQUIDITY_USD/1_000_000:.1f}M$ | المفضل: {PREFERRED_LIQUIDITY_USD/1_000_000:.1f}M$', chat)
+            tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\nالحد الأدنى للتقييم: {BASE_MIN_SCORE}/100 | سقف الوقف: {MAX_STOP_PCT:.1f}% | حد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$', chat)
         for s in syms:
             if not chat and counts['TOTAL'] >= 3:
                 break
@@ -522,6 +521,7 @@ def index():
         'status': 'running',
         'strategy': STRATEGY_NAME,
         'min_score': AUTO_MIN_SCORE,
+        'max_stop_pct': MAX_STOP_PCT,
         'liquidity_usd': {
             'exclude_below': MIN_LIQUIDITY_USD,
             'discovery_from': DISCOVERY_MIN_LIQUIDITY_USD,
