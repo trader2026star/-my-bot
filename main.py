@@ -9,8 +9,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger('MY_EXPERT_MTF')
 app = Flask(__name__)
 
-STRATEGY_NAME = 'DAILY_BREAKOUT_MOMENTUM'
-STRATEGY_TITLE = 'MY EXPERT DAILY BREAKOUT + EMA/MACD/SAR (1D/4H/1H/15M)'
+STRATEGY_NAME = 'SMC_FIB_PRICE_ACTION'
+STRATEGY_TITLE = 'MY EXPERT SMC + FIB + PRICE ACTION (4H/1H/15M)'
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '').strip()
@@ -31,9 +31,10 @@ MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '25.0'))
 ALLOW_COUNTER_TREND = os.getenv('ALLOW_COUNTER_TREND', '0').strip().lower() in ('1', 'true', 'yes')
 MAX_AUTO_SIGNALS = max(3, int(os.getenv('MAX_AUTO_SIGNALS', '6')))
 
-MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '5000000'))
-ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '5000000'))
-PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '10000000'))
+# إلغاء شرط السيولة والاعتماد على التحليل الفني
+MIN_LIQUIDITY_USD = 0.0
+ENTRY_MIN_LIQUIDITY_USD = 0.0
+PREFERRED_LIQUIDITY_USD = 0.0
 MAX_PUMP_EXTENSION_PCT = float(os.getenv('MAX_PUMP_EXTENSION_PCT', '250.0'))
 
 engine = StrategyEngine(
@@ -66,12 +67,12 @@ COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
 MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '100'))
 MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
 
-DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '5000000'))
+DISCOVERY_MIN_LIQUIDITY_USD = 0.0
 DISCOVERY_RVOL = float(os.getenv('DISCOVERY_MIN_RVOL', '1.20'))
 BREAKOUT_RVOL = float(os.getenv('BREAKOUT_MIN_RVOL', '1.50'))
 DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
 ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.03'))
-SORT_BY_LIQUIDITY = os.getenv('SORT_BY_LIQUIDITY', '1').strip().lower() in ('1', 'true', 'yes')
+SORT_BY_LIQUIDITY = os.getenv('SORT_BY_LIQUIDITY', '0').strip().lower() in ('1', 'true', 'yes')
 EXCLUDED_PREFIXES = ('NCSK', 'NCCOX', 'NCCO', 'NCFX', 'NCSI', 'NC', 'MARAON')
 EXCLUDED_AUTO_BASES = {'XAU', 'XAG'}
 
@@ -239,12 +240,12 @@ def ticker(sym, force=False):
             v = t.get('quoteVolume')
             if v is None and t.get('baseVolume') is not None and p > 0:
                 v = float(t.get('baseVolume') or 0) * p
-            data = {'price': p, 'volume': max(0.0, float(v)) if v is not None else None}
+            data = {'price': p, 'volume': max(0.0, float(v)) if v is not None else 0.0}
             ticker_cache[b] = (now, data)
             return data
         except Exception:
             pass
-    return {'price': 0, 'volume': None}
+    return {'price': 0, 'volume': 0.0}
 
 
 def prefetch_tickers(syms):
@@ -264,7 +265,7 @@ def prefetch_tickers(syms):
                 if v is None and (t or {}).get('baseVolume') is not None and p > 0:
                     v = float((t or {}).get('baseVolume') or 0) * p
                 vol_val = max(0.0, float(v)) if v is not None else 0.0
-                ticker_cache[b] = (now, {'price': p, 'volume': vol_val if v is not None else None})
+                ticker_cache[b] = (now, {'price': p, 'volume': vol_val})
                 vols[b] = max(vols.get(b, 0.0), vol_val)
     except Exception as e:
         log.debug('fetch_tickers fallback: %s', e)
@@ -289,14 +290,6 @@ def candles(sym, tf, limit=260):
 
 
 def orderbook(sym):
-    b = base_symbol(sym)
-    for s in (f'{b}/USDT:USDT', f'{b}/USDT'):
-        try:
-            ob = ex(bingx.fetch_order_book, s, limit=15)
-            if ob.get('bids') and ob.get('asks'):
-                return ob
-        except Exception:
-            pass
     return None
 
 
@@ -327,7 +320,7 @@ def discover_setup(sym, volume_24h_usd, h4_bars):
     """Identify watch-only pre-breakout and confirmed early-breakout conditions."""
     try:
         df = engine._closed_df(engine.prepare_dataframe(h4_bars))
-        if len(df) < 55 or volume_24h_usd is None or volume_24h_usd < DISCOVERY_MIN_LIQUIDITY_USD:
+        if len(df) < 55:
             return None
         last = df.iloc[-1]
         prev = df.iloc[-21:-1]
@@ -357,7 +350,7 @@ def discover_setup(sym, volume_24h_usd, h4_bars):
             'symbol': base_symbol(sym),
             'stage': 'EARLY_BREAKOUT' if breakout else 'PRE_BREAKOUT',
             'price': close,
-            'volume_24h': float(volume_24h_usd),
+            'volume_24h': float(volume_24h_usd or 0.0),
             'rvol': rvol,
             'distance_pct': dist,
             'resistance': resistance,
@@ -379,7 +372,7 @@ def format_discovery(items, title='قائمة العملات تحت المراق
     for x in sorted(items, key=lambda z: (z['stage'] != 'EARLY_BREAKOUT', -z['rvol']))[:15]:
         lines.append(
             f"• <b>{x['symbol']}</b> | {x['stage']} | RVOL {x['rvol']:.2f}x | "
-            f"24h {x['volume_24h']/1e6:.1f}M$ | بُعد المقاومة {x['distance_pct']:.2f}% | {x['reason']}"
+            f"بُعد المقاومة {x['distance_pct']:.2f}% | {x['reason']}"
         )
     return '\n'.join(lines)
 
@@ -393,29 +386,13 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
             return False
         b = base_symbol(sym)
         t = ticker(b)
-        vol = t['volume']
-        if vol is None:
-            if manual:
-                tg(f'{b}: حجم التداول 24h غير متاح من BingX؛ لم يتم اختراع قيمة للسيولة.', chat)
-            return False
+        vol = t['volume'] or 0.0
         h4 = candles(b, '4h', 180)
         candidate = discover_setup(b, vol, h4) if h4 else None
         if candidate:
             discovery_cache[b] = candidate
             if counts is not None:
                 counts.setdefault('DISCOVERY', {})[b] = candidate
-        if vol < MIN_LIQUIDITY_USD:
-            if manual:
-                if candidate:
-                    tg(
-                        f"{b}: <b>{candidate['stage']}</b> للمراقبة فقط. تداول 24h {vol/1e6:.2f}M$، "
-                        f"RVOL {candidate['rvol']:.2f}x، بُعد المقاومة {candidate['distance_pct']:.2f}%. "
-                        f"لا توجد توصية دخول؛ السيولة أقل من حد الصفقات {MIN_LIQUIDITY_USD/1e6:.1f}M$.",
-                        chat
-                    )
-                else:
-                    tg(f'{b}: مستبعد، تداول 24 ساعة أقل من الحد الأدنى {MIN_LIQUIDITY_USD/1_000_000:.1f}M USD.', chat)
-            return False
         d1 = candles(b, '1d', 120)
         h1 = candles(b, '1h', 180)
         m15 = candles(b, '15m', 120)
@@ -423,13 +400,12 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
             if manual:
                 tg(f'{b}: بيانات فريمات MTF غير مكتملة.', chat)
             return False
-        ob = orderbook(b) if vol >= ENTRY_MIN_LIQUIDITY_USD else None
         bullish, closes = btc if btc is not None else btc_context()
         req_score = BASE_MIN_SCORE if manual else AUTO_MIN_SCORE
         direction, closed_px, sig = engine.analyze_multi_timeframe(
             ohlcv_daily=d1, ohlcv_4h=h4, ohlcv_1h=h1, ohlcv_15m=m15,
             asset_type='crypto', btc_bullish=bullish, btc_closes=closes,
-            order_book=ob, volume_24h_usd=vol, required_score=req_score
+            order_book=None, volume_24h_usd=None, required_score=req_score
         )
         stats['scanned_pairs'] += 1
         details = (sig or {}).get('details') or {}
@@ -484,7 +460,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
             f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
             f'🥇 TP1: <code>{fmt(tp[0])}</code>\n🥈 TP2: <code>{fmt(tp[1])}</code>\n🏆 TP3: <code>{fmt(tp[2])}</code>\n'
             f'⚖️ TP2 R:R: <code>{sig.get("rr_ratio","1 : 1.75")}</code>\n'
-            f'🧩 نموذج الدخول: <code>{details.get("entry_model", sig.get("setup_type", "DAILY_BREAKOUT_MOMENTUM"))}</code>\n'
+            f'🧩 نموذج الدخول: <code>{details.get("entry_model", sig.get("setup_type", "SMC_FIB_PRICE_ACTION"))}</code>\n'
             f'🧠 {sig.get("reason","")}'
         )
         if tg(msg, chat):
@@ -576,7 +552,7 @@ def run_scan(chat=None):
         if SORT_BY_LIQUIDITY and vols:
             rest.sort(
                 key=lambda s: (
-                    0 if (base_symbol(s) in alpha_rank and vols.get(base_symbol(s), 0.0) >= MIN_LIQUIDITY_USD) else 1,
+                    0 if base_symbol(s) in alpha_rank else 1,
                     alpha_rank.get(base_symbol(s), 9999),
                     -vols.get(base_symbol(s), 0.0)
                 )
@@ -594,7 +570,7 @@ def run_scan(chat=None):
         if chat:
             tg(
                 f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\n'
-                f'حد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$ | مراقبة من: {DISCOVERY_MIN_LIQUIDITY_USD/1e6:.2f}M$ | المفضل: {PREFERRED_LIQUIDITY_USD/1_000_000:.1f}M$',
+                f'الاعتماد على التحليل الفني (بدون شرط سيولة).',
                 chat
             )
         for s in syms:
@@ -685,12 +661,7 @@ def index():
         'status': 'running',
         'strategy': STRATEGY_NAME,
         'min_score': AUTO_MIN_SCORE,
-        'liquidity_usd': {
-            'exclude_below': MIN_LIQUIDITY_USD,
-            'discovery_from': DISCOVERY_MIN_LIQUIDITY_USD,
-            'orderbook_from': ENTRY_MIN_LIQUIDITY_USD,
-            'preferred_from': PREFERRED_LIQUIDITY_USD
-        },
+        'liquidity_filter_enabled': False,
         'stats': stats
     })
 
