@@ -34,7 +34,7 @@ MAX_AUTO_SIGNALS = max(3, int(os.getenv('MAX_AUTO_SIGNALS', '6')))
 MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '5000000'))
 ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '5000000'))
 PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '10000000'))
-MAX_PUMP_EXTENSION_PCT = float(os.getenv('MAX_PUMP_EXTENSION_PCT', '22.0'))
+MAX_PUMP_EXTENSION_PCT = float(os.getenv('MAX_PUMP_EXTENSION_PCT', '250.0'))
 
 engine = StrategyEngine(
     capital=float(os.getenv('BOT_CAPITAL', '10000')),
@@ -72,7 +72,8 @@ BREAKOUT_RVOL = float(os.getenv('BREAKOUT_MIN_RVOL', '1.50'))
 DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
 ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.03'))
 SORT_BY_LIQUIDITY = os.getenv('SORT_BY_LIQUIDITY', '1').strip().lower() in ('1', 'true', 'yes')
-EXCLUDED_PREFIXES = ('NCSK', 'NCCOX', 'MARAON')
+EXCLUDED_PREFIXES = ('NCSK', 'NCCOX', 'NCCO', 'NCFX', 'NCSI', 'NC', 'MARAON')
+EXCLUDED_AUTO_BASES = {'XAU', 'XAG'}
 
 discovery_cache = {}
 MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '5'))
@@ -98,10 +99,14 @@ def base_symbol(s):
     return str(s or '').upper().strip().split(':')[0].split('/')[0].replace('USDT', '')
 
 
-def is_excluded_symbol(s):
+def is_excluded_symbol(s, allow_metals_manual=False):
     u = str(s or '').upper().strip()
     b = base_symbol(u)
-    return u.startswith(EXCLUDED_PREFIXES) or b.startswith(EXCLUDED_PREFIXES)
+    if u.startswith(EXCLUDED_PREFIXES) or b.startswith(EXCLUDED_PREFIXES):
+        return True
+    if not allow_metals_manual and b in EXCLUDED_AUTO_BASES:
+        return True
+    return False
 
 
 def db():
@@ -381,8 +386,9 @@ def format_discovery(items, title='قائمة العملات تحت المراق
 
 def analyze(sym, chat=None, manual=False, counts=None, btc=None):
     try:
-        if is_excluded_symbol(sym):
-            if manual and counts is None:
+        is_single_manual = manual and counts is None
+        if is_excluded_symbol(sym, allow_metals_manual=is_single_manual):
+            if is_single_manual:
                 tg(f'{base_symbol(sym)}: مستبعد تلقائياً (عقد غير قياسي/اصطناعي).', chat)
             return False
         b = base_symbol(sym)
@@ -435,7 +441,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
                 if diag.get(stage):
                     counts[stage] += 1
         if direction not in ('LONG', 'SHORT') or score < req_score or not sig:
-            if manual and counts is None:
+            if is_single_manual:
                 why = (sig or {}).get('reason', 'لا يوجد إعداد مكتمل')
                 tg(f'{b}: لا توجد صفقة مؤكدة حالياً. التقييم {score}/100. السبب: {why}', chat)
             return False
@@ -453,7 +459,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
         band_high = float(sig['entry_high'])
         band_tol = max(live * ENTRY_BAND_TOL_PCT, 1e-12)
         if live < band_low - band_tol or live > band_high + band_tol:
-            if manual and counts is None:
+            if is_single_manual:
                 tg(
                     f'{b}: الإعداد مؤكد فنياً لكن السعر الحالي خارج نطاق الدخول؛ لم يتم إرسال توصية متأخرة. '
                     f'السعر {live:.8g} / النطاق {band_low:.8g}–{band_high:.8g}.',
