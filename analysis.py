@@ -138,13 +138,11 @@ class StrategyEngine:
         rng = max(swing_hi - swing_lo, 1e-12)
         px = float(df.close.iloc[-1])
         if direction == 'LONG':
-            # Retracement from swing_hi down toward swing_lo: 0.618 - 0.886 discount zone
             retr = (swing_hi - px) / rng
             in_zone = 0.50 <= retr <= 0.92
             ote_low = swing_hi - rng * 0.886
             ote_high = swing_hi - rng * 0.618
         else:
-            # Retracement from swing_lo up toward swing_hi: 0.618 - 0.886 premium zone
             retr = (px - swing_lo) / rng
             in_zone = 0.50 <= retr <= 0.92
             ote_low = swing_lo + rng * 0.618
