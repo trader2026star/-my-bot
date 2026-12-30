@@ -1,10 +1,9 @@
-"""MY EXPERT Reclaim & Support/Resistance Retest signal engine. Signal-only."""
+"""Pullback / Retest + Anti-Chase signal engine (compatible with main.py)."""
 import logging, math, uuid
-from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-log = logging.getLogger('ReclaimEngine')
+log = logging.getLogger('PullbackEngine')
 
 
 class StrategyEngine:
@@ -15,15 +14,15 @@ class StrategyEngine:
                  preferred_liquidity_usd=8_000_000,
                  range_extreme_low=0.25, range_extreme_high=0.75,
                  rsi_short_min=55.0, rsi_long_max=45.0,
-                 require_deviation=True, **kwargs):
+                 require_deviation=True, chase_max_ext_pct=4.0, **kwargs):
         self.capital = max(float(capital or 10000), 100)
         r = float(risk_per_trade or .015)
         self.default_risk_pct = min(max(r / 100 if r > 1 else r, .001), .02)
         cap = float(max_auto_risk_pct or 2)
         self.max_risk_cap_pct = min(max(cap / 100 if cap > 1 else cap, .001), .02)
         self.risk_per_trade = self.default_risk_pct
-        self.min_score = max(60, min(100, int(min_score or 70)))
-        self.auto_min_score = max(60, min(100, int(auto_min_score or 70)))
+        self.min_score = max(50, min(100, int(min_score or 70)))
+        self.auto_min_score = max(50, min(100, int(auto_min_score or 70)))
         self.max_stop_pct = min(max(float(max_stop_pct or 25.0), .3), 60.0)
         self.allow_counter_trend = bool(allow_counter_trend)
         self.min_adx = float(min_adx)
@@ -31,11 +30,7 @@ class StrategyEngine:
         self.min_volume_24h_usd = float(min_liquidity_usd)
         self.entry_min_liquidity_usd = float(entry_min_liquidity_usd)
         self.preferred_liquidity_usd = float(preferred_liquidity_usd)
-        self.range_extreme_low = min(max(float(range_extreme_low), 0.05), 0.45)
-        self.range_extreme_high = max(min(float(range_extreme_high), 0.95), 0.55)
-        self.rsi_short_min = float(rsi_short_min)
-        self.rsi_long_max = float(rsi_long_max)
-        self.require_deviation = bool(require_deviation)
+        self.chase_max_ext_pct = max(0.5, float(chase_max_ext_pct))
         self.min_tp2_rr = 1.5
         self.fee_rate = .0006
         self.slippage_rate = .0005
@@ -125,65 +120,50 @@ class StrategyEngine:
         last = float(df.volume.iloc[-1])
         return last / max(avg, 1e-12)
 
-    def _evaluate_reclaim(self, direction, d, h4, h1, m15, atr, adx, btc_bullish, volume_24h_usd, threshold):
+    def _evaluate_pullback(self, direction, d, h4, h1, m15, atr, adx, btc_bullish, volume_24h_usd, threshold):
         long = direction == 'LONG'
         same = 'BULLISH' if long else 'BEARISH'
         opposite = 'BEARISH' if long else 'BULLISH'
 
-        h4_win = h4.iloc[-30:-1]
-        h1_win = h1.iloc[-24:-1]
-        if len(h4_win) < 10 or len(h1_win) < 10:
-            return None
-
-        range_low = float(min(h4_win.low.quantile(0.15), h1_win.low.min()))
-        range_high = float(max(h4_win.high.quantile(0.85), h1_win.high.max()))
-        span = max(range_high - range_low, 1e-12)
-
         c15 = float(m15.close.iloc[-1])
         o15 = float(m15.open.iloc[-1])
-        c1 = float(h1.close.iloc[-1])
-        c4 = float(h4.close.iloc[-1])
-
-        range_pos = (c15 - range_low) / span
+        ema20_1h = float(self.calculate_ema(h1.close, 20).iloc[-1])
+        ema50_4h = float(self.calculate_ema(h4.close, min(50, len(h4))).iloc[-1])
         rsi15 = self._calculate_rsi(m15.close, 14)
         rvol15 = self._rvol(m15, 20)
-        rvol4 = self._rvol(h4, 20)
         max_sl_dist = c15 * (self.max_stop_pct / 100.0)
-        atr_buf = float(atr or 0.0) * 0.5
+        atr_buf = float(atr or 0.0) * 0.6
 
-        last3_15 = m15.iloc[-3:]
         if long:
-            in_extreme_zone = range_pos <= self.range_extreme_low
-            deviation_ok = bool((last3_15.low < range_low * 0.999).any()) and (c15 >= range_low * 0.996)
-            reclaimed_15m = deviation_ok and (c15 > o15)
-            reclaimed_1h = (c1 >= range_low * 0.996)
-            h4_ok = c4 >= float(h4.low.iloc[-4:-1].min()) * 0.992
-            rsi_ok = rsi15 <= self.rsi_long_max
-            anchor = range_low
-            band_low, band_high = anchor * 0.996, anchor * 1.004
+            swing_low = float(h4.low.iloc[-12:].min())
+            anchor = max(ema20_1h, swing_low) if ema20_1h < c15 * 1.03 else swing_low
+            band_low, band_high = anchor * 0.985, anchor * 1.015
             entry = (band_low + band_high) / 2
-            raw_sl = min(float(h1.low.iloc[-10:].min()), range_low - atr_buf) * 0.992
+            ext_pct = (c15 - band_high) / max(band_high, 1e-12) * 100
+            chasing = ext_pct > self.chase_max_ext_pct
+            raw_sl = min(swing_low - atr_buf, entry * 0.96)
             sl = max(raw_sl, entry - max_sl_dist)
             if sl >= entry:
-                sl = entry - max(max_sl_dist * 0.5, entry * 0.004)
-            risk = max(entry - sl, entry * 0.004)
-            tps = [entry + risk * 1.0, entry + risk * 2.0, entry + risk * 3.0]
+                sl = entry - max(max_sl_dist * 0.5, entry * 0.005)
+            risk = max(entry - sl, entry * 0.005)
+            tps = [entry + risk * 1.5, entry + risk * 2.7, entry + risk * 4.0]
+            trigger_ok = c15 >= o15 and c15 >= ema50_4h * 0.97
+            momentum_ok = 35.0 <= rsi15 <= 72.0
         else:
-            in_extreme_zone = range_pos >= self.range_extreme_high
-            deviation_ok = bool((last3_15.high > range_high * 1.001).any()) and (c15 <= range_high * 1.004)
-            reclaimed_15m = deviation_ok and (c15 < o15)
-            reclaimed_1h = (c1 <= range_high * 1.004)
-            h4_ok = c4 <= float(h4.high.iloc[-4:-1].max()) * 1.008
-            rsi_ok = rsi15 >= self.rsi_short_min
-            anchor = range_high
-            band_low, band_high = anchor * 0.996, anchor * 1.004
+            swing_high = float(h4.high.iloc[-12:].max())
+            anchor = min(ema20_1h, swing_high) if ema20_1h > c15 * 0.97 else swing_high
+            band_low, band_high = anchor * 0.985, anchor * 1.015
             entry = (band_low + band_high) / 2
-            raw_sl = max(float(h1.high.iloc[-10:].max()), range_high + atr_buf) * 1.008
+            ext_pct = (band_low - c15) / max(band_low, 1e-12) * 100
+            chasing = ext_pct > self.chase_max_ext_pct
+            raw_sl = max(swing_high + atr_buf, entry * 1.04)
             sl = min(raw_sl, entry + max_sl_dist)
             if sl <= entry:
-                sl = entry + max(max_sl_dist * 0.5, entry * 0.004)
-            risk = max(sl - entry, entry * 0.004)
-            tps = [entry - risk * 1.0, entry - risk * 2.0, entry - risk * 3.0]
+                sl = entry + max(max_sl_dist * 0.5, entry * 0.005)
+            risk = max(sl - entry, entry * 0.005)
+            tps = [entry - risk * 1.5, entry - risk * 2.7, entry - risk * 4.0]
+            trigger_ok = c15 <= o15 and c15 <= ema50_4h * 1.03
+            momentum_ok = 28.0 <= rsi15 <= 65.0
 
         d_bias = self._tf_bias(d)
         h4_bias = self._tf_bias(h4)
@@ -192,30 +172,25 @@ class StrategyEngine:
         score = 0
         reasons = []
         checks = [
-            (in_extreme_zone, 20, f'موقع النطاق {range_pos:.2f}'),
-            (deviation_ok, 20, 'كسر كاذب/استرداد 15M'),
-            (reclaimed_15m, 14, 'شمعة تأكيد 15M'),
-            (reclaimed_1h, 10, 'ثبات 1H قرب النطاق'),
-            (rsi_ok, 12, f'RSI15 {rsi15:.1f}'),
-            (rvol15 >= max(self.min_rvol, 1.0) or rvol4 >= 1.1, 10, f'فوليوم {max(rvol15, rvol4):.2f}x'),
-            (h4_bias == same, 8, 'توافق 4H'),
-            (d_bias == same, 6, 'توافق 1D'),
+            (not chasing, 30, 'ليس مطاردة (داخل منطقة التراجع)'),
+            (trigger_ok, 20, 'تأكيد 15M مع بنية 4H'),
+            (momentum_ok, 15, f'RSI15 {rsi15:.1f}'),
+            (rvol15 >= self.min_rvol, 10, f'RVOL {rvol15:.2f}x'),
+            (h4_bias == same, 10, 'توافق 4H'),
+            (d_bias == same, 10, 'توافق 1D'),
         ]
         for ok, pts, label in checks:
             if ok:
                 score += pts
                 reasons.append(label)
 
-        # عقوبة BTC تطبق فقط عند وجود اتجاه واضح معاكس (وليس عند الحياد None)
+        if chasing:
+            score -= 20
         if btc_bullish is not None and ((long and btc_bullish is False) or (not long and btc_bullish is True)):
             score -= 5
         if h4_bias == opposite and not self.allow_counter_trend:
-            score -= 18
-        if not rsi_ok:
             score -= 15
-
-        max_cap = 100 if (deviation_ok and rsi_ok and (rvol15 >= 1.0 or rvol4 >= 1.1)) else 92
-        score = max(0, min(max_cap, int(score)))
+        score = max(0, min(100, int(score)))
 
         risk_pct = risk / max(entry, 1e-12) * 100
         rr = abs(tps[1] - entry) / max(risk, 1e-12)
@@ -223,17 +198,13 @@ class StrategyEngine:
         rejects = []
         if volume_24h_usd is None or volume_24h_usd < self.min_volume_24h_usd:
             rejects.append('السيولة أقل من الحد أو غير متاحة')
-        if not in_extreme_zone:
-            rejects.append(f'السعر في منتصف النطاق (pos={range_pos:.2f})')
-        if self.require_deviation and not deviation_ok:
-            rejects.append('لا يوجد كسر كاذب/استرداد مؤكد')
-        if not rsi_ok:
-            rejects.append(f'تعارض RSI15 ({rsi15:.1f}) مع الاتجاه')
+        if chasing:
+            rejects.append(f'مطاردة — السعر متمدد {ext_pct:.1f}% عن منطقة الدخول')
         if not self.allow_counter_trend and d_bias == opposite and h4_bias == opposite and h1_bias == opposite:
             rejects.append('عكس الاتجاه العام على كل الفريمات')
         if risk_pct > self.max_stop_pct:
             rejects.append('وقف الخسارة يتجاوز الحد المسموح')
-        if risk_pct < 0.15:
+        if risk_pct < 0.20:
             rejects.append('وقف ضيق وغير واقعي')
         if rr < self.min_tp2_rr:
             rejects.append('العائد إلى المخاطرة أقل من المطلوب')
@@ -247,13 +218,13 @@ class StrategyEngine:
             'risk_pct': risk_pct, 'rr_ratio': f'1 : {rr:.2f}', 'rr_ratio_num': rr,
             'reasons': reasons, 'rejects': rejects,
             'bias': f'1D {d_bias} / 4H {h4_bias} / 1H {h1_bias}',
-            'setup_type': 'RECLAIM_DEVIATION_15M_1H_4H',
+            'setup_type': 'PULLBACK_ANTI_CHASE',
             'adx': adx,
             'diagnostics': {
-                'd1': d_bias == same, 'h4': h4_ok, 'impulse': h4_ok,
-                'zone': in_extreme_zone, 'structure': deviation_ok,
-                'trigger15m': reclaimed_15m, 'adx': adx >= self.min_adx,
-                'momentum': rsi_ok, 'structure_source': 'DEVIATION_RECLAIM'
+                'd1': d_bias == same, 'h4': h4_bias == same, 'impulse': trigger_ok,
+                'zone': not chasing, 'structure': h1_bias != opposite,
+                'trigger15m': trigger_ok, 'adx': adx >= self.min_adx,
+                'momentum': momentum_ok, 'structure_source': 'PULLBACK_RETEST'
             }
         }
 
@@ -266,15 +237,15 @@ class StrategyEngine:
         if min(map(len, (d, h4, h1, m15))) < 20:
             return 'WAIT', price, {'direction': 'WAIT', 'score': 0, 'reason': 'بيانات شموع مغلقة غير كافية', 'details': {}}
 
-        atr_series = self._calculate_atr(h4)
-        atr = float(atr_series.iloc[-1]) if len(atr_series) else 0.0
+        atr_s = self._calculate_atr(h4)
+        atr = float(atr_s.iloc[-1]) if len(atr_s) else 0.0
         adx = self._calculate_adx(h4)
-        threshold = self.min_score if required_score is None else max(60, min(100, int(required_score)))
+        threshold = self.min_score if required_score is None else max(50, min(100, int(required_score)))
 
         candidates = [
             x for x in (
-                self._evaluate_reclaim('LONG', d, h4, h1, m15, atr, adx, btc_bullish, volume_24h_usd, threshold),
-                self._evaluate_reclaim('SHORT', d, h4, h1, m15, atr, adx, btc_bullish, volume_24h_usd, threshold),
+                self._evaluate_pullback('LONG', d, h4, h1, m15, atr, adx, btc_bullish, volume_24h_usd, threshold),
+                self._evaluate_pullback('SHORT', d, h4, h1, m15, atr, adx, btc_bullish, volume_24h_usd, threshold),
             ) if x
         ]
         if not candidates:
