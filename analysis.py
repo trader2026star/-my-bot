@@ -11,7 +11,7 @@ class StrategyEngine:
                  max_stop_pct=25.0, auto_min_score=65, max_auto_risk_pct=2.0,
                  allow_counter_trend=False, min_adx=14.0, min_rvol=0.85,
                  min_liquidity_usd=5_000_000, entry_min_liquidity_usd=5_000_000,
-                 preferred_liquidity_usd=10_000_000, max_pump_extension_pct=22.0, **kwargs):
+                 preferred_liquidity_usd=10_000_000, max_pump_extension_pct=250.0, **kwargs):
         self.capital = max(float(capital or 10000), 100)
         r = float(risk_per_trade or .015)
         self.default_risk_pct = min(max(r / 100 if r > 1 else r, .001), .02)
@@ -154,8 +154,11 @@ class StrategyEngine:
         h4_bias = self._tf_bias(h4)
         h1_bias = self._tf_bias(h1)
 
-        max_sl = cd * (self.max_stop_pct / 100.0)
-        buf = max(float(atr or 0.0) * 0.5, cd * 0.02)
+        stop_cap_pct = min(self.max_stop_pct, 18.0)
+        max_sl = cd * (stop_cap_pct / 100.0)
+        atr_h4_s = self._calculate_atr(h4)
+        atr_h4 = float(atr_h4_s.iloc[-1]) if len(atr_h4_s) else float(atr or 0.0)
+        buf = min(max(atr_h4 * 1.2, cd * 0.015), max_sl * 0.75)
 
         if long:
             prev_hi = float(d1.high.iloc[-21:-1].max()) if len(d1) >= 22 else float(d1.high.iloc[:-1].max())
@@ -165,10 +168,10 @@ class StrategyEngine:
             sar_ok = sar == 'BULLISH'
             ext_pct = ((cd - e7) / max(e7, 1e-12)) * 100
             over = ext_pct > self.max_pump_extension_pct
-            low_b = min(cd * 0.985, max(e7, prev_hi * 0.995))
-            high_b = max(cd * 1.005, low_b * 1.015)
-            entry = (low_b + high_b) / 2
-            sl = max(min(e25 - buf * 0.3, entry * 0.90), entry - max_sl)
+            low_b = cd * 0.985
+            high_b = cd * 1.015
+            entry = cd
+            sl = max(entry - buf, entry - max_sl)
             if sl >= entry:
                 sl = entry - max(max_sl * 0.5, entry * 0.01)
             risk = max(entry - sl, entry * 0.01)
@@ -181,10 +184,10 @@ class StrategyEngine:
             sar_ok = sar == 'BEARISH'
             ext_pct = ((e7 - cd) / max(e7, 1e-12)) * 100
             over = ext_pct > self.max_pump_extension_pct
-            high_b = max(cd * 1.015, min(e7, prev_lo * 1.005))
-            low_b = min(cd * 0.995, high_b * 0.985)
-            entry = (low_b + high_b) / 2
-            sl = min(max(e25 + buf * 0.3, entry * 1.10), entry + max_sl)
+            low_b = cd * 0.985
+            high_b = cd * 1.015
+            entry = cd
+            sl = min(entry + buf, entry + max_sl)
             if sl <= entry:
                 sl = entry + max(max_sl * 0.5, entry * 0.01)
             risk = max(sl - entry, entry * 0.01)
@@ -205,7 +208,8 @@ class StrategyEngine:
                 score += pts
                 reasons.append(lbl)
         if over:
-            score -= 20
+            score -= 15
+            reasons.append(f'تمدد {ext_pct:.1f}%')
         if btc_bullish is not None and ((long and not btc_bullish) or (not long and btc_bullish)):
             score -= 5
         if d_bias == opposite and not self.allow_counter_trend:
