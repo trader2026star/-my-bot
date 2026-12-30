@@ -1,655 +1,319 @@
-import logging, os, sqlite3, threading, time, uuid, warnings
-from collections import deque
-import ccxt, requests
-from flask import Flask, jsonify, request
-from analysis import StrategyEngine
+"""Pullback / Retest + Anti-Chase signal engine (compatible with main.py)."""
+import logging, math, uuid
+import numpy as np
+import pandas as pd
 
-warnings.filterwarnings('ignore', category=FutureWarning)
-logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
-log = logging.getLogger('MY_EXPERT_MTF')
-app = Flask(__name__)
+log = logging.getLogger('PullbackEngine')
 
-STRATEGY_NAME = 'MY_EXPERT_RECLAIM_RANGE'
-STRATEGY_TITLE = 'MY EXPERT RECLAIM + RANGE (1D/4H/1H/15M)'
 
-TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
-TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '').strip()
-ALLOWED_CHAT_IDS = {x.strip() for x in os.getenv('ALLOWED_CHAT_IDS', '').split(',') if x.strip()}
-if TELEGRAM_CHAT_ID:
-    ALLOWED_CHAT_IDS.add(TELEGRAM_CHAT_ID)
+class StrategyEngine:
+    def __init__(self, capital=10000.0, risk_per_trade=0.015, min_score=70,
+                 max_stop_pct=25.0, auto_min_score=65, max_auto_risk_pct=2.0,
+                 allow_counter_trend=False, min_adx=14.0, min_rvol=0.75,
+                 min_liquidity_usd=5_000_000, entry_min_liquidity_usd=5_000_000,
+                 preferred_liquidity_usd=10_000_000,
+                 range_extreme_low=0.25, range_extreme_high=0.75,
+                 rsi_short_min=55.0, rsi_long_max=45.0,
+                 require_deviation=True, chase_max_ext_pct=3.5, **kwargs):
+        self.capital = max(float(capital or 10000), 100)
+        r = float(risk_per_trade or .015)
+        self.default_risk_pct = min(max(r / 100 if r > 1 else r, .001), .02)
+        cap = float(max_auto_risk_pct or 2)
+        self.max_risk_cap_pct = min(max(cap / 100 if cap > 1 else cap, .001), .02)
+        self.risk_per_trade = self.default_risk_pct
+        self.min_score = max(50, min(100, int(min_score or 70)))
+        self.auto_min_score = max(50, min(100, int(auto_min_score or 65)))
+        self.max_stop_pct = min(max(float(max_stop_pct or 25.0), .3), 60.0)
+        self.allow_counter_trend = bool(allow_counter_trend)
+        self.min_adx = float(min_adx)
+        self.min_rvol = float(min_rvol)
+        self.min_volume_24h_usd = float(min_liquidity_usd)
+        self.entry_min_liquidity_usd = float(entry_min_liquidity_usd)
+        self.preferred_liquidity_usd = float(preferred_liquidity_usd)
+        self.range_extreme_low = float(range_extreme_low)
+        self.range_extreme_high = float(range_extreme_high)
+        self.rsi_short_min = float(rsi_short_min)
+        self.rsi_long_max = float(rsi_long_max)
+        self.require_deviation = bool(require_deviation)
+        self.chase_max_ext_pct = max(0.5, float(chase_max_ext_pct))
+        self.min_tp2_rr = 1.5
+        self.fee_rate = .0006
+        self.slippage_rate = .0005
+        self.funding_buffer_rate = .0004
+        self.news_filter_status = 'UNAVAILABLE'
+        self.oi_status = 'UNAVAILABLE'
 
-DB_PATH = os.getenv('DB_PATH', '/tmp/my_expert_fibonacci.db')
-WEBHOOK_URL = (os.getenv('WEBHOOK_URL') or os.getenv('RENDER_EXTERNAL_URL') or '').strip().rstrip('/')
-ENABLE_BACKGROUND_WORKERS = os.getenv('ENABLE_BACKGROUND_WORKERS', '1').strip() in ('1', 'true', 'yes')
-
-bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
-sess = requests.Session()
-
-# متغيرات البيئة الأساسية (قابلة للتعديل من Render Environment Variables)
-BASE_MIN_SCORE = max(60, int(os.getenv('MIN_SIGNAL_SCORE', '70')))
-AUTO_MIN_SCORE = max(60, int(os.getenv('AUTO_MIN_SCORE', '65')))
-MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '25.0'))
-ALLOW_COUNTER_TREND = os.getenv('ALLOW_COUNTER_TREND', '0').strip() in ('1', 'true', 'yes')
-MAX_AUTO_SIGNALS = max(4, int(os.getenv('MAX_AUTO_SIGNALS', '8')))
-
-RANGE_EXTREME_LOW = float(os.getenv('RANGE_EXTREME_LOW', '0.25'))
-RANGE_EXTREME_HIGH = float(os.getenv('RANGE_EXTREME_HIGH', '0.75'))
-RSI_SHORT_MIN = float(os.getenv('RSI_SHORT_MIN', '55.0'))
-RSI_LONG_MAX = float(os.getenv('RSI_LONG_MAX', '45.0'))
-REQUIRE_DEVIATION = os.getenv('REQUIRE_DEVIATION', '1').strip() in ('1', 'true', 'yes')
-
-MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '5000000'))
-ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '5000000'))
-PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '10000000'))
-
-SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '300'))
-COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '3600'))
-MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '120'))
-MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
-
-DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '5000000'))
-DISCOVERY_RVOL = float(os.getenv('DISCOVERY_MIN_RVOL', '1.05'))
-BREAKOUT_RVOL = float(os.getenv('BREAKOUT_MIN_RVOL', '1.15'))
-DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
-ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.03'))
-SORT_BY_LIQUIDITY = os.getenv('SORT_BY_LIQUIDITY', '1').strip() in ('1', 'true', 'yes')
-
-EXCLUDED_PREFIXES = ('NCSK', 'NCCOX')
-
-engine = StrategyEngine(
-    capital=float(os.getenv('BOT_CAPITAL', '10000')),
-    risk_per_trade=float(os.getenv('BOT_RISK_PER_TRADE', '.015')),
-    min_score=BASE_MIN_SCORE,
-    auto_min_score=AUTO_MIN_SCORE,
-    max_stop_pct=MAX_STOP_PCT,
-    allow_counter_trend=ALLOW_COUNTER_TREND,
-    min_liquidity_usd=MIN_LIQUIDITY_USD,
-    entry_min_liquidity_usd=ENTRY_MIN_LIQUIDITY_USD,
-    preferred_liquidity_usd=PREFERRED_LIQUIDITY_USD,
-    range_extreme_low=RANGE_EXTREME_LOW,
-    range_extreme_high=RANGE_EXTREME_HIGH,
-    rsi_short_min=RSI_SHORT_MIN,
-    rsi_long_max=RSI_LONG_MAX,
-    require_deviation=REQUIRE_DEVIATION
-)
-
-lock = threading.RLock()
-scan_lock = threading.Lock()
-ex_lock = threading.RLock()
-bootstrap_lock = threading.Lock()
-bootstrapped = False
-seen = deque(maxlen=500)
-cache = {}
-ticker_cache = {}
-scan_offset = 0
-
-discovery_cache = {}
-MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '10'))
-stats = {'scanned_pairs': 0, 'signals_sent': 0, 'errors': 0, 'auto_scans': 0, 'last_auto_scan_ts': 0}
-STAGE_NAMES = ('d1', 'h4', 'impulse', 'zone', 'structure', 'trigger15m', 'adx', 'momentum')
-
-def base_symbol(s):
-    return str(s or '').upper().strip().split(':')[0].split('/')[0].replace('USDT', '')
-
-def is_excluded_symbol(s):
-    u = str(s or '').upper().strip()
-    b = base_symbol(u)
-    return u.startswith(EXCLUDED_PREFIXES) or b.startswith(EXCLUDED_PREFIXES)
-
-def db():
-    os.makedirs(os.path.dirname(DB_PATH) or '.', exist_ok=True)
-    c = sqlite3.connect(DB_PATH, timeout=20)
-    c.row_factory = sqlite3.Row
-    c.execute('PRAGMA journal_mode=WAL')
-    return c
-
-def q(sql, args=(), one=False):
-    with lock:
-        c = db()
-        try:
-            cur = c.execute(sql, args)
-            rows = cur.fetchall()
-            c.commit()
-            return (rows[0] if rows else None) if one else rows
-        finally:
-            c.close()
-
-def init_db():
-    q('''CREATE TABLE IF NOT EXISTS positions(signal_id TEXT PRIMARY KEY,symbol TEXT,direction TEXT,entry REAL,sl REAL,tp1 REAL,tp2 REAL,tp3 REAL,stage TEXT,created REAL)''')
-    q('''CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY AUTOINCREMENT,symbol TEXT,direction TEXT,outcome TEXT,pnl REAL,ts REAL)''')
-    q('''CREATE TABLE IF NOT EXISTS sent_signals(key_id TEXT PRIMARY KEY,sent_ts REAL)''')
-    q('''CREATE TABLE IF NOT EXISTS report_state(id INTEGER PRIMARY KEY CHECK(id=1),last_reported_id INTEGER NOT NULL DEFAULT 0)''')
-    q('INSERT OR IGNORE INTO report_state(id,last_reported_id) VALUES(1,0)')
-    q('''CREATE TABLE IF NOT EXISTS report_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,first_id INTEGER NOT NULL,last_id INTEGER NOT NULL UNIQUE,message TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'PENDING',created REAL NOT NULL)''')
-
-def prepare_performance_report():
-    with lock:
-        c = db()
-        try:
-            c.execute('BEGIN IMMEDIATE')
-            last = int(c.execute('SELECT last_reported_id FROM report_state WHERE id=1').fetchone()[0])
-            rows = c.execute('SELECT id,symbol,direction,outcome,pnl FROM history WHERE id>? ORDER BY id LIMIT 10', (last,)).fetchall()
-            if len(rows) < 10:
-                c.commit()
-                return
-            first_id, last_id = int(rows[0]['id']), int(rows[-1]['id'])
-            wins = sum(x['outcome'] == 'WIN' for x in rows)
-            losses = sum(x['outcome'] == 'LOSS' for x in rows)
-            draws = sum(x['outcome'] == 'DRAW' for x in rows)
-            net = sum(float(x['pnl'] or 0) for x in rows)
-            rate = (wins / len(rows)) * 100
-            msg = (
-                f'📊 <b>تقرير MY EXPERT — آخر 10 صفقات مغلقة</b>\n'
-                f'✅ رابحة: <b>{wins}</b> | ❌ خاسرة: <b>{losses}</b> | ⚪ تعادل: <b>{draws}</b>\n'
-                f'🎯 نسبة النجاح: <b>{rate:.1f}%</b>\n💰 صافي النتائج: <b>{net:+.2f}%</b>'
-            )
-            c.execute("INSERT OR IGNORE INTO report_outbox(first_id,last_id,message,status,created) VALUES(?,?,?,'PENDING',?)", (first_id, last_id, msg, time.time()))
-            c.execute('UPDATE report_state SET last_reported_id=? WHERE id=1', (last_id,))
-            c.commit()
-        except Exception:
-            c.rollback()
-            log.exception('Performance report preparation failed')
-        finally:
-            c.close()
-    deliver_pending_reports()
-
-def deliver_pending_reports():
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return
-    for r in q("SELECT * FROM report_outbox WHERE status='PENDING' ORDER BY id"):
-        if tg(r['message'], TELEGRAM_CHAT_ID):
-            q("UPDATE report_outbox SET status='SENT' WHERE id=? AND status='PENDING'", (r['id'],))
-
-def record_closed_trade(symbol, direction, outcome, pnl):
-    q('INSERT INTO history(symbol,direction,outcome,pnl,ts) VALUES(?,?,?,?,?)', (symbol, direction, outcome, float(pnl), time.time()))
-    prepare_performance_report()
-
-def tg(msg, chat=None):
-    target = chat or TELEGRAM_CHAT_ID
-    if not TELEGRAM_BOT_TOKEN or not target:
-        return False
-    msg = str(msg).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-    for tag in ('b', 'code'):
-        msg = msg.replace('&lt;' + tag + '&gt;', '<' + tag + '>').replace('&lt;/' + tag + '&gt;', '</' + tag + '>')
-    try:
-        return sess.post(
-            f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage',
-            json={'chat_id': target, 'text': msg, 'parse_mode': 'HTML', 'disable_web_page_preview': True},
-            timeout=15
-        ).ok
-    except Exception as e:
-        log.warning('Telegram: %s', e)
-        return False
-
-def ex(fn, *a, **kw):
-    with ex_lock:
-        return fn(*a, **kw)
-
-def ticker(sym, force=False):
-    b = base_symbol(sym)
-    now = time.time()
-    if not force and b in ticker_cache and now - ticker_cache[b][0] < 45:
-        return ticker_cache[b][1]
-    for s in (f'{b}/USDT:USDT', f'{b}/USDT'):
-        try:
-            t = ex(bingx.fetch_ticker, s)
-            p = float(t.get('last') or t.get('close') or 0)
-            v = t.get('quoteVolume')
-            if v is None and t.get('baseVolume') is not None and p > 0:
-                v = float(t.get('baseVolume') or 0) * p
-            data = {'price': p, 'volume': max(0.0, float(v)) if v is not None else None}
-            ticker_cache[b] = (now, data)
-            return data
-        except Exception:
-            pass
-    return {'price': 0, 'volume': None}
-
-def prefetch_tickers(syms):
-    if not SORT_BY_LIQUIDITY or not syms:
-        return {}
-    now = time.time()
-    vols = {}
-    try:
-        tickers = ex(bingx.fetch_tickers)
-        if isinstance(tickers, dict):
-            for s, t in tickers.items():
-                if is_excluded_symbol(s):
+    def prepare_dataframe(self, bars):
+        cols = ['ts', 'open', 'high', 'low', 'close', 'volume']
+        if not isinstance(bars, list):
+            return pd.DataFrame(columns=cols)
+        rows = []
+        for b in bars:
+            try:
+                if len(b) < 5:
                     continue
-                b = base_symbol(s)
-                p = float((t or {}).get('last') or (t or {}).get('close') or 0)
-                v = (t or {}).get('quoteVolume')
-                if v is None and (t or {}).get('baseVolume') is not None and p > 0:
-                    v = float((t or {}).get('baseVolume') or 0) * p
-                vol_val = max(0.0, float(v)) if v is not None else 0.0
-                ticker_cache[b] = (now, {'price': p, 'volume': vol_val if v is not None else None})
-                vols[b] = max(vols.get(b, 0.0), vol_val)
-    except Exception as e:
-        log.debug('fetch_tickers fallback: %s', e)
-    return vols
-
-def candles(sym, tf, limit=260):
-    b = base_symbol(sym)
-    key = (b, tf, limit)
-    now = time.time()
-    if key in cache and now - cache[key][0] < 60:
-        return cache[key][1]
-    for s in (f'{b}/USDT:USDT', f'{b}/USDT'):
-        try:
-            bars = ex(bingx.fetch_ohlcv, s, timeframe=tf, limit=limit)
-            if bars and len(bars) >= 20:
-                cache[key] = (now, bars)
-                return bars
-        except Exception as e:
-            log.debug('OHLCV %s %s %s', b, tf, e)
-    return None
-
-def orderbook(sym):
-    b = base_symbol(sym)
-    for s in (f'{b}/USDT:USDT', f'{b}/USDT'):
-        try:
-            ob = ex(bingx.fetch_order_book, s, limit=15)
-            if ob.get('bids') and ob.get('asks'):
-                return ob
-        except Exception:
-            pass
-    return None
-
-def markets():
-    try:
-        ms = ex(bingx.load_markets)
-        out = []
-        for s, m in ms.items():
-            if is_excluded_symbol(s):
+                ts, o, h, l, c = map(float, b[:5])
+                v = float(b[5] or 0) if len(b) > 5 else 0
+                if not all(math.isfinite(x) for x in (ts, o, h, l, c, v)) or min(o, h, l, c) <= 0:
+                    continue
+                rows.append([ts, o, max(h, o, c), min(l, o, c), c, max(v, 0)])
+            except Exception:
                 continue
-            if m.get('swap') and m.get('active', True) and m.get('quote') == 'USDT' and m.get('settle') == 'USDT':
-                out.append(s)
-        return out
-    except Exception:
-        return ['BTC/USDT:USDT']
+        return (
+            pd.DataFrame(rows, columns=cols)
+            .sort_values('ts')
+            .drop_duplicates('ts')
+            .reset_index(drop=True)
+            if rows else pd.DataFrame(columns=cols)
+        )
 
-def btc_context():
-    bars = candles('BTC', '4h')
-    if not bars:
-        return None, None
-    d = engine._closed_df(engine.prepare_dataframe(bars))
-    bias = engine._htf_bias_4h(d)
-    if bias == 'NEUTRAL':
-        return None, [float(x) for x in d.close.tolist()]
-    return bias == 'LONG', [float(x) for x in d.close.tolist()]
+    def _closed_df(self, df):
+        if df is None or df.empty:
+            return pd.DataFrame(columns=['ts', 'open', 'high', 'low', 'close', 'volume'])
+        return df.iloc[:-1].copy().reset_index(drop=True) if len(df) > 1 else df.copy()
 
-def discover_setup(sym, volume_24h_usd, h4_bars):
-    try:
-        df = engine._closed_df(engine.prepare_dataframe(h4_bars))
-        if len(df) < 55 or volume_24h_usd is None or volume_24h_usd < DISCOVERY_MIN_LIQUIDITY_USD:
-            return None
-        last = df.iloc[-1]
-        prev = df.iloc[-21:-1]
-        resistance = float(prev.high.max())
-        support = float(prev.low.min())
-        close = float(last.close)
-        avg = float(prev.volume.mean())
-        rvol = float(last.volume / max(avg, 1e-12))
-        dist = (resistance - close) / max(resistance, 1e-12) * 100
-        ema20 = float(engine.calculate_ema(df.close, 20).iloc[-1])
-        recent_low = float(df.low.iloc[-6:].min())
-        prior_low = float(df.low.iloc[-20:-6].min())
-        higher_lows = recent_low > prior_low
-        recent_range = float(df.high.iloc[-6:].max() - df.low.iloc[-6:].min())
-        prior_range = float(df.high.iloc[-20:-6].max() - df.low.iloc[-20:-6].min())
-        compressed = recent_range < prior_range * .75 if prior_range > 0 else False
-        breakout = close > resistance and rvol >= BREAKOUT_RVOL
-        prebreak = (0 <= dist <= DISCOVERY_NEAR_HIGH_PCT and rvol >= DISCOVERY_RVOL and (higher_lows or compressed) and close >= ema20)
-        if not (breakout or prebreak):
-            return None
+    def calculate_ema(self, s, p):
+        return pd.to_numeric(s, errors='coerce').ewm(span=max(1, int(p)), adjust=False).mean()
+
+    def _calculate_rsi(self, s, period=14):
+        c = pd.to_numeric(s, errors='coerce')
+        delta = c.diff()
+        gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+        loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
+        rs = gain / loss.replace(0, np.nan)
+        rsi = 100 - (100 / (1 + rs))
+        val = float(rsi.iloc[-1]) if len(rsi) else 50.0
+        return val if math.isfinite(val) else 50.0
+
+    def _calculate_atr(self, df, period=14):
+        if df is None or len(df) < 2:
+            return pd.Series(dtype=float)
+        prev = df.close.shift(1).fillna(df.open)
+        tr = pd.concat([(df.high - df.low).abs(), (df.high - prev).abs(), (df.low - prev).abs()], axis=1).max(axis=1)
+        return tr.ewm(alpha=1 / max(period, 1), adjust=False).mean()
+
+    def _calculate_adx(self, df, period=14):
+        if df is None or len(df) < period + 2:
+            return 0.0
+        up = df.high.diff()
+        dn = -df.low.diff()
+        atr = self._calculate_atr(df, period).replace(0, np.nan)
+        plus = pd.Series(np.where((up > dn) & (up > 0), up, 0), index=df.index).ewm(alpha=1 / period, adjust=False).mean()
+        minus = pd.Series(np.where((dn > up) & (dn > 0), dn, 0), index=df.index).ewm(alpha=1 / period, adjust=False).mean()
+        pdi = 100 * plus / atr
+        mdi = 100 * minus / atr
+        dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+        z = float(dx.ewm(alpha=1 / period, adjust=False).mean().iloc[-1])
+        return round(z, 2) if math.isfinite(z) else 0.0
+
+    def _tf_bias(self, df):
+        if df is None or len(df) < 20:
+            return 'NEUTRAL'
+        c = df.close
+        e20 = self.calculate_ema(c, 20).iloc[-1]
+        e50 = self.calculate_ema(c, min(50, len(c))).iloc[-1]
+        return 'BULLISH' if c.iloc[-1] > e20 > e50 else 'BEARISH' if c.iloc[-1] < e20 < e50 else 'NEUTRAL'
+
+    def _htf_bias_4h(self, df):
+        b = self._tf_bias(df)
+        return 'LONG' if b == 'BULLISH' else 'SHORT' if b == 'BEARISH' else 'NEUTRAL'
+
+    def _rvol(self, df, lookback=20):
+        if df is None or len(df) < lookback + 2:
+            return 1.0
+        avg = float(df.volume.iloc[-(lookback + 1):-1].mean())
+        last = float(df.volume.iloc[-1])
+        return last / max(avg, 1e-12)
+
+    def _range_pos(self, df, lookback=30):
+        if df is None or len(df) < lookback:
+            return 0.5
+        hi = float(df.high.iloc[-lookback:].max())
+        lo = float(df.low.iloc[-lookback:].min())
+        px = float(df.close.iloc[-1])
+        if hi <= lo:
+            return 0.5
+        return max(0.0, min(1.0, (px - lo) / (hi - lo)))
+
+    def _evaluate_pullback(self, direction, d, h4, h1, m15, atr, adx, btc_bullish, volume_24h_usd, threshold):
+        long = direction == 'LONG'
+        same = 'BULLISH' if long else 'BEARISH'
+        opposite = 'BEARISH' if long else 'BULLISH'
+
+        c15 = float(m15.close.iloc[-1])
+        o15 = float(m15.open.iloc[-1])
+        ema20_1h = float(self.calculate_ema(h1.close, 20).iloc[-1])
+        ema50_4h = float(self.calculate_ema(h4.close, min(50, len(h4))).iloc[-1])
+        rsi15 = self._calculate_rsi(m15.close, 14)
+        rvol15 = self._rvol(m15, 20)
+        rpos = self._range_pos(h4, 30)
+        max_sl_dist = c15 * (self.max_stop_pct / 100.0)
+        atr_buf = float(atr or 0.0) * 0.6
+
+        if long:
+            swing_low = float(h4.low.iloc[-12:].min())
+            anchor = max(ema20_1h, swing_low) if ema20_1h < c15 * 1.03 else swing_low
+            band_low, band_high = anchor * 0.985, anchor * 1.015
+            entry = (band_low + band_high) / 2
+            ext_pct = (c15 - band_high) / max(band_high, 1e-12) * 100
+            chasing = ext_pct > self.chase_max_ext_pct
+            raw_sl = min(swing_low - atr_buf, entry * 0.96)
+            sl = max(raw_sl, entry - max_sl_dist)
+            if sl >= entry:
+                sl = entry - max(max_sl_dist * 0.5, entry * 0.005)
+            risk = max(entry - sl, entry * 0.005)
+            tps = [entry + risk * 1.5, entry + risk * 2.7, entry + risk * 4.0]
+            trigger_ok = c15 >= o15 and c15 >= ema50_4h * 0.97
+            zone_ok = (not self.require_deviation) or (rpos <= self.range_extreme_high)
+            momentum_ok = (rsi15 <= max(72.0, self.rsi_long_max + 27.0)) and (rsi15 >= 35.0)
+        else:
+            swing_high = float(h4.high.iloc[-12:].max())
+            anchor = min(ema20_1h, swing_high) if ema20_1h > c15 * 0.97 else swing_high
+            band_low, band_high = anchor * 0.985, anchor * 1.015
+            entry = (band_low + band_high) / 2
+            ext_pct = (band_low - c15) / max(band_low, 1e-12) * 100
+            chasing = ext_pct > self.chase_max_ext_pct
+            raw_sl = max(swing_high + atr_buf, entry * 1.04)
+            sl = min(raw_sl, entry + max_sl_dist)
+            if sl <= entry:
+                sl = entry + max(max_sl_dist * 0.5, entry * 0.005)
+            risk = max(sl - entry, entry * 0.005)
+            tps = [entry - risk * 1.5, entry - risk * 2.7, entry - risk * 4.0]
+            trigger_ok = c15 <= o15 and c15 <= ema50_4h * 1.03
+            zone_ok = (not self.require_deviation) or (rpos >= self.range_extreme_low)
+            momentum_ok = (rsi15 >= min(28.0, self.rsi_short_min - 27.0)) and (rsi15 <= 65.0)
+
+        d_bias = self._tf_bias(d)
+        h4_bias = self._tf_bias(h4)
+        h1_bias = self._tf_bias(h1)
+
+        score = 0
+        reasons = []
+        checks = [
+            (not chasing, 25, 'ليس مطاردة (داخل منطقة التراجع)'),
+            (zone_ok, 10, f'موقع النطاق {rpos:.2f}'),
+            (trigger_ok, 20, 'تأكيد 15M مع بنية 4H'),
+            (momentum_ok, 15, f'RSI15 {rsi15:.1f}'),
+            (rvol15 >= self.min_rvol, 10, f'RVOL {rvol15:.2f}x'),
+            (h4_bias == same, 10, 'توافق 4H'),
+            (d_bias == same, 10, 'توافق 1D'),
+        ]
+        for ok, pts, label in checks:
+            if ok:
+                score += pts
+                reasons.append(label)
+
+        if chasing:
+            score -= 20
+        if btc_bullish is not None and ((long and btc_bullish is False) or (not long and btc_bullish is True)):
+            score -= 5
+        if h4_bias == opposite and not self.allow_counter_trend:
+            score -= 15
+        score = max(0, min(100, int(score)))
+
+        risk_pct = risk / max(entry, 1e-12) * 100
+        rr = abs(tps[1] - entry) / max(risk, 1e-12)
+
+        rejects = []
+        if volume_24h_usd is None or volume_24h_usd < self.min_volume_24h_usd:
+            rejects.append('السيولة أقل من الحد أو غير متاحة')
+        if chasing:
+            rejects.append(f'مطاردة — السعر متمدد {ext_pct:.1f}% عن منطقة الدخول')
+        if not self.allow_counter_trend and d_bias == opposite and h4_bias == opposite and h1_bias == opposite:
+            rejects.append('عكس الاتجاه العام على كل الفريمات')
+        if risk_pct > self.max_stop_pct:
+            rejects.append('وقف الخسارة يتجاوز الحد المسموح')
+        if risk_pct < 0.20:
+            rejects.append('وقف ضيق وغير واقعي')
+        if rr < self.min_tp2_rr:
+            rejects.append('العائد إلى المخاطرة أقل من المطلوب')
+        if score < threshold:
+            rejects.append(f'التقييم أقل من {threshold}')
+
         return {
-            'symbol': base_symbol(sym),
-            'stage': 'EARLY_BREAKOUT' if breakout else 'PRE_BREAKOUT',
-            'price': close,
-            'volume_24h': float(volume_24h_usd),
-            'rvol': rvol,
-            'distance_pct': dist,
-            'resistance': resistance,
-            'support': support,
-            'reason': ('إغلاق 4H فوق قمة آخر 20 شمعة مع حجم قوي' if breakout else 'قرب مقاومة 20 شمعة مع تحسن الحجم وبنية/انكماش داعم')
+            'direction': direction, 'score': score,
+            'entry_low': band_low, 'entry_high': band_high, 'entry_price': entry,
+            'stop_loss': sl, 'take_profits': tps,
+            'risk_pct': risk_pct, 'rr_ratio': f'1 : {rr:.2f}', 'rr_ratio_num': rr,
+            'reasons': reasons, 'rejects': rejects,
+            'bias': f'1D {d_bias} / 4H {h4_bias} / 1H {h1_bias}',
+            'setup_type': 'PULLBACK_ANTI_CHASE',
+            'adx': adx,
+            'diagnostics': {
+                'd1': d_bias == same, 'h4': h4_bias == same, 'impulse': trigger_ok,
+                'zone': (not chasing) and zone_ok, 'structure': h1_bias != opposite,
+                'trigger15m': trigger_ok, 'adx': adx >= self.min_adx,
+                'momentum': momentum_ok, 'structure_source': 'PULLBACK_RETEST'
+            }
         }
-    except Exception as e:
-        log.debug('Discovery %s: %s', sym, e)
-        return None
 
-def format_discovery(items, title='قائمة العملات تحت المراقبة'):
-    if not items:
-        return 'لا توجد حالياً عملات اجتازت شروط المراقبة.'
-    lines = [f'🔎 <b>{title}</b> — ليست توصيات دخول مؤكدة']
-    for x in sorted(items, key=lambda z: (z['stage'] != 'EARLY_BREAKOUT', -z['rvol']))[:15]:
-        lines.append(f"• <b>{x['symbol']}</b> | {x['stage']} | RVOL {x['rvol']:.2f}x | 24h {x['volume_24h']/1e6:.1f}M$ | بُعد المقاومة {x['distance_pct']:.2f}% | {x['reason']}")
-    return '\n'.join(lines)
+    def analyze_multi_timeframe(self, ohlcv_daily=None, ohlcv_4h=None, ohlcv_1h=None, ohlcv_15m=None,
+                                asset_type='crypto', btc_bullish=None, btc_closes=None,
+                                funding_rate=None, volume_24h_usd=None, order_book=None, required_score=None):
+        raw = [self.prepare_dataframe(x) for x in (ohlcv_daily, ohlcv_4h, ohlcv_1h, ohlcv_15m)]
+        d, h4, h1, m15 = [self._closed_df(x) for x in raw]
+        price = float(m15.close.iloc[-1]) if len(m15) else 0
+        if min(map(len, (d, h4, h1, m15))) < 20:
+            return 'WAIT', price, {'direction': 'WAIT', 'score': 0, 'reason': 'بيانات شموع مغلقة غير كافية', 'details': {}}
 
-def analyze(sym, chat=None, manual=False, counts=None, btc=None):
-    is_single_manual = manual and counts is None
-    try:
-        if is_excluded_symbol(sym):
-            if is_single_manual:
-                tg(f'{base_symbol(sym)}: مستبعد تلقائياً (عقد غير قياسي/اصطناعي).', chat)
-            return False
+        atr_s = self._calculate_atr(h4)
+        atr = float(atr_s.iloc[-1]) if len(atr_s) else 0.0
+        adx = self._calculate_adx(h4)
+        threshold = self.min_score if required_score is None else max(50, min(100, int(required_score)))
 
-        b = base_symbol(sym)
-        t = ticker(b)
-        vol = t['volume']
-        if vol is None:
-            if is_single_manual:
-                tg(f'{b}: حجم التداول 24h غير متاح من BingX؛ لم يتم اختراع قيمة للسيولة.', chat)
-            return False
+        candidates = [
+            x for x in (
+                self._evaluate_pullback('LONG', d, h4, h1, m15, atr, adx, btc_bullish, volume_24h_usd, threshold),
+                self._evaluate_pullback('SHORT', d, h4, h1, m15, atr, adx, btc_bullish, volume_24h_usd, threshold),
+            ) if x
+        ]
+        if not candidates:
+            return 'WAIT', price, {'direction': 'WAIT', 'score': 0, 'reason': 'WAIT — تعذر تكوين مرشح صالح', 'details': {}}
 
-        h4 = candles(b, '4h', 180)
-        candidate = discover_setup(b, vol, h4) if h4 else None
-        if candidate:
-            discovery_cache[b] = candidate
-            if counts is not None:
-                counts.setdefault('DISCOVERY', {})[b] = candidate
+        valid = [x for x in candidates if not x['rejects'] and x['rr_ratio_num'] >= self.min_tp2_rr]
+        best = max(valid, key=lambda x: x['score']) if valid else min(candidates, key=lambda x: (len(x['rejects']), -x['score']))
+        ok = bool(valid) and asset_type == 'crypto'
 
-        if vol < MIN_LIQUIDITY_USD:
-            if is_single_manual:
-                if candidate:
-                    tg(f"{b}: <b>{candidate['stage']}</b> للمراقبة فقط. تداول 24h {vol/1e6:.2f}M$، RVOL {candidate['rvol']:.2f}x، بُعد المقاومة {candidate['distance_pct']:.2f}%. لا توجد توصية دخول؛ السيولة أقل من حد الصفقات {MIN_LIQUIDITY_USD/1e6:.1f}M$.", chat)
-                else:
-                    tg(f'{b}: مستبعد، تداول 24 ساعة أقل من الحد الأدنى {MIN_LIQUIDITY_USD/1_000_000:.1f}M USD.', chat)
-            return False
+        detail = {
+            'risk_pct': round(best['risk_pct'], 2), 'regime': best['bias'],
+            'setup_type': best['setup_type'], 'mtf_summary': best['bias'],
+            'confirmation_evidence': '، '.join(best['reasons']),
+            'structure_source': best['diagnostics']['structure_source'],
+            'entry_model': best['setup_type']
+        }
+        payload = {
+            'signal_id': uuid.uuid4().hex[:16], 'direction': best['direction'], 'score': best['score'],
+            'entry_low': best['entry_low'], 'entry_high': best['entry_high'], 'entry_price': best['entry_price'],
+            'stop_loss': best['stop_loss'], 'take_profits': best['take_profits'], 'rr_ratio': best['rr_ratio'],
+            'reason': ' | '.join(best['reasons']), 'details': {**detail, 'diagnostics': best['diagnostics']},
+            'setup_type': best['setup_type']
+        }
+        if ok:
+            return best['direction'], price, payload
+        return 'WAIT', price, {'direction': 'WAIT', 'score': best['score'], 'reason': 'WAIT — ' + (' | '.join(best['rejects']) or 'NO TRADE'), 'details': {**detail, 'diagnostics': best['diagnostics']}}
 
-        if counts is not None:
-            counts['LIQUID_OK'] = counts.get('LIQUID_OK', 0) + 1
+    def calculate_risk_management(self, entry_price, stop_loss, risk_pct=None, regime='4H', halve_size=False):
+        entry = max(float(entry_price or 0), 1e-12)
+        sl = float(stop_loss or entry * 0.99)
+        dist = abs(entry - sl)
+        req = self.default_risk_pct if risk_pct is None else float(risk_pct)
+        req = req / 100 if req > 1 else req
+        eff = min(max(req, .001), self.max_risk_cap_pct)
+        eff *= .5 if halve_size else 1
+        drag = self.fee_rate * 2 + self.slippage_rate + self.funding_buffer_rate
+        units = self.capital * eff / max(dist + entry * drag, 1e-12)
+        return {'capital': self.capital, 'effective_risk_budget_pct': round(eff * 100, 2), 'risk_cash': round(self.capital * eff, 2), 'risk_pct': round(dist / entry * 100, 2), 'position_size_units': round(units, 6)}
 
-        d1 = candles(b, '1d', 120)
-        h1 = candles(b, '1h', 180)
-        m15 = candles(b, '15m', 120)
-        if not all((d1, h4, h1, m15)):
-            if is_single_manual:
-                tg(f'{b}: بيانات فريمات MTF غير مكتملة.', chat)
-            return False
-
-        ob = orderbook(b) if vol >= ENTRY_MIN_LIQUIDITY_USD else None
-        bullish, closes = btc if btc is not None else btc_context()
-        req_score = BASE_MIN_SCORE if manual else AUTO_MIN_SCORE
-
-        direction, closed_px, sig = engine.analyze_multi_timeframe(
-            ohlcv_daily=d1, ohlcv_4h=h4, ohlcv_1h=h1, ohlcv_15m=m15,
-            asset_type='crypto', btc_bullish=bullish, btc_closes=closes,
-            order_book=ob, volume_24h_usd=vol, required_score=req_score
-        )
-
-        stats['scanned_pairs'] += 1
-        details = (sig or {}).get('details') or {}
-        score = int((sig or {}).get('score') or 0)
-
-        if counts is not None:
-            diag = details.get('diagnostics') or {}
-            counts['EVALUATED'] += 1
-            for stage in STAGE_NAMES:
-                if diag.get(stage):
-                    counts[stage] += 1
-
-        if direction not in ('LONG', 'SHORT') or score < req_score or not sig:
-            if is_single_manual:
-                why = (sig or {}).get('reason', 'لا يوجد إعداد مكتمل')
-                tg(f'{b}: لا توجد صفقة مؤكدة حالياً. التقييم {score}/100 (الحد {req_score}). السبب: {why}', chat)
-            return False
-
-        risk = float(details.get('risk_pct') or 0)
-        if risk <= 0 or risk > MAX_STOP_PCT or len(sig.get('take_profits') or []) < 3:
-            return False
-
-        rr = float(sig.get('rr_ratio_num') or 1.5)
-        if rr < 1.5:
-            return False
-
-        live = t['price'] or closed_px
-        sl = float(sig['stop_loss'])
-        tracked_entry = float(live)
-        tp = list(sig['take_profits'])
-
-        band_low = float(sig['entry_low'])
-        band_high = float(sig['entry_high'])
-        band_tol = max(live * ENTRY_BAND_TOL_PCT, 1e-12)
-        if live < band_low - band_tol or live > band_high + band_tol:
-            if is_single_manual:
-                tg(f'{b}: الإعداد مؤكد فنياً (التقييم {score}/100) لكن السعر الحالي خارج نطاق الدخول. السعر {live:.8g} / النطاق {band_low:.8g}–{band_high:.8g}.', chat)
-            return False
-
-        if not manual:
-            if len(q('SELECT signal_id FROM positions')) >= MAX_POS:
-                return False
-            if q('SELECT signal_id FROM positions WHERE symbol=?', (b,), one=True):
-                return False
-            key_id = f'{b}:{direction}'
-            row = q('SELECT sent_ts FROM sent_signals WHERE key_id=?', (key_id,), one=True)
-            if row and (time.time() - float(row['sent_ts'])) < COOLDOWN:
-                return False
-
-        d = 10 if live < .0001 else 8 if live < .01 else 6 if live < 1 else 4 if live < 100 else 2
-        fmt = lambda x: f'{float(x):.{d}f}'
-        msg = (
-            f'⚡ <b>{STRATEGY_TITLE} — {direction}</b>\n━━━━━━━━━━━━━━━━━━\n'
-            f'💎 <b>{b}/USDT</b> | السعر: <code>{fmt(live)}</code>\n⭐ التقييم: <code>{score}/100</code>\n'
-            f'🧭 <code>{details.get("regime","MTF")}</code>\n📍 الدخول: <code>{fmt(sig["entry_low"])} - {fmt(sig["entry_high"])}</code>\n'
-            f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
-            f'🥇 TP1: <code>{fmt(tp[0])}</code>\n🥈 TP2: <code>{fmt(tp[1])}</code>\n🏆 TP3: <code>{fmt(tp[2])}</code>\n'
-            f'⚖️ TP2 R:R: <code>{sig.get("rr_ratio","1 : 2.00")}</code>\n'
-            f'🧩 نموذج الدخول: <code>{details.get("entry_model", sig.get("setup_type", "RECLAIM"))}</code>\n'
-            f'🧠 {sig.get("reason","")}'
-        )
-        if tg(msg, chat):
-            stats['signals_sent'] += 1
-            now = time.time()
-            q('INSERT OR REPLACE INTO sent_signals(key_id,sent_ts) VALUES(?,?)', (f'{b}:{direction}', now))
-            q('INSERT OR REPLACE INTO positions VALUES(?,?,?,?,?,?,?,?,?,?)', (sig.get('signal_id') or uuid.uuid4().hex[:16], b, direction, tracked_entry, sl, *tp[:3], 'NEW', now))
-            if counts is not None:
-                counts['TOTAL'] += 1
-                counts[direction] += 1
-            return True
-        return False
-    except Exception as e:
-        stats['errors'] += 1
-        log.exception('Analyze %s: %s', sym, e)
-        return False
-
-def monitor():
-    for p in q('SELECT * FROM positions'):
-        try:
-            px = ticker(p['symbol'], True)['price']
-            side = p['direction']
-            entry = float(p['entry'])
-            sl = float(p['sl'])
-            stage = p['stage']
-            action = None
-            if not px or entry <= 0:
-                continue
-            long = side == 'LONG'
-            if (px <= sl if long else px >= sl):
-                action = 'STOP'
-            elif (px >= p['tp3'] if long else px <= p['tp3']):
-                action = 'TP3'
-            elif (px >= p['tp2'] if long else px <= p['tp2']) and stage in ('NEW', 'TP1'):
-                action = 'TP2'
-            elif (px >= p['tp1'] if long else px <= p['tp1']) and stage == 'NEW':
-                action = 'TP1'
-            if not action:
-                continue
-            def ret(target):
-                return ((float(target) - entry) / entry * 100) if long else ((entry - float(target)) / entry * 100)
-            if action == 'TP1':
-                newsl = entry
-                q('UPDATE positions SET sl=?,stage=? WHERE signal_id=?', (newsl, 'TP1', p['signal_id']))
-                tg(f'🛡️ {p["symbol"]} {side}: TP1 تحقق — تم نقل الوقف الافتراضي للتعادل.')
-            elif action == 'TP2':
-                newsl = float(p['tp1'])
-                q('UPDATE positions SET sl=?,stage=? WHERE signal_id=?', (newsl, 'TP2', p['signal_id']))
-                tg(f'🛡️ {p["symbol"]} {side}: TP2 تحقق — تم تأمين ربح TP1 افتراضياً.')
-            else:
-                if action == 'TP3':
-                    pnl = .25 * ret(p['tp1']) + .35 * ret(p['tp2']) + .40 * ret(p['tp3'])
-                    outcome = 'WIN'
-                elif stage == 'NEW':
-                    pnl = ret(px)
-                    outcome = 'LOSS' if pnl < 0 else 'DRAW'
-                elif stage == 'TP1':
-                    pnl = .25 * ret(p['tp1']) + .75 * ret(entry)
-                    outcome = 'WIN' if pnl > 0 else 'DRAW'
-                else:
-                    pnl = .25 * ret(p['tp1']) + .35 * ret(p['tp2']) + .40 * ret(px)
-                    outcome = 'WIN' if pnl > 0 else 'DRAW' if abs(pnl) < 1e-9 else 'LOSS'
-                tg(f'🛡️ {p["symbol"]} {side}: {action} | النتيجة {outcome} | صافي افتراضي {pnl:+.2f}%')
-                record_closed_trade(p['symbol'], side, outcome, pnl)
-                q('DELETE FROM positions WHERE signal_id=?', (p['signal_id'],))
-        except Exception:
-            log.exception('Monitor position')
-
-def run_scan(chat=None):
-    global scan_offset
-    if not scan_lock.acquire(False):
-        if chat:
-            tg('يوجد فحص آخر قيد التشغيل.', chat)
-        return
-    is_auto = chat is None
-    t0 = time.time()
-    try:
-        monitor()
-        btc = btc_context()
-        all_syms = markets()
-        vols = prefetch_tickers(all_syms)
-        btc_syms = [s for s in all_syms if base_symbol(s) == 'BTC']
-        rest = [s for s in all_syms if base_symbol(s) != 'BTC']
-        if SORT_BY_LIQUIDITY and vols:
-            rest.sort(key=lambda s: vols.get(base_symbol(s), 0.0), reverse=True)
-        elif rest:
-            off = scan_offset % len(rest)
-            rest = rest[off:] + rest[:off]
-            limit = MAX_MANUAL if chat else MAX_AUTO
-            step = max(1, min(len(rest), max(limit - len(btc_syms), 1)))
-            scan_offset = (scan_offset + step) % len(rest)
-        syms = (btc_syms + rest)[:MAX_MANUAL if chat else MAX_AUTO]
-        counts = {'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'EVALUATED': 0, 'LIQUID_OK': 0, 'DISCOVERY': {}, **{k: 0 for k in STAGE_NAMES}}
-        if is_auto:
-            log.info('AUTO_SCAN START syms=%d sorted=%s', len(syms), SORT_BY_LIQUIDITY)
-        else:
-            tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\nالحد الأدنى للتقييم: {BASE_MIN_SCORE}/100 | سقف الوقف: {MAX_STOP_PCT:.1f}% | حد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$', chat)
-        for s in syms:
-            if is_auto and counts['TOTAL'] >= MAX_AUTO_SIGNALS:
-                break
-            analyze(s, chat, chat is not None, counts, btc)
-            time.sleep(.04)
-        elapsed = time.time() - t0
-        if is_auto:
-            stats['auto_scans'] += 1
-            stats['last_auto_scan_ts'] = int(time.time())
-            log.info('AUTO_SCAN DONE elapsed=%.1fs liquid_ok=%d evaluated=%d signals=%d discovery=%d',
-                     elapsed, counts['LIQUID_OK'], counts['EVALUATED'], counts['TOTAL'], len(counts['DISCOVERY']))
-        else:
-            stages = ' | '.join(f'{k}:{counts[k]}' for k in STAGE_NAMES)
-            tg(f'انتهى الفحص. المفحوص فعلياً: {counts["EVALUATED"]} | الإشارات: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})\nمراحل التأكيد: {stages}', chat)
-            tg(format_discovery(list(counts['DISCOVERY'].values())), chat)
-    finally:
-        scan_lock.release()
-
-def scheduler():
-    log.info('SCHEDULER STARTED interval=%ds chat_configured=%s', SCAN_INTERVAL, bool(TELEGRAM_CHAT_ID))
-    time.sleep(15)
-    deliver_pending_reports()
-    while True:
-        try:
-            deliver_pending_reports()
-            if TELEGRAM_CHAT_ID:
-                run_scan()
-            else:
-                log.warning('SCHEDULER SKIPPED: TELEGRAM_CHAT_ID is empty')
-        except Exception:
-            log.exception('Scheduler')
-        time.sleep(max(60, SCAN_INTERVAL))
-
-HELP = f'{STRATEGY_TITLE}\nأرسل رمز العملة للفحص.\n/scan فحص السوق\n/leaders العملات قبل/بداية الاختراق\n/positions الصفقات المتابعة\n/stats سجل النتائج\n/health حالة البوت'
-
-def handle(data):
-    m = data.get('message') or data.get('edited_message') or {}
-    chat = m.get('chat', {}).get('id')
-    txt = (m.get('text') or '').strip()
-    if not chat or not txt or (ALLOWED_CHAT_IDS and str(chat) not in ALLOWED_CHAT_IDS):
-        return
-    cmd = txt.split()[0].split('@')[0].lower()
-    if cmd in ('/start', '/help'):
-        tg(HELP, chat)
-    elif cmd == '/health':
-        tg('🟢 BOT ONLINE — ' + STRATEGY_TITLE, chat)
-    elif cmd == '/leaders':
-        tg(format_discovery(list(discovery_cache.values())), chat)
-    elif cmd in ('/scan', '/gainers'):
-        threading.Thread(target=run_scan, args=(chat,), daemon=True).start()
-    elif cmd == '/positions':
-        ps = q('SELECT * FROM positions')
-        tg('\n'.join([f'{p["symbol"]} {p["direction"]} entry {p["entry"]} SL {p["sl"]} TP {p["tp1"]}/{p["tp2"]}/{p["tp3"]} [{p["stage"]}]' for p in ps]) or 'لا توجد صفقات متابعة.', chat)
-    elif cmd == '/stats':
-        hs = q('SELECT outcome,pnl FROM history ORDER BY id DESC LIMIT 100')
-        wins = sum(x['outcome'] == 'WIN' for x in hs)
-        losses = sum(x['outcome'] == 'LOSS' for x in hs)
-        draws = sum(x['outcome'] == 'DRAW' for x in hs)
-        tg(f'آخر {len(hs)} صفقة | رابحة {wins} | خاسرة {losses} | تعادل {draws} | صافي {sum(x["pnl"] for x in hs):+.2f}%', chat)
-    elif cmd == '/clearpos':
-        q('DELETE FROM positions')
-        tg('تم مسح الصفقات المتابعة.', chat)
-    else:
-        analyze(txt.split()[0], chat, True)
-
-@app.route('/')
-def index():
-    return jsonify({
-        'status': 'running',
-        'strategy': STRATEGY_NAME,
-        'min_score': AUTO_MIN_SCORE,
-        'max_stop_pct': MAX_STOP_PCT,
-        'max_auto_signals': MAX_AUTO_SIGNALS,
-        'allow_counter_trend': ALLOW_COUNTER_TREND,
-        'range_filters': {
-            'extreme_low': RANGE_EXTREME_LOW,
-            'extreme_high': RANGE_EXTREME_HIGH,
-            'rsi_short_min': RSI_SHORT_MIN,
-            'rsi_long_max': RSI_LONG_MAX,
-            'require_deviation': REQUIRE_DEVIATION
-        },
-        'liquidity_usd': {
-            'exclude_below': MIN_LIQUIDITY_USD,
-            'discovery_from': DISCOVERY_MIN_LIQUIDITY_USD,
-            'orderbook_from': ENTRY_MIN_LIQUIDITY_USD,
-            'preferred_from': PREFERRED_LIQUIDITY_USD
-        },
-        'stats': stats
-    })
-
-@app.route('/health')
-def health():
-    return 'OK', 200
-
-@app.route('/tg-webhook', methods=['POST'])
-def webhook():
-    data = request.get_json(silent=True) or {}
-    uid = data.get('update_id')
-    if uid is not None:
-        if uid in seen:
-            return 'OK', 200
-        seen.append(uid)
-    threading.Thread(target=handle, args=(data,), daemon=True).start()
-    return 'OK', 200
-
-def bootstrap():
-    global bootstrapped
-    with bootstrap_lock:
-        if bootstrapped:
-            return
-        bootstrapped = True
-    init_db()
-    if not ENABLE_BACKGROUND_WORKERS:
-        return
-    if TELEGRAM_BOT_TOKEN and WEBHOOK_URL:
-        threading.Thread(target=lambda: sess.post(f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook', json={'url': WEBHOOK_URL + '/tg-webhook', 'drop_pending_updates': False}, timeout=15), daemon=True).start()
-    if os.getenv('DISABLE_SCHEDULER', '0') != '1':
-        threading.Thread(target=scheduler, daemon=True).start()
-
-bootstrap()
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=int(os.getenv('PORT', '5000')), threaded=True)
+    def evaluate_open_position(self, direction, entry_price, stop_loss, take_profits, current_price, candles_15m=None):
+        e, s, p = float(entry_price), float(stop_loss), float(current_price)
+        t = list(take_profits or [])
+        long = direction == 'LONG'
+        if not e or not p:
+            return {'action': 'HOLD', 'new_stop_loss': s, 'r_result': 0, 'message': ''}
+        if (p <= s if long else p >= s):
+            return {'action': 'STOP_HIT', 'new_stop_loss': s, 'r_result': -1, 'message': 'وقف الخسارة'}
+        for i in range(min(3, len(t)) - 1, -1, -1):
+            hit = p >= float(t[i]) if long else p <= float(t[i])
+            if hit:
+                return {'action': f'TP{i+1}_REACHED', 'new_stop_loss': e if i == 0 else float(t[i - 1]), 'r_result': round(abs(p - e) / max(abs(e - s), 1e-12), 2), 'message': f'TP{i+1} تحقق'}
+        return {'action': 'HOLD', 'new_stop_loss': s, 'r_result': 0, 'message': ''}
