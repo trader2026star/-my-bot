@@ -9,8 +9,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger('MY_EXPERT_MTF')
 app = Flask(__name__)
 
-STRATEGY_NAME = 'SMC_FIB_PRICE_ACTION'
-STRATEGY_TITLE = 'MY EXPERT SMC + FIB + PRICE ACTION (4H/1H/15M)'
+STRATEGY_NAME = 'EMA_RIBBON_RSI1_EMA5'
+STRATEGY_TITLE = 'MY EXPERT EMA (8/13/21/26/200) + RSI(1)/EMA5 (1H)'
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '').strip()
@@ -387,14 +387,14 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
         b = base_symbol(sym)
         t = ticker(b)
         vol = t['volume'] or 0.0
-        h4 = candles(b, '4h', 180)
+        h4 = candles(b, '4h', 240)
         candidate = discover_setup(b, vol, h4) if h4 else None
         if candidate:
             discovery_cache[b] = candidate
             if counts is not None:
                 counts.setdefault('DISCOVERY', {})[b] = candidate
         d1 = candles(b, '1d', 120)
-        h1 = candles(b, '1h', 180)
+        h1 = candles(b, '1h', 260)
         m15 = candles(b, '15m', 120)
         if not all((d1, h4, h1, m15)):
             if manual:
@@ -460,7 +460,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
             f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
             f'🥇 TP1: <code>{fmt(tp[0])}</code>\n🥈 TP2: <code>{fmt(tp[1])}</code>\n🏆 TP3: <code>{fmt(tp[2])}</code>\n'
             f'⚖️ TP2 R:R: <code>{sig.get("rr_ratio","1 : 1.75")}</code>\n'
-            f'🧩 نموذج الدخول: <code>{details.get("entry_model", sig.get("setup_type", "SMC_FIB_PRICE_ACTION"))}</code>\n'
+            f'🧩 نموذج الدخول: <code>{details.get("entry_model", sig.get("setup_type", STRATEGY_NAME))}</code>\n'
             f'🧠 {sig.get("reason","")}'
         )
         if tg(msg, chat):
