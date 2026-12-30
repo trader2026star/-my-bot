@@ -66,19 +66,28 @@ COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
 MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '100'))
 MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
 
-DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '5000000'))
+DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '500000'))
 DISCOVERY_RVOL = float(os.getenv('DISCOVERY_MIN_RVOL', '1.20'))
 BREAKOUT_RVOL = float(os.getenv('BREAKOUT_MIN_RVOL', '1.50'))
 DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
 ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.03'))
 SORT_BY_LIQUIDITY = os.getenv('SORT_BY_LIQUIDITY', '1').strip().lower() in ('1', 'true', 'yes')
-EXCLUDED_PREFIXES = ('NCSK', 'NCCOX')
+EXCLUDED_PREFIXES = ('NCSK', 'NCCOX', 'MARAON')
 
 discovery_cache = {}
 MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '5'))
 stats = {'scanned_pairs': 0, 'signals_sent': 0, 'errors': 0, 'auto_scans': 0, 'last_auto_scan_ts': 0}
 STAGE_NAMES = ('d1', 'h4', 'impulse', 'zone', 'structure', 'trigger15m', 'adx', 'momentum')
-PRIORITY = [
+
+ALPHA_PRIORITY = [
+    'STRN', 'APR', 'XNY', 'QUQ', 'TRUST', 'CLO', 'SKYAI', 'FIGHT', 'ARTX', 'ARIA',
+    'MAGMA', 'VVV', 'ZEST', 'DGAI', 'COLLECT', 'ACU', 'AGT', 'BTW', 'BASED', 'RIVER',
+    'PLAY', 'POWER', 'PONS', 'KGEN', 'DNA', 'ICNT', 'ON', 'IDOL', 'GWEI', 'XDP',
+    'EVAA', 'B', 'UB', 'TRADOOR', 'COAI', 'AIOT', 'SHARE', 'FHE', 'B2',
+    'DOS', 'ARX', 'PIEVERSE', 'DRV', 'LIGHT', 'ELSA', 'LAB', 'PRL', 'BLESS', 'BIRB',
+    'ROAM', 'AKE', 'BEAT', 'BAS', 'HANA', 'BEE', 'CASHCAT', 'FOLKS', 'CYS'
+]
+PRIORITY = ALPHA_PRIORITY + [
     'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'SUI', 'LINK', 'AAVE', 'ADA', 'LTC', 'NEAR',
     'RENDER', 'TAO', 'DOGE', 'PEPE', 'WLD', 'ONDO', 'PENDLE', 'INJ', 'TIA', 'AVAX',
     'TRX', 'TON', 'ARB', 'OP', 'SEI', 'KAS'
@@ -557,10 +566,17 @@ def run_scan(chat=None):
         vols = prefetch_tickers(all_syms)
         btc_syms = [s for s in all_syms if base_symbol(s) == 'BTC']
         rest = [s for s in all_syms if base_symbol(s) != 'BTC']
+        alpha_rank = {sym: i for i, sym in enumerate(ALPHA_PRIORITY)}
         if SORT_BY_LIQUIDITY and vols:
-            rest.sort(key=lambda s: vols.get(base_symbol(s), 0.0), reverse=True)
+            rest.sort(
+                key=lambda s: (
+                    0 if base_symbol(s) in alpha_rank else 1,
+                    alpha_rank.get(base_symbol(s), 9999),
+                    -vols.get(base_symbol(s), 0.0)
+                )
+            )
         else:
-            rest.sort(key=lambda s: 0 if base_symbol(s) in PRIORITY else 1)
+            rest.sort(key=lambda s: (0 if base_symbol(s) in alpha_rank else 1, alpha_rank.get(base_symbol(s), 9999)))
             if rest:
                 off = scan_offset % len(rest)
                 rest = rest[off:] + rest[:off]
@@ -572,7 +588,7 @@ def run_scan(chat=None):
         if chat:
             tg(
                 f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\n'
-                f'حد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$ | دفتر الأوامر من: {ENTRY_MIN_LIQUIDITY_USD/1_000_000:.1f}M$ | المفضل: {PREFERRED_LIQUIDITY_USD/1_000_000:.1f}M$',
+                f'حد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$ | مراقبة من: {DISCOVERY_MIN_LIQUIDITY_USD/1e6:.2f}M$ | المفضل: {PREFERRED_LIQUIDITY_USD/1_000_000:.1f}M$',
                 chat
             )
         for s in syms:
