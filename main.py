@@ -66,7 +66,7 @@ COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
 MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '100'))
 MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
 
-DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '500000'))
+DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '5000000'))
 DISCOVERY_RVOL = float(os.getenv('DISCOVERY_MIN_RVOL', '1.20'))
 BREAKOUT_RVOL = float(os.getenv('BREAKOUT_MIN_RVOL', '1.50'))
 DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
@@ -80,9 +80,9 @@ stats = {'scanned_pairs': 0, 'signals_sent': 0, 'errors': 0, 'auto_scans': 0, 'l
 STAGE_NAMES = ('d1', 'h4', 'impulse', 'zone', 'structure', 'trigger15m', 'adx', 'momentum')
 
 ALPHA_PRIORITY = [
-    'STRN', 'APR', 'XNY', 'QUQ', 'TRUST', 'CLO', 'SKYAI', 'FIGHT', 'ARTX', 'ARIA',
     'MAGMA', 'VVV', 'ZEST', 'DGAI', 'COLLECT', 'ACU', 'AGT', 'BTW', 'BASED', 'RIVER',
-    'PLAY', 'POWER', 'PONS', 'KGEN', 'DNA', 'ICNT', 'ON', 'IDOL', 'GWEI', 'XDP',
+    'PLAY', 'POWER', 'STRN', 'APR', 'XNY', 'QUQ', 'TRUST', 'CLO', 'SKYAI', 'FIGHT',
+    'ARTX', 'ARIA', 'PONS', 'KGEN', 'DNA', 'ICNT', 'ON', 'IDOL', 'GWEI', 'XDP',
     'EVAA', 'B', 'UB', 'TRADOOR', 'COAI', 'AIOT', 'SHARE', 'FHE', 'B2',
     'DOS', 'ARX', 'PIEVERSE', 'DRV', 'LIGHT', 'ELSA', 'LAB', 'PRL', 'BLESS', 'BIRB',
     'ROAM', 'AKE', 'BEAT', 'BAS', 'HANA', 'BEE', 'CASHCAT', 'FOLKS', 'CYS'
@@ -570,7 +570,7 @@ def run_scan(chat=None):
         if SORT_BY_LIQUIDITY and vols:
             rest.sort(
                 key=lambda s: (
-                    0 if base_symbol(s) in alpha_rank else 1,
+                    0 if (base_symbol(s) in alpha_rank and vols.get(base_symbol(s), 0.0) >= MIN_LIQUIDITY_USD) else 1,
                     alpha_rank.get(base_symbol(s), 9999),
                     -vols.get(base_symbol(s), 0.0)
                 )
