@@ -1,9 +1,9 @@
-"""MY EXPERT Daily Breakout + EMA/MACD/SAR Momentum signal engine. Signal-only."""
+"""SMC + Price Action + Fibonacci (4H -> 1H -> 15m) signal engine. Signal-only."""
 import logging, math, uuid
 import numpy as np
 import pandas as pd
 
-log = logging.getLogger('MtfProEngine')
+log = logging.getLogger('SmcFibEngine')
 
 
 class StrategyEngine:
@@ -67,38 +67,6 @@ class StrategyEngine:
     def calculate_ema(self, s, p):
         return pd.to_numeric(s, errors='coerce').ewm(span=max(1, int(p)), adjust=False).mean()
 
-    def _calculate_macd(self, s, fast=12, slow=26, signal=9):
-        c = pd.to_numeric(s, errors='coerce')
-        m = c.ewm(span=fast, adjust=False).mean() - c.ewm(span=slow, adjust=False).mean()
-        sig = m.ewm(span=signal, adjust=False).mean()
-        return float(m.iloc[-1]), float(sig.iloc[-1]), float((m - sig).iloc[-1])
-
-    def _calculate_sar_bias(self, df, step=0.02, max_step=0.2):
-        if df is None or len(df) < 10:
-            return 'NEUTRAL'
-        h = df.high.to_numpy(dtype=float)
-        l = df.low.to_numpy(dtype=float)
-        c = df.close.to_numpy(dtype=float)
-        bull = c[-1] >= c[0]
-        af = step
-        ep = h[0] if bull else l[0]
-        sar = l[0] if bull else h[0]
-        for i in range(1, len(c)):
-            sar += af * (ep - sar)
-            if bull:
-                sar = min(sar, l[i - 1], l[max(0, i - 2)])
-                if l[i] < sar:
-                    bull, sar, ep, af = False, ep, l[i], step
-                elif h[i] > ep:
-                    ep, af = h[i], min(af + step, max_step)
-            else:
-                sar = max(sar, h[i - 1], h[max(0, i - 2)])
-                if h[i] > sar:
-                    bull, sar, ep, af = True, ep, h[i], step
-                elif l[i] < ep:
-                    ep, af = l[i], min(af + step, max_step)
-        return 'BULLISH' if bull else 'BEARISH'
-
     def _calculate_atr(self, df, period=14):
         if df is None or len(df) < 2:
             return pd.Series(dtype=float)
@@ -119,18 +87,18 @@ class StrategyEngine:
         z = float(dx.ewm(alpha=1 / period, adjust=False).mean().iloc[-1])
         return round(z, 2) if math.isfinite(z) else 0.0
 
-    def _tf_bias(self, df):
+    def _htf_bias_4h(self, df):
         if df is None or len(df) < 25:
             return 'NEUTRAL'
         c = df.close
-        e7 = self.calculate_ema(c, 7).iloc[-1]
-        e25 = self.calculate_ema(c, 25).iloc[-1]
-        e99 = self.calculate_ema(c, min(99, len(c))).iloc[-1]
-        return 'BULLISH' if c.iloc[-1] > e7 > e25 > e99 else 'BEARISH' if c.iloc[-1] < e7 < e25 < e99 else 'NEUTRAL'
-
-    def _htf_bias_4h(self, df):
-        b = self._tf_bias(df)
-        return 'LONG' if b == 'BULLISH' else 'SHORT' if b == 'BEARISH' else 'NEUTRAL'
+        e20 = float(self.calculate_ema(c, 20).iloc[-1])
+        e50 = float(self.calculate_ema(c, min(50, len(c))).iloc[-1])
+        px = float(c.iloc[-1])
+        if px > e20 > e50:
+            return 'LONG'
+        if px < e20 < e50:
+            return 'SHORT'
+        return 'NEUTRAL'
 
     def _rvol(self, df, lookback=20):
         if df is None or len(df) < lookback + 2:
@@ -138,96 +106,144 @@ class StrategyEngine:
         avg = float(df.volume.iloc[-(lookback + 1):-1].mean())
         return float(df.volume.iloc[-1]) / max(avg, 1e-12)
 
+    def _detect_smc_1h(self, h1):
+        prev_hi = float(h1.high.iloc[-21:-1].max())
+        prev_lo = float(h1.low.iloc[-21:-1].min())
+        last = h1.iloc[-1]
+        c = float(last.close)
+        h = float(last.high)
+        l = float(last.low)
+        bos_bull = c > prev_hi
+        bos_bear = c < prev_lo
+        sweep_low = l < prev_lo and c > prev_lo
+        sweep_high = h > prev_hi and c < prev_hi
+        fvg_bull = False
+        fvg_bear = False
+        if len(h1) >= 3:
+            c1, c3 = h1.iloc[-3], h1.iloc[-1]
+            fvg_bull = float(c3.low) > float(c1.high)
+            fvg_bear = float(c3.high) < float(c1.low)
+        ob_bull = (float(h1.iloc[-2].close) < float(h1.iloc[-2].open)) and bos_bull
+        ob_bear = (float(h1.iloc[-2].close) > float(h1.iloc[-2].open)) and bos_bear
+        return {
+            'bos_bull': bos_bull, 'bos_bear': bos_bear,
+            'sweep_low': sweep_low, 'sweep_high': sweep_high,
+            'fvg_bull': fvg_bull, 'fvg_bear': fvg_bear,
+            'ob_bull': ob_bull, 'ob_bear': ob_bear,
+        }
+
+    def _fib_zone_check(self, df, direction):
+        swing_hi = float(df.high.iloc[-50:].max())
+        swing_lo = float(df.low.iloc[-50:].min())
+        rng = max(swing_hi - swing_lo, 1e-12)
+        px = float(df.close.iloc[-1])
+        if direction == 'LONG':
+            # Retracement from swing_hi down toward swing_lo: 0.618 - 0.886 discount zone
+            retr = (swing_hi - px) / rng
+            in_zone = 0.50 <= retr <= 0.92
+            ote_low = swing_hi - rng * 0.886
+            ote_high = swing_hi - rng * 0.618
+        else:
+            # Retracement from swing_lo up toward swing_hi: 0.618 - 0.886 premium zone
+            retr = (px - swing_lo) / rng
+            in_zone = 0.50 <= retr <= 0.92
+            ote_low = swing_lo + rng * 0.618
+            ote_high = swing_lo + rng * 0.886
+        return in_zone, retr, min(ote_low, ote_high), max(ote_low, ote_high)
+
+    def _candle_pattern_15m(self, m15):
+        row = m15.iloc[-1]
+        o, h, l, c = float(row.open), float(row.high), float(row.low), float(row.close)
+        rng = max(h - l, 1e-12)
+        body = abs(c - o)
+        upper_wick = h - max(o, c)
+        lower_wick = min(o, c) - l
+        if body <= rng * 0.12 and rng > 0:
+            return 'DOJI'
+        if lower_wick >= body * 2.0 and upper_wick <= rng * 0.2:
+            return 'HAMMER_BULL'
+        if upper_wick >= body * 2.0 and lower_wick <= rng * 0.2:
+            return 'SHOOTING_STAR_BEAR'
+        if body >= rng * 0.78:
+            return 'MARUBOZU_BULL' if c > o else 'MARUBOZU_BEAR'
+        return 'NONE'
+
     def _evaluate_direction(self, direction, price, atr, adx, d1, h4, h1, m15, btc_bullish, volume_24h_usd, required_score=None):
         long = direction == 'LONG'
-        same = 'BULLISH' if long else 'BEARISH'
-        opposite = 'BEARISH' if long else 'BULLISH'
+        h4_bias = self._htf_bias_4h(h4)
+        smc = self._detect_smc_1h(h1)
+        fib_ok, retr, fib_low, fib_high = self._fib_zone_check(h4, direction)
+        candle_pat = self._candle_pattern_15m(m15)
+        rvol = max(self._rvol(h1, 20), self._rvol(m15, 20))
 
-        cd = float(d1.close.iloc[-1])
-        e7 = float(self.calculate_ema(d1.close, 7).iloc[-1])
-        e25 = float(self.calculate_ema(d1.close, 25).iloc[-1])
-        macd, sig, hist = self._calculate_macd(d1.close)
-        sar = self._calculate_sar_bias(d1.tail(40))
-        rvol = max(self._rvol(d1, min(20, max(5, len(d1) - 2))), self._rvol(h1, 20))
-
-        d_bias = self._tf_bias(d1)
-        h4_bias = self._tf_bias(h4)
-        h1_bias = self._tf_bias(h1)
-
+        px = float(m15.close.iloc[-1])
+        atr_15m_s = self._calculate_atr(m15)
+        atr_15m = float(atr_15m_s.iloc[-1]) if len(atr_15m_s) else float(atr or 0.0)
         stop_cap_pct = min(self.max_stop_pct, 18.0)
-        max_sl = cd * (stop_cap_pct / 100.0)
-        atr_h4_s = self._calculate_atr(h4)
-        atr_h4 = float(atr_h4_s.iloc[-1]) if len(atr_h4_s) else float(atr or 0.0)
-        buf = min(max(atr_h4 * 1.2, cd * 0.015), max_sl * 0.75)
+        max_sl_dist = px * (stop_cap_pct / 100.0)
 
         if long:
-            prev_hi = float(d1.high.iloc[-21:-1].max()) if len(d1) >= 22 else float(d1.high.iloc[:-1].max())
-            brk = cd > prev_hi * 0.99
-            ema_ok = cd >= e7 >= e25
-            macd_ok = macd > sig and hist >= 0
-            sar_ok = sar == 'BULLISH'
-            ext_pct = ((cd - e7) / max(e7, 1e-12)) * 100
-            over = ext_pct > self.max_pump_extension_pct
-            low_b = cd * 0.985
-            high_b = cd * 1.015
-            entry = cd
-            sl = max(entry - buf, entry - max_sl)
+            htf_ok = h4_bias == 'LONG'
+            smc_bos = smc['bos_bull']
+            smc_zone = smc['fvg_bull'] or smc['ob_bull']
+            sweep_ok = smc['sweep_low']
+            candle_ok = candle_pat in ('HAMMER_BULL', 'MARUBOZU_BULL', 'DOJI')
+            entry = px
+            low_b = min(px * 0.99, fib_low) if fib_ok else px * 0.985
+            high_b = max(px * 1.005, min(px * 1.015, fib_high)) if fib_ok else px * 1.015
+            swing_sl = float(m15.low.iloc[-12:].min()) - atr_15m * 0.5
+            sl = max(swing_sl, entry - max_sl_dist)
             if sl >= entry:
-                sl = entry - max(max_sl * 0.5, entry * 0.01)
+                sl = entry - max(max_sl_dist * 0.4, entry * 0.01)
             risk = max(entry - sl, entry * 0.01)
             tps = [entry + risk * 1.0, entry + risk * 1.75, entry + risk * 2.5]
         else:
-            prev_lo = float(d1.low.iloc[-21:-1].min()) if len(d1) >= 22 else float(d1.low.iloc[:-1].min())
-            brk = cd < prev_lo * 1.01
-            ema_ok = cd <= e7 <= e25
-            macd_ok = macd < sig and hist <= 0
-            sar_ok = sar == 'BEARISH'
-            ext_pct = ((e7 - cd) / max(e7, 1e-12)) * 100
-            over = ext_pct > self.max_pump_extension_pct
-            low_b = cd * 0.985
-            high_b = cd * 1.015
-            entry = cd
-            sl = min(entry + buf, entry + max_sl)
+            htf_ok = h4_bias == 'SHORT'
+            smc_bos = smc['bos_bear']
+            smc_zone = smc['fvg_bear'] or smc['ob_bear']
+            sweep_ok = smc['sweep_high']
+            candle_ok = candle_pat in ('SHOOTING_STAR_BEAR', 'MARUBOZU_BEAR', 'DOJI')
+            entry = px
+            low_b = max(px * 0.985, fib_low) if fib_ok else px * 0.985
+            high_b = max(px * 1.01, fib_high) if fib_ok else px * 1.015
+            swing_sl = float(m15.high.iloc[-12:].max()) + atr_15m * 0.5
+            sl = min(swing_sl, entry + max_sl_dist)
             if sl <= entry:
-                sl = entry + max(max_sl * 0.5, entry * 0.01)
+                sl = entry + max(max_sl_dist * 0.4, entry * 0.01)
             risk = max(sl - entry, entry * 0.01)
             tps = [entry - risk * 1.0, entry - risk * 1.75, entry - risk * 2.5]
 
         score = 0
         reasons = []
         rejects = []
+
         for ok, pts, lbl in (
-            (brk, 25, 'اختراق 1D'),
-            (ema_ok, 20, 'EMA 7/25'),
-            (macd_ok, 20, 'MACD'),
-            (sar_ok, 15, f'SAR {sar}'),
-            (rvol >= self.min_rvol, 10, f'RVOL {rvol:.2f}x'),
-            (h4_bias == same or h1_bias == same, 10, 'تأكيد فرعي'),
+            (htf_ok, 25, f'4H {h4_bias}'),
+            (smc_bos, 20, 'BOS 1H'),
+            (smc_zone, 15, 'OB/FVG 1H'),
+            (fib_ok, 15, f'Fib {retr*100:.1f}%'),
+            (sweep_ok, 10, 'Liquidity Sweep'),
+            (candle_ok, 10, f'Candle {candle_pat}'),
+            (rvol >= self.min_rvol, 5, f'RVOL {rvol:.2f}x'),
         ):
             if ok:
                 score += pts
                 reasons.append(lbl)
-        if over:
-            score -= 15
-            reasons.append(f'تمدد {ext_pct:.1f}%')
+
         if btc_bullish is not None and ((long and not btc_bullish) or (not long and btc_bullish)):
             score -= 5
-        if d_bias == opposite and not self.allow_counter_trend:
-            score -= 18
+        if not self.allow_counter_trend and not htf_ok and h4_bias != 'NEUTRAL':
+            score -= 15
 
-        cap_score = 100 if (brk and ema_ok and macd_ok and sar_ok) else 92
-        score = max(0, min(cap_score, int(score)))
-
+        score = max(0, min(100, int(score)))
         risk_pct = risk / max(entry, 1e-12) * 100
         rr = abs(tps[1] - entry) / max(risk, 1e-12)
         threshold = self.min_score if required_score is None else max(55, min(100, int(required_score)))
 
         if volume_24h_usd is not None and volume_24h_usd < self.min_volume_24h_usd:
             rejects.append('السيولة أقل من الحد')
-        if over:
-            rejects.append(f'تمدد {ext_pct:.1f}%')
-        if not self.allow_counter_trend and d_bias == opposite and h4_bias == opposite:
-            rejects.append('عكس الاتجاه')
+        if not self.allow_counter_trend and not htf_ok and h4_bias != 'NEUTRAL':
+            rejects.append('عكس اتجاه 4H')
         if risk_pct > self.max_stop_pct:
             rejects.append('وقف الخسارة يتجاوز الحد المسموح')
         if risk_pct < 0.30:
@@ -238,19 +254,19 @@ class StrategyEngine:
             rejects.append(f'التقييم أقل من {threshold}')
 
         return {
-            'direction': direction, 'score': score, 'entry_low': low_b, 'entry_high': high_b,
+            'direction': direction, 'score': score, 'entry_low': min(low_b, high_b), 'entry_high': max(low_b, high_b),
             'entry_price': entry, 'stop_loss': sl, 'take_profits': tps, 'risk_pct': risk_pct,
             'rr_ratio': f'1 : {rr:.2f}', 'rr_ratio_num': rr, 'reasons': reasons, 'rejects': rejects,
-            'bias': f'1D {d_bias} / 4H {h4_bias}', 'setup_type': 'DAILY_BREAKOUT_MOMENTUM',
+            'bias': f'4H {h4_bias} | SMC+FIB', 'setup_type': 'SMC_FIB_PRICE_ACTION',
             'adx': adx,
             'diagnostics': {
-                'd1': brk, 'h4': h4_bias == same, 'impulse': ema_ok, 'zone': not over,
-                'structure': sar_ok, 'trigger15m': macd_ok, 'adx': adx >= self.min_adx,
-                'momentum': macd_ok and sar_ok, 'structure_source': 'DAILY_EMA_MACD_SAR'
+                'd1': htf_ok, 'h4': htf_ok, 'impulse': smc_bos, 'zone': fib_ok or smc_zone,
+                'structure': smc_zone, 'trigger15m': candle_ok, 'adx': adx >= self.min_adx,
+                'momentum': sweep_ok or smc_bos, 'structure_source': 'SMC_FIB_15M_CANDLES'
             }
         }
 
-    def calculate_risk_management(self, entry_price, stop_loss, risk_pct=None, regime='1D', halve_size=False):
+    def calculate_risk_management(self, entry_price, stop_loss, risk_pct=None, regime='4H', halve_size=False):
         entry = max(float(entry_price or 0), 1e-12)
         sl = float(stop_loss or entry * 0.98)
         dist = abs(entry - sl)
@@ -290,12 +306,12 @@ class StrategyEngine:
                                 funding_rate=None, volume_24h_usd=None, order_book=None, required_score=None):
         raw = [self.prepare_dataframe(x) for x in (ohlcv_daily, ohlcv_4h, ohlcv_1h, ohlcv_15m)]
         d, h4, h1, m15 = [self._closed_df(x) for x in raw]
-        price = float(d.close.iloc[-1]) if len(d) else (float(m15.close.iloc[-1]) if len(m15) else 0)
+        price = float(m15.close.iloc[-1]) if len(m15) else (float(d.close.iloc[-1]) if len(d) else 0)
         if min(map(len, (d, h4, h1, m15))) < 20:
             return 'WAIT', price, {'direction': 'WAIT', 'score': 0, 'reason': 'بيانات شموع مغلقة غير كافية', 'details': {}}
-        atr_s = self._calculate_atr(d)
+        atr_s = self._calculate_atr(h4)
         atr = float(atr_s.iloc[-1]) if len(atr_s) else 0.0
-        adx = self._calculate_adx(d)
+        adx = self._calculate_adx(h4)
         threshold = self.min_score if required_score is None else max(55, min(100, int(required_score)))
         candidates = [
             self._evaluate_direction(side, price, atr, adx, d, h4, h1, m15, btc_bullish, volume_24h_usd, threshold)
