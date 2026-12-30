@@ -25,8 +25,9 @@ ENABLE_BACKGROUND_WORKERS = os.getenv('ENABLE_BACKGROUND_WORKERS', '1').strip() 
 bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
 sess = requests.Session()
 
+# متغيرات البيئة الأساسية (قابلة للتعديل من Render Environment Variables)
 BASE_MIN_SCORE = max(60, int(os.getenv('MIN_SIGNAL_SCORE', '70')))
-AUTO_MIN_SCORE = max(60, int(os.getenv('AUTO_MIN_SCORE', '70')))
+AUTO_MIN_SCORE = max(60, int(os.getenv('AUTO_MIN_SCORE', '65')))
 MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '25.0'))
 ALLOW_COUNTER_TREND = os.getenv('ALLOW_COUNTER_TREND', '0').strip() in ('1', 'true', 'yes')
 MAX_AUTO_SIGNALS = max(4, int(os.getenv('MAX_AUTO_SIGNALS', '8')))
@@ -40,6 +41,18 @@ REQUIRE_DEVIATION = os.getenv('REQUIRE_DEVIATION', '1').strip() in ('1', 'true',
 MIN_LIQUIDITY_USD = float(os.getenv('MIN_LIQUIDITY_USD', '5000000'))
 ENTRY_MIN_LIQUIDITY_USD = float(os.getenv('ENTRY_MIN_LIQUIDITY_USD', '5000000'))
 PREFERRED_LIQUIDITY_USD = float(os.getenv('PREFERRED_LIQUIDITY_USD', '10000000'))
+
+SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '300'))
+COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '3600'))
+MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '120'))
+MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
+
+DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '5000000'))
+DISCOVERY_RVOL = float(os.getenv('DISCOVERY_MIN_RVOL', '1.05'))
+BREAKOUT_RVOL = float(os.getenv('BREAKOUT_MIN_RVOL', '1.15'))
+DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
+ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.03'))
+SORT_BY_LIQUIDITY = os.getenv('SORT_BY_LIQUIDITY', '1').strip() in ('1', 'true', 'yes')
 
 EXCLUDED_PREFIXES = ('NCSK', 'NCCOX')
 
@@ -69,17 +82,6 @@ seen = deque(maxlen=500)
 cache = {}
 ticker_cache = {}
 scan_offset = 0
-
-SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '900'))
-COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '3600'))
-MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '120'))
-MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
-
-DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '5000000'))
-DISCOVERY_RVOL = float(os.getenv('DISCOVERY_MIN_RVOL', '1.20'))
-BREAKOUT_RVOL = float(os.getenv('BREAKOUT_MIN_RVOL', '1.25'))
-DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
-ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.03'))
 
 discovery_cache = {}
 MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '10'))
@@ -186,7 +188,7 @@ def ex(fn, *a, **kw):
 def ticker(sym, force=False):
     b = base_symbol(sym)
     now = time.time()
-    if not force and b in ticker_cache and now - ticker_cache[b][0] < 25:
+    if not force and b in ticker_cache and now - ticker_cache[b][0] < 45:
         return ticker_cache[b][1]
     for s in (f'{b}/USDT:USDT', f'{b}/USDT'):
         try:
@@ -202,11 +204,34 @@ def ticker(sym, force=False):
             pass
     return {'price': 0, 'volume': None}
 
+def prefetch_tickers(syms):
+    if not SORT_BY_LIQUIDITY or not syms:
+        return {}
+    now = time.time()
+    vols = {}
+    try:
+        tickers = ex(bingx.fetch_tickers)
+        if isinstance(tickers, dict):
+            for s, t in tickers.items():
+                if is_excluded_symbol(s):
+                    continue
+                b = base_symbol(s)
+                p = float((t or {}).get('last') or (t or {}).get('close') or 0)
+                v = (t or {}).get('quoteVolume')
+                if v is None and (t or {}).get('baseVolume') is not None and p > 0:
+                    v = float((t or {}).get('baseVolume') or 0) * p
+                vol_val = max(0.0, float(v)) if v is not None else 0.0
+                ticker_cache[b] = (now, {'price': p, 'volume': vol_val if v is not None else None})
+                vols[b] = max(vols.get(b, 0.0), vol_val)
+    except Exception as e:
+        log.debug('fetch_tickers fallback: %s', e)
+    return vols
+
 def candles(sym, tf, limit=260):
     b = base_symbol(sym)
     key = (b, tf, limit)
     now = time.time()
-    if key in cache and now - cache[key][0] < 45:
+    if key in cache and now - cache[key][0] < 60:
         return cache[key][1]
     for s in (f'{b}/USDT:USDT', f'{b}/USDT'):
         try:
@@ -489,9 +514,12 @@ def run_scan(chat=None):
         monitor()
         btc = btc_context()
         all_syms = markets()
+        vols = prefetch_tickers(all_syms)
         btc_syms = [s for s in all_syms if base_symbol(s) == 'BTC']
         rest = [s for s in all_syms if base_symbol(s) != 'BTC']
-        if rest:
+        if SORT_BY_LIQUIDITY and vols:
+            rest.sort(key=lambda s: vols.get(base_symbol(s), 0.0), reverse=True)
+        elif rest:
             off = scan_offset % len(rest)
             rest = rest[off:] + rest[:off]
             limit = MAX_MANUAL if chat else MAX_AUTO
@@ -500,7 +528,7 @@ def run_scan(chat=None):
         syms = (btc_syms + rest)[:MAX_MANUAL if chat else MAX_AUTO]
         counts = {'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'EVALUATED': 0, 'LIQUID_OK': 0, 'DISCOVERY': {}, **{k: 0 for k in STAGE_NAMES}}
         if is_auto:
-            log.info('AUTO_SCAN START syms=%d offset=%d', len(syms), scan_offset)
+            log.info('AUTO_SCAN START syms=%d sorted=%s', len(syms), SORT_BY_LIQUIDITY)
         else:
             tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\nالحد الأدنى للتقييم: {BASE_MIN_SCORE}/100 | سقف الوقف: {MAX_STOP_PCT:.1f}% | حد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$', chat)
         for s in syms:
