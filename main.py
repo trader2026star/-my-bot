@@ -71,7 +71,7 @@ ticker_cache = {}
 scan_offset = 0
 
 SCAN_INTERVAL = int(os.getenv('SCAN_INTERVAL_SECONDS', '900'))
-COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '7200'))
+COOLDOWN = int(os.getenv('SIGNAL_COOLDOWN_SECONDS', '3600'))
 MAX_AUTO = int(os.getenv('MAX_AUTO_SCAN_SYMBOLS', '120'))
 MAX_MANUAL = int(os.getenv('MAX_MANUAL_SCAN_SYMBOLS', '140'))
 
@@ -79,11 +79,11 @@ DISCOVERY_MIN_LIQUIDITY_USD = float(os.getenv('DISCOVERY_MIN_LIQUIDITY_USD', '50
 DISCOVERY_RVOL = float(os.getenv('DISCOVERY_MIN_RVOL', '1.20'))
 BREAKOUT_RVOL = float(os.getenv('BREAKOUT_MIN_RVOL', '1.25'))
 DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
-ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.015'))
+ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.03'))
 
 discovery_cache = {}
 MAX_POS = int(os.getenv('MAX_TRACKED_POSITIONS', '10'))
-stats = {'scanned_pairs': 0, 'signals_sent': 0, 'errors': 0}
+stats = {'scanned_pairs': 0, 'signals_sent': 0, 'errors': 0, 'auto_scans': 0, 'last_auto_scan_ts': 0}
 STAGE_NAMES = ('d1', 'h4', 'impulse', 'zone', 'structure', 'trigger15m', 'adx', 'momentum')
 
 def base_symbol(s):
@@ -330,6 +330,9 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
                     tg(f'{b}: مستبعد، تداول 24 ساعة أقل من الحد الأدنى {MIN_LIQUIDITY_USD/1_000_000:.1f}M USD.', chat)
             return False
 
+        if counts is not None:
+            counts['LIQUID_OK'] = counts.get('LIQUID_OK', 0) + 1
+
         d1 = candles(b, '1d', 120)
         h1 = candles(b, '1h', 180)
         m15 = candles(b, '15m', 120)
@@ -480,6 +483,8 @@ def run_scan(chat=None):
         if chat:
             tg('يوجد فحص آخر قيد التشغيل.', chat)
         return
+    is_auto = chat is None
+    t0 = time.time()
     try:
         monitor()
         btc = btc_context()
@@ -493,15 +498,23 @@ def run_scan(chat=None):
             step = max(1, min(len(rest), max(limit - len(btc_syms), 1)))
             scan_offset = (scan_offset + step) % len(rest)
         syms = (btc_syms + rest)[:MAX_MANUAL if chat else MAX_AUTO]
-        counts = {'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'EVALUATED': 0, 'DISCOVERY': {}, **{k: 0 for k in STAGE_NAMES}}
-        if chat:
+        counts = {'TOTAL': 0, 'LONG': 0, 'SHORT': 0, 'EVALUATED': 0, 'LIQUID_OK': 0, 'DISCOVERY': {}, **{k: 0 for k in STAGE_NAMES}}
+        if is_auto:
+            log.info('AUTO_SCAN START syms=%d offset=%d', len(syms), scan_offset)
+        else:
             tg(f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\nالحد الأدنى للتقييم: {BASE_MIN_SCORE}/100 | سقف الوقف: {MAX_STOP_PCT:.1f}% | حد السيولة: {MIN_LIQUIDITY_USD/1_000_000:.1f}M$', chat)
         for s in syms:
-            if not chat and counts['TOTAL'] >= MAX_AUTO_SIGNALS:
+            if is_auto and counts['TOTAL'] >= MAX_AUTO_SIGNALS:
                 break
             analyze(s, chat, chat is not None, counts, btc)
             time.sleep(.04)
-        if chat:
+        elapsed = time.time() - t0
+        if is_auto:
+            stats['auto_scans'] += 1
+            stats['last_auto_scan_ts'] = int(time.time())
+            log.info('AUTO_SCAN DONE elapsed=%.1fs liquid_ok=%d evaluated=%d signals=%d discovery=%d',
+                     elapsed, counts['LIQUID_OK'], counts['EVALUATED'], counts['TOTAL'], len(counts['DISCOVERY']))
+        else:
             stages = ' | '.join(f'{k}:{counts[k]}' for k in STAGE_NAMES)
             tg(f'انتهى الفحص. المفحوص فعلياً: {counts["EVALUATED"]} | الإشارات: {counts["TOTAL"]} (LONG {counts["LONG"]}/SHORT {counts["SHORT"]})\nمراحل التأكيد: {stages}', chat)
             tg(format_discovery(list(counts['DISCOVERY'].values())), chat)
@@ -509,6 +522,7 @@ def run_scan(chat=None):
         scan_lock.release()
 
 def scheduler():
+    log.info('SCHEDULER STARTED interval=%ds chat_configured=%s', SCAN_INTERVAL, bool(TELEGRAM_CHAT_ID))
     time.sleep(15)
     deliver_pending_reports()
     while True:
@@ -516,6 +530,8 @@ def scheduler():
             deliver_pending_reports()
             if TELEGRAM_CHAT_ID:
                 run_scan()
+            else:
+                log.warning('SCHEDULER SKIPPED: TELEGRAM_CHAT_ID is empty')
         except Exception:
             log.exception('Scheduler')
         time.sleep(max(60, SCAN_INTERVAL))
