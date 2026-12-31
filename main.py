@@ -9,8 +9,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger('MY_EXPERT_MTF')
 app = Flask(__name__)
 
-STRATEGY_NAME = 'EMA_RIBBON_RSI1_EMA5_STRICT'
-STRATEGY_TITLE = 'MY EXPERT EMA (8/13/21/26/200) + RSI(1)/EMA5 STRICT (1H)'
+STRATEGY_NAME = 'EMA_RIBBON_RSI_ALIGNED'
+STRATEGY_TITLE = 'MY EXPERT EMA (8/13/21/26/200) + RSI ALIGNED (1H)'
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '').strip()
@@ -28,7 +28,7 @@ sess = requests.Session()
 # إعدادات التشديد الافتراضية داخل الكود (مع إمكانية تجاوزها من Render)
 BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '75'))
 AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '75'))
-MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '25.0'))
+MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '8.0'))
 ALLOW_COUNTER_TREND = os.getenv('ALLOW_COUNTER_TREND', '0').strip().lower() in ('1', 'true', 'yes')
 MAX_AUTO_SIGNALS = max(3, int(os.getenv('MAX_AUTO_SIGNALS', '4')))
 
@@ -72,7 +72,7 @@ DISCOVERY_MIN_LIQUIDITY_USD = 0.0
 DISCOVERY_RVOL = float(os.getenv('DISCOVERY_MIN_RVOL', '1.20'))
 BREAKOUT_RVOL = float(os.getenv('BREAKOUT_MIN_RVOL', '1.50'))
 DISCOVERY_NEAR_HIGH_PCT = float(os.getenv('DISCOVERY_NEAR_HIGH_PCT', '4.0'))
-ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.03'))
+ENTRY_BAND_TOL_PCT = float(os.getenv('ENTRY_BAND_TOL_PCT', '0.01'))
 SORT_BY_LIQUIDITY = os.getenv('SORT_BY_LIQUIDITY', '0').strip().lower() in ('1', 'true', 'yes')
 EXCLUDED_PREFIXES = ('NCSK', 'NCCOX', 'NCCO', 'NCFX', 'NCSI', 'NC', 'MARAON')
 EXCLUDED_AUTO_BASES = {'XAU', 'XAG'}
@@ -571,7 +571,7 @@ def run_scan(chat=None):
         if chat:
             tg(
                 f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\n'
-                f'الحد: {AUTO_MIN_SCORE}/100 | منع عكس الاتجاه: {"مفعل" if not ALLOW_COUNTER_TREND else "مسموح"} | بدون شرط سيولة.',
+                f'الحد: {AUTO_MIN_SCORE}/100 | الحد الأقصى للوقف: {MAX_STOP_PCT:.1f}% | منع عكس الاتجاه: {"مفعل" if not ALLOW_COUNTER_TREND else "مسموح"} | بدون شرط سيولة.',
                 chat
             )
         for s in syms:
@@ -662,6 +662,8 @@ def index():
         'status': 'running',
         'strategy': STRATEGY_NAME,
         'min_score': AUTO_MIN_SCORE,
+        'max_stop_pct': MAX_STOP_PCT,
+        'entry_band_tol_pct': ENTRY_BAND_TOL_PCT,
         'allow_counter_trend': ALLOW_COUNTER_TREND,
         'max_auto_signals': MAX_AUTO_SIGNALS,
         'cooldown_seconds': COOLDOWN,
