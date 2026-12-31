@@ -9,8 +9,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger('MY_EXPERT_MTF')
 app = Flask(__name__)
 
-STRATEGY_NAME = 'EMA_RIBBON_RSI_ALIGNED'
-STRATEGY_TITLE = 'MY EXPERT EMA (8/13/21/26/200) + RSI ALIGNED (1H)'
+STRATEGY_NAME = 'SMC_SWEEP_SD_PULLBACK'
+STRATEGY_TITLE = 'MY EXPERT SMC SWEEP + CHoCH + S/D PULLBACK (4H/1H)'
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '').strip()
@@ -30,6 +30,7 @@ BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '75'))
 AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '75'))
 MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '8.0'))
 ALLOW_COUNTER_TREND = os.getenv('ALLOW_COUNTER_TREND', '0').strip().lower() in ('1', 'true', 'yes')
+LONG_ONLY = os.getenv('LONG_ONLY', '0').strip().lower() in ('1', 'true', 'yes')
 MAX_AUTO_SIGNALS = max(3, int(os.getenv('MAX_AUTO_SIGNALS', '4')))
 
 # إلغاء شرط السيولة والاعتماد على التحليل الفني
@@ -45,6 +46,7 @@ engine = StrategyEngine(
     auto_min_score=AUTO_MIN_SCORE,
     max_stop_pct=MAX_STOP_PCT,
     allow_counter_trend=ALLOW_COUNTER_TREND,
+    long_only=LONG_ONLY,
     min_liquidity_usd=MIN_LIQUIDITY_USD,
     entry_min_liquidity_usd=ENTRY_MIN_LIQUIDITY_USD,
     preferred_liquidity_usd=PREFERRED_LIQUIDITY_USD,
@@ -425,8 +427,8 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
         risk = float(details.get('risk_pct') or 0)
         if risk <= 0 or risk > MAX_STOP_PCT or len(sig.get('take_profits') or []) < 3:
             return False
-        rr = float(sig.get('rr_ratio_num') or 1.5)
-        if rr < 1.5:
+        rr = float(sig.get('rr_ratio_num') or 1.75)
+        if rr < 1.75:
             return False
         live = t['price'] or closed_px
         sl = float(sig['stop_loss'])
@@ -571,7 +573,8 @@ def run_scan(chat=None):
         if chat:
             tg(
                 f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\n'
-                f'الحد: {AUTO_MIN_SCORE}/100 | الحد الأقصى للوقف: {MAX_STOP_PCT:.1f}% | منع عكس الاتجاه: {"مفعل" if not ALLOW_COUNTER_TREND else "مسموح"} | بدون شرط سيولة.',
+                f'الحد: {AUTO_MIN_SCORE}/100 | الوقف: {MAX_STOP_PCT:.1f}% | '
+                f'الوضع: {"Long-Only" if LONG_ONLY else "اتجاهين"} | بدون شرط سيولة.',
                 chat
             )
         for s in syms:
@@ -661,6 +664,7 @@ def index():
     return jsonify({
         'status': 'running',
         'strategy': STRATEGY_NAME,
+        'long_only': LONG_ONLY,
         'min_score': AUTO_MIN_SCORE,
         'max_stop_pct': MAX_STOP_PCT,
         'entry_band_tol_pct': ENTRY_BAND_TOL_PCT,
