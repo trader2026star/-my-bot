@@ -1,4 +1,4 @@
-"""EMA Ribbon (8/13/21/26/200) + Consistent RSI/Momentum engine. Signal-only."""
+"""EMA Ribbon (8/13/21/26/200) + Consistent RSI/Momentum + MACD/SAR anti-chase engine."""
 import logging, math, uuid
 import numpy as np
 import pandas as pd
@@ -99,6 +99,65 @@ class StrategyEngine:
         z = float(dx.ewm(alpha=1 / period, adjust=False).mean().iloc[-1])
         return round(z, 2) if math.isfinite(z) else 0.0
 
+    def _macd_hist_rising(self, df):
+        if df is None or len(df) < 30:
+            return False, False
+        c = df.close
+        macd = self.calculate_ema(c, 12) - self.calculate_ema(c, 26)
+        signal = self.calculate_ema(macd, 9)
+        hist = macd - signal
+        h_now, h_prev = float(hist.iloc[-1]), float(hist.iloc[-2])
+        return (h_now > 0 and h_now >= h_prev), (h_now < 0 and h_now <= h_prev)
+
+    def _sar_side_ok(self, df, direction):
+        if df is None or len(df) < 5:
+            return True
+        af_init = 0.02
+        af_step = 0.02
+        af_max = 0.2
+        highs = df.high.to_numpy(dtype=float)
+        lows = df.low.to_numpy(dtype=float)
+        bull = True
+        af = af_init
+        ep = lows[0]
+        sar = highs[0]
+        sar_series = []
+        for i in range(len(highs)):
+            if i == 0:
+                sar_series.append(sar)
+                continue
+            sar = sar + af * (ep - sar)
+            if bull:
+                sar = min(sar, lows[i - 1], lows[i - 2] if i >= 2 else lows[i - 1])
+                if lows[i] < sar:
+                    bull = False
+                    sar = ep
+                    ep = lows[i]
+                    af = af_init
+                else:
+                    if highs[i] > ep:
+                        ep = highs[i]
+                        af = min(af + af_step, af_max)
+            else:
+                sar = max(sar, highs[i - 1], highs[i - 2] if i >= 2 else highs[i - 1])
+                if highs[i] > sar:
+                    bull = True
+                    sar = ep
+                    ep = highs[i]
+                    af = af_init
+                else:
+                    if lows[i] < ep:
+                        ep = lows[i]
+                        af = min(af + af_step, af_max)
+            sar_series.append(sar)
+        last_sar = sar_series[-1]
+        prev_sar = sar_series[-2]
+        px = float(df.close.iloc[-1])
+        prev_px = float(df.close.iloc[-2])
+        if direction == 'LONG':
+            return not (last_sar > px and prev_sar > prev_px)
+        return not (last_sar < px and prev_sar < prev_px)
+
     def _htf_bias_4h(self, df):
         if df is None or len(df) < 25:
             return 'NEUTRAL'
@@ -142,6 +201,9 @@ class StrategyEngine:
         r14_now = float(rsi14.iloc[-1])
         r5_now = float(rsi5_ema.iloc[-1])
 
+        macd_bull_rising, macd_bear_falling = self._macd_hist_rising(h1)
+        sar_ok = self._sar_side_ok(h1, direction)
+
         h4_bias = self._htf_bias_4h(h4)
         rvol = self._rvol(h1, 20)
 
@@ -154,12 +216,11 @@ class StrategyEngine:
             htf_ok = h4_bias == 'LONG'
             trend_200_ok = px > e200 and htf_ok
             ribbon_ok = (e8 >= e13 >= e21 >= e26) or (prev_e8 <= prev_e26 and e8 > e26 and e21 > e200)
-            # منع الدخول على شمعة ممتدة في القمة (RSI(1) == 100)
             not_overextended = (r1_now < 90.0) and (r14_now < 72.0)
             rsi_rebound_ok = (r1_prev <= 25.0) and (r1_now > r5_now) and not_overextended
             rsi_ema_ok = (r1_now >= r5_now) and not_overextended
+            anti_chase_ok = sar_ok and not macd_bear_falling
 
-            # نطاق دخول منضبط حول المتوسطات القريبة لتفادي المطاردة
             low_b = min(e21, e26, px * 0.992)
             high_b = max(e8, e13, px * 1.004)
             entry = min(px, high_b)
@@ -176,6 +237,7 @@ class StrategyEngine:
             not_overextended = (r1_now > 10.0) and (r14_now > 28.0)
             rsi_rebound_ok = (r1_prev >= 75.0) and (r1_now < r5_now) and not_overextended
             rsi_ema_ok = (r1_now <= r5_now) and not_overextended
+            anti_chase_ok = sar_ok and not macd_bull_rising
 
             low_b = min(e8, e13, px * 0.996)
             high_b = max(e21, e26, px * 1.008)
@@ -194,10 +256,11 @@ class StrategyEngine:
         for ok, pts, lbl in (
             (htf_ok, 25, f'4H {h4_bias}'),
             (trend_200_ok, 20, 'EMA 200'),
-            (ribbon_ok, 20, 'EMA 8/13/21/26'),
+            (ribbon_ok, 15, 'EMA 8/13/21/26'),
             (rsi_rebound_ok, 15, f'RSI(1) {r1_now:.0f} / RSI14 {r14_now:.0f}'),
             (rsi_ema_ok, 10, f'RSI/EMA5 {r5_now:.0f}'),
-            (rvol >= self.min_rvol, 10, f'RVOL {rvol:.2f}x'),
+            (anti_chase_ok, 10, 'MACD/SAR Aligned'),
+            (rvol >= self.min_rvol, 5, f'RVOL {rvol:.2f}x'),
         ):
             if ok:
                 score += pts
@@ -208,6 +271,8 @@ class StrategyEngine:
         if not self.allow_counter_trend and not htf_ok:
             score -= 20
         if not not_overextended:
+            score -= 25
+        if not anti_chase_ok:
             score -= 25
 
         score = max(0, min(100, int(score)))
@@ -221,6 +286,8 @@ class StrategyEngine:
             rejects.append('عكس EMA 200')
         if not not_overextended:
             rejects.append('تشبّع ممتد — تجنب المطاردة')
+        if not anti_chase_ok:
+            rejects.append('زخم MACD/SAR يعاكس الاتجاه')
         if risk_pct > self.max_stop_pct:
             rejects.append('وقف الخسارة يتجاوز الحد المسموح')
         if risk_pct < 0.30:
@@ -234,12 +301,12 @@ class StrategyEngine:
             'direction': direction, 'score': score, 'entry_low': min(low_b, high_b), 'entry_high': max(low_b, high_b),
             'entry_price': entry, 'stop_loss': sl, 'take_profits': tps, 'risk_pct': risk_pct,
             'rr_ratio': f'1 : {rr:.2f}', 'rr_ratio_num': rr, 'reasons': reasons, 'rejects': rejects,
-            'bias': f'1H EMA200 | 4H {h4_bias}', 'setup_type': 'EMA_RIBBON_RSI_ALIGNED',
+            'bias': f'1H EMA200 | 4H {h4_bias}', 'setup_type': 'EMA_RIBBON_RSI_MACD_SAR',
             'adx': adx,
             'diagnostics': {
                 'd1': trend_200_ok, 'h4': htf_ok, 'impulse': ribbon_ok, 'zone': rsi_rebound_ok,
-                'structure': ribbon_ok, 'trigger15m': rsi_ema_ok, 'adx': adx >= self.min_adx,
-                'momentum': rsi_rebound_ok and rsi_ema_ok, 'structure_source': 'EMA_8_13_21_26_200_RSI14'
+                'structure': ribbon_ok, 'trigger15m': rsi_ema_ok and anti_chase_ok, 'adx': adx >= self.min_adx,
+                'momentum': rsi_rebound_ok and anti_chase_ok, 'structure_source': 'EMA_8_13_21_26_200_MACD_SAR'
             }
         }
 
