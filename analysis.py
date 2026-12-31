@@ -1,4 +1,4 @@
-"""EMA Ribbon (8/13/21/26/200) + Strict RSI(1) [10,20,80,90] & EMA(5) engine. Signal-only."""
+"""EMA Ribbon (8/13/21/26/200) + Consistent RSI/Momentum engine. Signal-only."""
 import logging, math, uuid
 import numpy as np
 import pandas as pd
@@ -8,7 +8,7 @@ log = logging.getLogger('EmaRsiRibbonEngine')
 
 class StrategyEngine:
     def __init__(self, capital=10000.0, risk_per_trade=0.015, min_score=75,
-                 max_stop_pct=25.0, auto_min_score=75, max_auto_risk_pct=2.0,
+                 max_stop_pct=8.0, auto_min_score=75, max_auto_risk_pct=2.0,
                  allow_counter_trend=False, min_adx=14.0, min_rvol=0.85,
                  min_liquidity_usd=0.0, entry_min_liquidity_usd=0.0,
                  preferred_liquidity_usd=0.0, max_pump_extension_pct=250.0, **kwargs):
@@ -20,7 +20,7 @@ class StrategyEngine:
         self.risk_per_trade = self.default_risk_pct
         self.min_score = max(55, min(100, int(min_score or 75)))
         self.auto_min_score = max(55, min(100, int(auto_min_score or 75)))
-        self.max_stop_pct = min(max(float(max_stop_pct or 25.0), .3), 60.0)
+        self.max_stop_pct = min(max(float(max_stop_pct or 8.0), .3), 60.0)
         self.allow_counter_trend = bool(allow_counter_trend)
         self.min_adx = float(min_adx)
         self.min_rvol = float(min_rvol)
@@ -136,8 +136,10 @@ class StrategyEngine:
         prev_e8, prev_e26 = float(ema8.iloc[-2]), float(ema26.iloc[-2])
 
         rsi1 = self._calculate_rsi(c, 1)
+        rsi14 = self._calculate_rsi(c, 14)
         rsi5_ema = self.calculate_ema(rsi1, 5)
         r1_now, r1_prev = float(rsi1.iloc[-1]), float(rsi1.iloc[-2])
+        r14_now = float(rsi14.iloc[-1])
         r5_now = float(rsi5_ema.iloc[-1])
 
         h4_bias = self._htf_bias_4h(h4)
@@ -145,37 +147,43 @@ class StrategyEngine:
 
         atr_1h_s = self._calculate_atr(h1)
         atr_1h = float(atr_1h_s.iloc[-1]) if len(atr_1h_s) else float(atr or 0.0)
-        stop_cap_pct = min(self.max_stop_pct, 18.0)
+        stop_cap_pct = min(self.max_stop_pct, 12.0)
         max_sl_dist = px * (stop_cap_pct / 100.0)
 
         if long:
             htf_ok = h4_bias == 'LONG'
             trend_200_ok = px > e200 and htf_ok
             ribbon_ok = (e8 >= e13 >= e21 >= e26) or (prev_e8 <= prev_e26 and e8 > e26 and e21 > e200)
-            rsi_extreme_ok = (r1_prev <= 15.0 or r1_now <= 20.0)
-            rsi_ema_ok = (r1_now > r5_now) and (r1_now > r1_prev)
-            entry = px
-            low_b = min(px * 0.99, e26, e21)
-            high_b = max(px * 1.01, e8)
-            swing_sl = min(float(h1.low.iloc[-10:].min()), e26 - atr_1h * 0.6)
+            # منع الدخول على شمعة ممتدة في القمة (RSI(1) == 100)
+            not_overextended = (r1_now < 90.0) and (r14_now < 72.0)
+            rsi_rebound_ok = (r1_prev <= 25.0) and (r1_now > r5_now) and not_overextended
+            rsi_ema_ok = (r1_now >= r5_now) and not_overextended
+
+            # نطاق دخول منضبط حول المتوسطات القريبة لتفادي المطاردة
+            low_b = min(e21, e26, px * 0.992)
+            high_b = max(e8, e13, px * 1.004)
+            entry = min(px, high_b)
+            swing_sl = min(float(h1.low.iloc[-6:].min()), entry - atr_1h * 1.5)
             sl = max(swing_sl, entry - max_sl_dist)
             if sl >= entry:
-                sl = entry - max(max_sl_dist * 0.4, entry * 0.01)
+                sl = entry - max(max_sl_dist * 0.5, entry * 0.01)
             risk = max(entry - sl, entry * 0.01)
             tps = [entry + risk * 1.0, entry + risk * 1.75, entry + risk * 2.5]
         else:
             htf_ok = h4_bias == 'SHORT'
             trend_200_ok = px < e200 and htf_ok
             ribbon_ok = (e8 <= e13 <= e21 <= e26) or (prev_e8 >= prev_e26 and e8 < e26 and e21 < e200)
-            rsi_extreme_ok = (r1_prev >= 85.0 or r1_now >= 80.0)
-            rsi_ema_ok = (r1_now < r5_now) and (r1_now < r1_prev)
-            entry = px
-            low_b = min(px * 0.99, e8)
-            high_b = max(px * 1.01, e26, e21)
-            swing_sl = max(float(h1.high.iloc[-10:].max()), e26 + atr_1h * 0.6)
+            not_overextended = (r1_now > 10.0) and (r14_now > 28.0)
+            rsi_rebound_ok = (r1_prev >= 75.0) and (r1_now < r5_now) and not_overextended
+            rsi_ema_ok = (r1_now <= r5_now) and not_overextended
+
+            low_b = min(e8, e13, px * 0.996)
+            high_b = max(e21, e26, px * 1.008)
+            entry = max(px, low_b)
+            swing_sl = max(float(h1.high.iloc[-6:].max()), entry + atr_1h * 1.5)
             sl = min(swing_sl, entry + max_sl_dist)
             if sl <= entry:
-                sl = entry + max(max_sl_dist * 0.4, entry * 0.01)
+                sl = entry + max(max_sl_dist * 0.5, entry * 0.01)
             risk = max(sl - entry, entry * 0.01)
             tps = [entry - risk * 1.0, entry - risk * 1.75, entry - risk * 2.5]
 
@@ -187,9 +195,9 @@ class StrategyEngine:
             (htf_ok, 25, f'4H {h4_bias}'),
             (trend_200_ok, 20, 'EMA 200'),
             (ribbon_ok, 20, 'EMA 8/13/21/26'),
-            (rsi_extreme_ok, 20, f'RSI(1) {r1_now:.0f} (10-20/80-90)'),
+            (rsi_rebound_ok, 15, f'RSI(1) {r1_now:.0f} / RSI14 {r14_now:.0f}'),
             (rsi_ema_ok, 10, f'RSI/EMA5 {r5_now:.0f}'),
-            (rvol >= self.min_rvol, 5, f'RVOL {rvol:.2f}x'),
+            (rvol >= self.min_rvol, 10, f'RVOL {rvol:.2f}x'),
         ):
             if ok:
                 score += pts
@@ -199,6 +207,8 @@ class StrategyEngine:
             score -= 10
         if not self.allow_counter_trend and not htf_ok:
             score -= 20
+        if not not_overextended:
+            score -= 25
 
         score = max(0, min(100, int(score)))
         risk_pct = risk / max(entry, 1e-12) * 100
@@ -209,6 +219,8 @@ class StrategyEngine:
             rejects.append(f'4H ليس {direction}')
         if not trend_200_ok:
             rejects.append('عكس EMA 200')
+        if not not_overextended:
+            rejects.append('تشبّع ممتد — تجنب المطاردة')
         if risk_pct > self.max_stop_pct:
             rejects.append('وقف الخسارة يتجاوز الحد المسموح')
         if risk_pct < 0.30:
@@ -222,12 +234,12 @@ class StrategyEngine:
             'direction': direction, 'score': score, 'entry_low': min(low_b, high_b), 'entry_high': max(low_b, high_b),
             'entry_price': entry, 'stop_loss': sl, 'take_profits': tps, 'risk_pct': risk_pct,
             'rr_ratio': f'1 : {rr:.2f}', 'rr_ratio_num': rr, 'reasons': reasons, 'rejects': rejects,
-            'bias': f'1H EMA200 | 4H {h4_bias}', 'setup_type': 'EMA_RIBBON_RSI1_EMA5_STRICT',
+            'bias': f'1H EMA200 | 4H {h4_bias}', 'setup_type': 'EMA_RIBBON_RSI_ALIGNED',
             'adx': adx,
             'diagnostics': {
-                'd1': trend_200_ok, 'h4': htf_ok, 'impulse': ribbon_ok, 'zone': rsi_extreme_ok,
+                'd1': trend_200_ok, 'h4': htf_ok, 'impulse': ribbon_ok, 'zone': rsi_rebound_ok,
                 'structure': ribbon_ok, 'trigger15m': rsi_ema_ok, 'adx': adx >= self.min_adx,
-                'momentum': rsi_extreme_ok and rsi_ema_ok, 'structure_source': 'EMA_8_13_21_26_200_RSI1_STRICT'
+                'momentum': rsi_rebound_ok and rsi_ema_ok, 'structure_source': 'EMA_8_13_21_26_200_RSI14'
             }
         }
 
