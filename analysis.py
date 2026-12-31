@@ -1,9 +1,9 @@
-"""EMA Ribbon (8/13/21/26/200) + Consistent RSI/Momentum + MACD/SAR anti-chase engine."""
+"""SMC Liquidity Sweep + CHoCH + Supply/Demand Pullback Engine (4H Bias / 1H Execution)."""
 import logging, math, uuid
 import numpy as np
 import pandas as pd
 
-log = logging.getLogger('EmaRsiRibbonEngine')
+log = logging.getLogger('SmcSweepSdEngine')
 
 
 class StrategyEngine:
@@ -11,7 +11,8 @@ class StrategyEngine:
                  max_stop_pct=8.0, auto_min_score=75, max_auto_risk_pct=2.0,
                  allow_counter_trend=False, min_adx=14.0, min_rvol=0.85,
                  min_liquidity_usd=0.0, entry_min_liquidity_usd=0.0,
-                 preferred_liquidity_usd=0.0, max_pump_extension_pct=250.0, **kwargs):
+                 preferred_liquidity_usd=0.0, max_pump_extension_pct=250.0,
+                 long_only=False, **kwargs):
         self.capital = max(float(capital or 10000), 100)
         r = float(risk_per_trade or .015)
         self.default_risk_pct = min(max(r / 100 if r > 1 else r, .001), .02)
@@ -22,13 +23,14 @@ class StrategyEngine:
         self.auto_min_score = max(55, min(100, int(auto_min_score or 75)))
         self.max_stop_pct = min(max(float(max_stop_pct or 8.0), .3), 60.0)
         self.allow_counter_trend = bool(allow_counter_trend)
+        self.long_only = bool(long_only)
         self.min_adx = float(min_adx)
         self.min_rvol = float(min_rvol)
         self.min_volume_24h_usd = float(min_liquidity_usd or 0.0)
         self.entry_min_liquidity_usd = float(entry_min_liquidity_usd or 0.0)
         self.preferred_liquidity_usd = float(preferred_liquidity_usd or 0.0)
         self.max_pump_extension_pct = max(5.0, float(kwargs.get('max_pump_extension_pct', max_pump_extension_pct)))
-        self.min_tp2_rr = 1.5
+        self.min_tp2_rr = 1.75
         self.fee_rate = .0006
         self.slippage_rate = .0005
         self.funding_buffer_rate = .0004
@@ -67,18 +69,6 @@ class StrategyEngine:
     def calculate_ema(self, s, p):
         return pd.to_numeric(s, errors='coerce').ewm(span=max(1, int(p)), adjust=False).mean()
 
-    def _calculate_rsi(self, s, period=1):
-        c = pd.to_numeric(s, errors='coerce')
-        if int(period) <= 1:
-            diff = c.diff()
-            rsi = pd.Series(np.where(diff > 0, 100.0, np.where(diff < 0, 0.0, 50.0)), index=c.index)
-            return rsi.fillna(50.0)
-        delta = c.diff()
-        gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
-        loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
-        rs = gain / loss.replace(0, np.nan)
-        return (100 - (100 / (1 + rs))).fillna(50.0)
-
     def _calculate_atr(self, df, period=14):
         if df is None or len(df) < 2:
             return pd.Series(dtype=float)
@@ -99,65 +89,6 @@ class StrategyEngine:
         z = float(dx.ewm(alpha=1 / period, adjust=False).mean().iloc[-1])
         return round(z, 2) if math.isfinite(z) else 0.0
 
-    def _macd_hist_rising(self, df):
-        if df is None or len(df) < 30:
-            return False, False
-        c = df.close
-        macd = self.calculate_ema(c, 12) - self.calculate_ema(c, 26)
-        signal = self.calculate_ema(macd, 9)
-        hist = macd - signal
-        h_now, h_prev = float(hist.iloc[-1]), float(hist.iloc[-2])
-        return (h_now > 0 and h_now >= h_prev), (h_now < 0 and h_now <= h_prev)
-
-    def _sar_side_ok(self, df, direction):
-        if df is None or len(df) < 5:
-            return True
-        af_init = 0.02
-        af_step = 0.02
-        af_max = 0.2
-        highs = df.high.to_numpy(dtype=float)
-        lows = df.low.to_numpy(dtype=float)
-        bull = True
-        af = af_init
-        ep = lows[0]
-        sar = highs[0]
-        sar_series = []
-        for i in range(len(highs)):
-            if i == 0:
-                sar_series.append(sar)
-                continue
-            sar = sar + af * (ep - sar)
-            if bull:
-                sar = min(sar, lows[i - 1], lows[i - 2] if i >= 2 else lows[i - 1])
-                if lows[i] < sar:
-                    bull = False
-                    sar = ep
-                    ep = lows[i]
-                    af = af_init
-                else:
-                    if highs[i] > ep:
-                        ep = highs[i]
-                        af = min(af + af_step, af_max)
-            else:
-                sar = max(sar, highs[i - 1], highs[i - 2] if i >= 2 else highs[i - 1])
-                if highs[i] > sar:
-                    bull = True
-                    sar = ep
-                    ep = highs[i]
-                    af = af_init
-                else:
-                    if lows[i] < ep:
-                        ep = lows[i]
-                        af = min(af + af_step, af_max)
-            sar_series.append(sar)
-        last_sar = sar_series[-1]
-        prev_sar = sar_series[-2]
-        px = float(df.close.iloc[-1])
-        prev_px = float(df.close.iloc[-2])
-        if direction == 'LONG':
-            return not (last_sar > px and prev_sar > prev_px)
-        return not (last_sar < px and prev_sar < prev_px)
-
     def _htf_bias_4h(self, df):
         if df is None or len(df) < 25:
             return 'NEUTRAL'
@@ -177,89 +108,116 @@ class StrategyEngine:
         avg = float(df.volume.iloc[-(lookback + 1):-1].mean())
         return float(df.volume.iloc[-1]) / max(avg, 1e-12)
 
+    def _detect_smc_setup(self, h1, direction):
+        """Detect Liquidity Sweep (SSL/BSL) + CHoCH + Pullback into Demand/Supply zone."""
+        if h1 is None or len(h1) < 35:
+            return None
+        long = direction == 'LONG'
+        px = float(h1.close.iloc[-1])
+        win = h1.iloc[-30:]
+        ref = win.iloc[:-8]
+        recent = win.iloc[-8:]
+
+        if long:
+            prev_low = float(ref.low.min())
+            sweep_low = float(recent.low.min())
+            swept_ssl = sweep_low < prev_low
+            recent_high = float(recent.iloc[:-2].high.max()) if len(recent) > 3 else float(recent.high.max())
+            choch_ok = float(h1.close.iloc[-2:].max()) > recent_high or px > float(ref.close.iloc[-5:].max())
+            demand_low = sweep_low
+            demand_high = min(px, float(demand_low + (float(recent.high.max()) - demand_low) * 0.45))
+            in_pullback_zone = (px >= demand_low) and (px <= demand_high * 1.015)
+            candle_range = max(float(h1.high.iloc[-1] - h1.low.iloc[-1]), 1e-12)
+            lower_wick = max(min(float(h1.open.iloc[-1]), px) - float(h1.low.iloc[-1]), 0.0)
+            rejection_ok = (lower_wick / candle_range >= 0.25) or (px > float(h1.open.iloc[-1]))
+            return {
+                'sweep': swept_ssl,
+                'choch': choch_ok,
+                'zone_low': demand_low,
+                'zone_high': max(demand_low, demand_high),
+                'in_zone': in_pullback_zone,
+                'rejection': rejection_ok,
+                'swing_target': float(ref.high.max()),
+            }
+        else:
+            prev_high = float(ref.high.max())
+            sweep_high = float(recent.high.max())
+            swept_bsl = sweep_high > prev_high
+            recent_low = float(recent.iloc[:-2].low.min()) if len(recent) > 3 else float(recent.low.min())
+            choch_ok = float(h1.close.iloc[-2:].min()) < recent_low or px < float(ref.close.iloc[-5:].min())
+            supply_high = sweep_high
+            supply_low = max(px, float(supply_high - (supply_high - float(recent.low.min())) * 0.45))
+            in_pullback_zone = (px <= supply_high) and (px >= supply_low * 0.985)
+            candle_range = max(float(h1.high.iloc[-1] - h1.low.iloc[-1]), 1e-12)
+            upper_wick = max(float(h1.high.iloc[-1]) - max(float(h1.open.iloc[-1]), px), 0.0)
+            rejection_ok = (upper_wick / candle_range >= 0.25) or (px < float(h1.open.iloc[-1]))
+            return {
+                'sweep': swept_bsl,
+                'choch': choch_ok,
+                'zone_low': min(supply_low, supply_high),
+                'zone_high': supply_high,
+                'in_zone': in_pullback_zone,
+                'rejection': rejection_ok,
+                'swing_target': float(ref.low.min()),
+            }
+
     def _evaluate_direction(self, direction, price, atr, adx, d1, h4, h1, m15, btc_bullish, volume_24h_usd, required_score=None):
         long = direction == 'LONG'
         c = h1.close
         px = float(c.iloc[-1])
-
-        ema8 = self.calculate_ema(c, 8)
-        ema13 = self.calculate_ema(c, 13)
-        ema21 = self.calculate_ema(c, 21)
-        ema26 = self.calculate_ema(c, 26)
-        ema200 = self.calculate_ema(c, min(200, len(c)))
-
-        e8, e13, e21, e26, e200 = (
-            float(ema8.iloc[-1]), float(ema13.iloc[-1]), float(ema21.iloc[-1]),
-            float(ema26.iloc[-1]), float(ema200.iloc[-1])
-        )
-        prev_e8, prev_e26 = float(ema8.iloc[-2]), float(ema26.iloc[-2])
-
-        rsi1 = self._calculate_rsi(c, 1)
-        rsi14 = self._calculate_rsi(c, 14)
-        rsi5_ema = self.calculate_ema(rsi1, 5)
-        r1_now, r1_prev = float(rsi1.iloc[-1]), float(rsi1.iloc[-2])
-        r14_now = float(rsi14.iloc[-1])
-        r5_now = float(rsi5_ema.iloc[-1])
-
-        macd_bull_rising, macd_bear_falling = self._macd_hist_rising(h1)
-        sar_ok = self._sar_side_ok(h1, direction)
-
         h4_bias = self._htf_bias_4h(h4)
+        e200 = float(self.calculate_ema(c, min(200, len(c))).iloc[-1])
         rvol = self._rvol(h1, 20)
-
         atr_1h_s = self._calculate_atr(h1)
         atr_1h = float(atr_1h_s.iloc[-1]) if len(atr_1h_s) else float(atr or 0.0)
-        stop_cap_pct = min(self.max_stop_pct, 12.0)
+
+        smc = self._detect_smc_setup(h1, direction)
+        if smc is None:
+            return {
+                'direction': direction, 'score': 0, 'entry_low': px, 'entry_high': px,
+                'entry_price': px, 'stop_loss': px, 'take_profits': [px, px, px],
+                'risk_pct': 0.0, 'rr_ratio': '1 : 0.00', 'rr_ratio_num': 0.0,
+                'reasons': [], 'rejects': ['بيانات غير كافية'], 'bias': f'4H {h4_bias}',
+                'setup_type': 'SMC_SWEEP_SD_PULLBACK', 'adx': adx, 'diagnostics': {}
+            }
+
+        htf_ok = (h4_bias == direction) or self.allow_counter_trend
+        trend_200_ok = (px > e200) if long else (px < e200)
+        stop_cap_pct = min(self.max_stop_pct, 8.0)
         max_sl_dist = px * (stop_cap_pct / 100.0)
 
         if long:
-            htf_ok = h4_bias == 'LONG'
-            trend_200_ok = px > e200 and htf_ok
-            ribbon_ok = (e8 >= e13 >= e21 >= e26) or (prev_e8 <= prev_e26 and e8 > e26 and e21 > e200)
-            not_overextended = (r1_now < 90.0) and (r14_now < 72.0)
-            rsi_rebound_ok = (r1_prev <= 25.0) and (r1_now > r5_now) and not_overextended
-            rsi_ema_ok = (r1_now >= r5_now) and not_overextended
-            anti_chase_ok = sar_ok and not macd_bear_falling
-
-            low_b = min(e21, e26, px * 0.992)
-            high_b = max(e8, e13, px * 1.004)
-            entry = min(px, high_b)
-            swing_sl = min(float(h1.low.iloc[-6:].min()), entry - atr_1h * 1.5)
-            sl = max(swing_sl, entry - max_sl_dist)
+            entry = px
+            low_b = smc['zone_low']
+            high_b = max(smc['zone_high'], px * 1.002)
+            sl = max(smc['zone_low'] - atr_1h * 0.4, entry - max_sl_dist)
             if sl >= entry:
                 sl = entry - max(max_sl_dist * 0.5, entry * 0.01)
-            risk = max(entry - sl, entry * 0.01)
-            tps = [entry + risk * 1.0, entry + risk * 1.75, entry + risk * 2.5]
+            risk = max(entry - sl, entry * 0.005)
+            tp1 = max(entry + risk * 1.0, min(smc['swing_target'], entry + risk * 1.5))
+            tps = [tp1, entry + risk * 1.75, entry + risk * 2.5]
         else:
-            htf_ok = h4_bias == 'SHORT'
-            trend_200_ok = px < e200 and htf_ok
-            ribbon_ok = (e8 <= e13 <= e21 <= e26) or (prev_e8 >= prev_e26 and e8 < e26 and e21 < e200)
-            not_overextended = (r1_now > 10.0) and (r14_now > 28.0)
-            rsi_rebound_ok = (r1_prev >= 75.0) and (r1_now < r5_now) and not_overextended
-            rsi_ema_ok = (r1_now <= r5_now) and not_overextended
-            anti_chase_ok = sar_ok and not macd_bull_rising
-
-            low_b = min(e8, e13, px * 0.996)
-            high_b = max(e21, e26, px * 1.008)
-            entry = max(px, low_b)
-            swing_sl = max(float(h1.high.iloc[-6:].max()), entry + atr_1h * 1.5)
-            sl = min(swing_sl, entry + max_sl_dist)
+            entry = px
+            low_b = min(smc['zone_low'], px * 0.998)
+            high_b = smc['zone_high']
+            sl = min(smc['zone_high'] + atr_1h * 0.4, entry + max_sl_dist)
             if sl <= entry:
                 sl = entry + max(max_sl_dist * 0.5, entry * 0.01)
-            risk = max(sl - entry, entry * 0.01)
-            tps = [entry - risk * 1.0, entry - risk * 1.75, entry - risk * 2.5]
+            risk = max(sl - entry, entry * 0.005)
+            tp1 = min(entry - risk * 1.0, max(smc['swing_target'], entry - risk * 1.5))
+            tps = [tp1, entry - risk * 1.75, entry - risk * 2.5]
 
         score = 0
         reasons = []
         rejects = []
 
         for ok, pts, lbl in (
-            (htf_ok, 25, f'4H {h4_bias}'),
-            (trend_200_ok, 20, 'EMA 200'),
-            (ribbon_ok, 15, 'EMA 8/13/21/26'),
-            (rsi_rebound_ok, 15, f'RSI(1) {r1_now:.0f} / RSI14 {r14_now:.0f}'),
-            (rsi_ema_ok, 10, f'RSI/EMA5 {r5_now:.0f}'),
-            (anti_chase_ok, 10, 'MACD/SAR Aligned'),
+            (htf_ok, 20, f'4H {h4_bias}'),
+            (smc['sweep'], 25, 'SSL Sweep' if long else 'BSL Sweep'),
+            (smc['choch'], 20, 'CHoCH'),
+            (smc['in_zone'], 15, 'Demand Zone' if long else 'Supply Zone'),
+            (smc['rejection'], 10, 'Wick Rejection'),
+            (trend_200_ok, 5, 'EMA 200'),
             (rvol >= self.min_rvol, 5, f'RVOL {rvol:.2f}x'),
         ):
             if ok:
@@ -268,26 +226,21 @@ class StrategyEngine:
 
         if btc_bullish is not None and ((long and not btc_bullish) or (not long and btc_bullish)):
             score -= 10
-        if not self.allow_counter_trend and not htf_ok:
-            score -= 20
-        if not not_overextended:
+        if not self.allow_counter_trend and h4_bias != direction:
             score -= 25
-        if not anti_chase_ok:
-            score -= 25
+            rejects.append(f'4H ليس {direction}')
+        if not smc['sweep']:
+            rejects.append('لا يوجد سحب سيولة (Sweep)')
+        if not smc['choch']:
+            rejects.append('لا يوجد CHoCH مؤكد')
+        if not smc['in_zone']:
+            rejects.append('السعر خارج منطقة الطلب/العرض')
 
         score = max(0, min(100, int(score)))
         risk_pct = risk / max(entry, 1e-12) * 100
         rr = abs(tps[1] - entry) / max(risk, 1e-12)
         threshold = self.min_score if required_score is None else max(55, min(100, int(required_score)))
 
-        if not self.allow_counter_trend and not htf_ok:
-            rejects.append(f'4H ليس {direction}')
-        if not trend_200_ok:
-            rejects.append('عكس EMA 200')
-        if not not_overextended:
-            rejects.append('تشبّع ممتد — تجنب المطاردة')
-        if not anti_chase_ok:
-            rejects.append('زخم MACD/SAR يعاكس الاتجاه')
         if risk_pct > self.max_stop_pct:
             rejects.append('وقف الخسارة يتجاوز الحد المسموح')
         if risk_pct < 0.30:
@@ -298,15 +251,18 @@ class StrategyEngine:
             rejects.append(f'التقييم أقل من {threshold}')
 
         return {
-            'direction': direction, 'score': score, 'entry_low': min(low_b, high_b), 'entry_high': max(low_b, high_b),
-            'entry_price': entry, 'stop_loss': sl, 'take_profits': tps, 'risk_pct': risk_pct,
-            'rr_ratio': f'1 : {rr:.2f}', 'rr_ratio_num': rr, 'reasons': reasons, 'rejects': rejects,
-            'bias': f'1H EMA200 | 4H {h4_bias}', 'setup_type': 'EMA_RIBBON_RSI_MACD_SAR',
+            'direction': direction, 'score': score,
+            'entry_low': min(low_b, high_b), 'entry_high': max(low_b, high_b),
+            'entry_price': entry, 'stop_loss': sl, 'take_profits': tps,
+            'risk_pct': risk_pct, 'rr_ratio': f'1 : {rr:.2f}', 'rr_ratio_num': rr,
+            'reasons': reasons, 'rejects': rejects,
+            'bias': f'1H SMC | 4H {h4_bias}', 'setup_type': 'SMC_SWEEP_SD_PULLBACK',
             'adx': adx,
             'diagnostics': {
-                'd1': trend_200_ok, 'h4': htf_ok, 'impulse': ribbon_ok, 'zone': rsi_rebound_ok,
-                'structure': ribbon_ok, 'trigger15m': rsi_ema_ok and anti_chase_ok, 'adx': adx >= self.min_adx,
-                'momentum': rsi_rebound_ok and anti_chase_ok, 'structure_source': 'EMA_8_13_21_26_200_MACD_SAR'
+                'd1': trend_200_ok, 'h4': h4_bias == direction, 'impulse': smc['sweep'],
+                'zone': smc['in_zone'], 'structure': smc['choch'], 'trigger15m': smc['rejection'],
+                'adx': adx >= self.min_adx, 'momentum': smc['sweep'] and smc['choch'],
+                'structure_source': 'SMC_SWEEP_CHOCH_SD'
             }
         }
 
@@ -357,9 +313,10 @@ class StrategyEngine:
         atr = float(atr_s.iloc[-1]) if len(atr_s) else 0.0
         adx = self._calculate_adx(h1)
         threshold = self.min_score if required_score is None else max(55, min(100, int(required_score)))
+        sides = ('LONG',) if self.long_only else ('LONG', 'SHORT')
         candidates = [
             self._evaluate_direction(side, price, atr, adx, d, h4, h1, m15, btc_bullish, volume_24h_usd, threshold)
-            for side in ('LONG', 'SHORT')
+            for side in sides
         ]
         valid = [x for x in candidates if not x['rejects'] and x['rr_ratio_num'] >= self.min_tp2_rr]
         best = max(valid, key=lambda x: x['score']) if valid else min(candidates, key=lambda x: (len(x['rejects']), -x['score']))
