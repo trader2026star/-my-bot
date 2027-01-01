@@ -1,4 +1,4 @@
-"""MY EXPERT AI REGIME PRO - BingX/Telegram signal-only bot.
+"""MY EXPERT SMC LIQUIDITY PRO - BingX/Telegram signal-only bot.
 No create_order / no order execution. Deploy with one Gunicorn worker.
 """
 import html
@@ -16,21 +16,21 @@ from flask import Flask, jsonify, request
 from analysis import StrategyEngine
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger("MY_EXPERT_AI_PRO")
+log = logging.getLogger("MY_EXPERT_SMC_PRO")
 app = Flask(__name__)
 
-STRATEGY_NAME = "AI_REGIME_PRO"
-STRATEGY_TITLE = "MY EXPERT AI REGIME PRO (1D/4H/1H/15M)"
+STRATEGY_NAME = "SMC_LIQUIDITY_PRO"
+STRATEGY_TITLE = "MY EXPERT SMC LIQUIDITY PRO (1D/4H/1H/15M)"
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", os.getenv("BOT_TOKEN", ""))
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", os.getenv("CHAT_ID", ""))
 ALLOWED = {x.strip() for x in os.getenv("ALLOWED_CHAT_IDS", CHAT_ID).split(",") if x.strip()}
-DB_PATH = os.getenv("DB_PATH", "/tmp/my_expert_ai_regime_pro.db")
+DB_PATH = os.getenv("DB_PATH", "/tmp/my_expert_smc_liquidity_pro.db")
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "900"))
 AUTO_SCAN = os.getenv("AUTO_SCAN", "1") == "1"
 ENABLE_BACKGROUND_WORKERS = os.getenv("ENABLE_BACKGROUND_WORKERS", "1") == "1"
 DISABLE_SCHEDULER = os.getenv("DISABLE_SCHEDULER", "0") == "1"
 BASE_MIN_SCORE = int(os.getenv("BASE_MIN_SCORE", "78"))
-AUTO_MIN_SCORE = int(os.getenv("AUTO_MIN_SCORE", "80"))
+AUTO_MIN_SCORE = int(os.getenv("AUTO_MIN_SCORE", "82"))
 MAX_STOP_PCT = float(os.getenv("MAX_STOP_PCT", "6.5"))
 MIN_ADX = float(os.getenv("MIN_ADX", "16"))
 MIN_RVOL = float(os.getenv("MIN_RVOL", "0.85"))
@@ -45,7 +45,7 @@ ALLOW_COUNTER_TREND = os.getenv("ALLOW_COUNTER_TREND", "0") == "1"
 COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "7200"))
 POLL_TELEGRAM = os.getenv("POLL_TELEGRAM", "1") == "1"
 WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
-RETEST_MAX_PCT = float(os.getenv("RETEST_MAX_PCT", "12.0"))
+RETEST_MAX_PCT = float(os.getenv("RETEST_MAX_PCT", "4.5"))
 
 # Hard strategy rules flags
 BLOCK_1D_CONFLICT = os.getenv("BLOCK_1D_CONFLICT", "1") == "1"
@@ -53,7 +53,7 @@ REQUIRE_1D_ALIGNMENT = os.getenv("REQUIRE_1D_ALIGNMENT", "0") == "1"
 REQUIRE_15M_CONFIRMATION = os.getenv("REQUIRE_15M_CONFIRMATION", "1") == "1"
 REQUIRE_RVOL_FILTER = os.getenv("REQUIRE_RVOL_FILTER", "1") == "1"
 MIN_RR2 = float(os.getenv("MIN_RR2", "2.0"))
-SWING_LOOKBACK = int(os.getenv("SWING_LOOKBACK", "24"))
+SWING_LOOKBACK = int(os.getenv("SWING_LOOKBACK", "30"))
 ALLOW_PENDING_RETEST = os.getenv("ALLOW_PENDING_RETEST", "1") == "1"
 
 exchange = ccxt.bingx({
@@ -210,20 +210,21 @@ def rules_summary_text():
 
 def signal_text(symbol, s):
     direction = "🟢 BUY / LONG" if s["direction"] == "LONG" else "🔴 SHORT"
-    mode_lbl = "إعادة اختبار منطقة الدخول" if s.get("entry_mode") == "PENDING_RETEST" else "ارتداد/دخول مباشر"
+    mode_lbl = "إعادة اختبار OB/FVG" if s.get("entry_mode") == "PENDING_RETEST" else "دخول منطقة SMC"
     vol_m = float(s.get("volume_24h_usd") or 0) / 1_000_000.0
     return (
-        f"🚨 <b>خطة تداول محكمة — {safe(symbol)}</b>\n"
+        f"🚨 <b>{STRATEGY_TITLE}</b>\n"
+        f"العملة: <b>{safe(symbol)}</b>\n"
         f"الاتجاه: <b>{direction}</b> | التقييم: <b>{s['score']}/100</b>\n"
         f"نوع الخطة: <b>{safe(mode_lbl)}</b>\n"
         f"منطقة الدخول: <code>{fmt_price(s['entry_low'])} - {fmt_price(s['entry_high'])}</code>\n"
         f"وقف الخسارة: <code>{fmt_price(s['stop_loss'])}</code> ({s['stop_pct']:.2f}%)\n"
-        f"الهدف الأول (TP1): <code>{fmt_price(s['tp1'])}</code>\n"
-        f"الهدف الثاني (TP2 Swing): <code>{fmt_price(s['tp2'])}</code>\n"
-        f"الهدف الثالث (TP3): <code>{fmt_price(s['tp3'])}</code>\n"
+        f"TP1: <code>{fmt_price(s['tp1'])}</code>\n"
+        f"TP2 (Swing): <code>{fmt_price(s['tp2'])}</code>\n"
+        f"TP3: <code>{fmt_price(s['tp3'])}</code>\n"
         f"R:R إلى TP2: <b>1:{s['rr_ratio_num']:.2f}</b>\n"
         f"• <b>شرح الخطة:</b>\n"
-        f"  - الاتجاه: 1D {safe(s['trend_1d'])} | 4H {safe(s['trend_4h'])} (منع تعارض 1D)\n"
+        f"  - الاتجاه: 1D {safe(s['trend_1d'])} | 4H {safe(s['trend_4h'])}\n"
         f"  - التأكيد: 15M {safe(s['structure_15m'])}\n"
         f"  - السيولة: 24س ~{vol_m:.2f}M USDT | RVOL: {s['rvol']:.2f}x\n"
         f"  - الزخم: RSI {s.get('rsi', 0):.1f} | ADX {s.get('adx', 0):.1f}\n"
@@ -385,7 +386,7 @@ def handle_text(text, chat_id):
     lower = cmd.lower()
     if lower in ("/start", "start", "/help"):
         tg(
-            "أهلاً بك في MY EXPERT AI REGIME PRO\n"
+            f"أهلاً بك في {STRATEGY_TITLE}\n"
             "/scan — فحص السوق\n"
             "/positions — الصفقات الافتراضية المفتوحة\n"
             "/stats — الأداء\n"
