@@ -9,8 +9,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger('MY_EXPERT_MTF')
 app = Flask(__name__)
 
-STRATEGY_NAME = 'SMC_SWEEP_SD_PULLBACK'
-STRATEGY_TITLE = 'MY EXPERT SMC SWEEP + CHoCH + S/D PULLBACK (4H/1H)'
+STRATEGY_NAME = 'AI_REGIME_PULLBACK'
+STRATEGY_TITLE = 'MY EXPERT AI REGIME & PULLBACK (4H/1H)'
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '').strip()
@@ -25,15 +25,15 @@ ENABLE_BACKGROUND_WORKERS = os.getenv('ENABLE_BACKGROUND_WORKERS', '1').strip().
 bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
 sess = requests.Session()
 
-# إعدادات التشديد الافتراضية داخل الكود (مع إمكانية تجاوزها من Render)
-BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '75'))
-AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '75'))
-MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '8.0'))
+# إعدادات الاستراتيجية المعتمدة على الذكاء الاصطناعي (مع إمكانية تجاوزها من Render)
+BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '78'))
+AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '80'))
+MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '6.5'))
 ALLOW_COUNTER_TREND = os.getenv('ALLOW_COUNTER_TREND', '0').strip().lower() in ('1', 'true', 'yes')
 LONG_ONLY = os.getenv('LONG_ONLY', '0').strip().lower() in ('1', 'true', 'yes')
 MAX_AUTO_SIGNALS = max(3, int(os.getenv('MAX_AUTO_SIGNALS', '4')))
 
-# إلغاء شرط السيولة والاعتماد على التحليل الفني
+# إلغاء شرط السيولة والاعتماد على التحليل الفني + AI
 MIN_LIQUIDITY_USD = 0.0
 ENTRY_MIN_LIQUIDITY_USD = 0.0
 PREFERRED_LIQUIDITY_USD = 0.0
@@ -151,6 +151,22 @@ def init_db():
         last_id INTEGER NOT NULL UNIQUE, message TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'PENDING', created REAL NOT NULL
     )''')
+
+
+def adaptive_direction_penalty(direction):
+    """Raise required score after consecutive losses in the same direction."""
+    rows = q(
+        'SELECT outcome FROM history WHERE direction=? ORDER BY id DESC LIMIT 3',
+        (direction,)
+    )
+    if not rows:
+        return 0
+    losses = sum(1 for r in rows if r['outcome'] == 'LOSS')
+    if losses >= 3:
+        return 12
+    if losses == 2:
+        return 8
+    return 0
 
 
 def prepare_performance_report():
@@ -419,16 +435,22 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
             for stage in STAGE_NAMES:
                 if diag.get(stage):
                     counts[stage] += 1
-        if direction not in ('LONG', 'SHORT') or score < req_score or not sig:
+        if direction not in ('LONG', 'SHORT') or not sig:
             if is_single_manual:
                 why = (sig or {}).get('reason', 'لا يوجد إعداد مكتمل')
                 tg(f'{b}: لا توجد صفقة مؤكدة حالياً. التقييم {score}/100. السبب: {why}', chat)
             return False
+        penalty = 0 if manual else adaptive_direction_penalty(direction)
+        effective_req = min(98, req_score + penalty)
+        if score < effective_req:
+            if is_single_manual:
+                tg(f'{b}: التقييم {score}/100 أقل من الحد المطلوب ({effective_req}/100).', chat)
+            return False
         risk = float(details.get('risk_pct') or 0)
         if risk <= 0 or risk > MAX_STOP_PCT or len(sig.get('take_profits') or []) < 3:
             return False
-        rr = float(sig.get('rr_ratio_num') or 1.75)
-        if rr < 1.75:
+        rr = float(sig.get('rr_ratio_num') or 1.85)
+        if rr < 1.85:
             return False
         live = t['price'] or closed_px
         sl = float(sig['stop_loss'])
@@ -440,7 +462,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
         if live < band_low - band_tol or live > band_high + band_tol:
             if is_single_manual:
                 tg(
-                    f'{b}: الإعداد مؤكد فنياً لكن السعر الحالي خارج نطاق الدخول؛ لم يتم إرسال توصية متأخرة. '
+                    f'{b}: الإعداد مؤكد بالذكاء الاصطناعي لكن السعر خارج نطاق الدخول؛ تم تجنب دخول متأخر. '
                     f'السعر {live:.8g} / النطاق {band_low:.8g}–{band_high:.8g}.',
                     chat
                 )
@@ -458,11 +480,11 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
         fmt = lambda x: f'{float(x):.{d}f}'
         msg = (
             f'⚡ <b>{STRATEGY_TITLE} — {direction}</b>\n━━━━━━━━━━━━━━━━━━\n'
-            f'💎 <b>{b}/USDT</b> | السعر: <code>{fmt(live)}</code>\n⭐ التقييم: <code>{score}/100</code>\n'
+            f'💎 <b>{b}/USDT</b> | السعر: <code>{fmt(live)}</code>\n⭐ التقييم: <code>{score}/100</code> (الحد {effective_req})\n'
             f'🧭 <code>{details.get("regime","MTF")}</code>\n📍 الدخول: <code>{fmt(band_low)} - {fmt(band_high)}</code>\n'
             f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
             f'🥇 TP1: <code>{fmt(tp[0])}</code>\n🥈 TP2: <code>{fmt(tp[1])}</code>\n🏆 TP3: <code>{fmt(tp[2])}</code>\n'
-            f'⚖️ TP2 R:R: <code>{sig.get("rr_ratio","1 : 1.75")}</code>\n'
+            f'⚖️ TP2 R:R: <code>{sig.get("rr_ratio","1 : 1.85")}</code>\n'
             f'🧩 نموذج الدخول: <code>{details.get("entry_model", sig.get("setup_type", STRATEGY_NAME))}</code>\n'
             f'🧠 {sig.get("reason","")}'
         )
