@@ -46,6 +46,14 @@ COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "7200"))
 POLL_TELEGRAM = os.getenv("POLL_TELEGRAM", "1") == "1"
 WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
 
+# Hard strategy rules flags
+BLOCK_1D_CONFLICT = os.getenv("BLOCK_1D_CONFLICT", "1") == "1"
+REQUIRE_1D_ALIGNMENT = os.getenv("REQUIRE_1D_ALIGNMENT", "0") == "1"
+REQUIRE_15M_CONFIRMATION = os.getenv("REQUIRE_15M_CONFIRMATION", "1") == "1"
+REQUIRE_RVOL_FILTER = os.getenv("REQUIRE_RVOL_FILTER", "1") == "1"
+MIN_RR2 = float(os.getenv("MIN_RR2", "2.0"))
+SWING_LOOKBACK = int(os.getenv("SWING_LOOKBACK", "24"))
+
 exchange = ccxt.bingx({
     "apiKey": os.getenv("BINGX_API_KEY", ""),
     "secret": os.getenv("BINGX_API_SECRET", ""),
@@ -60,9 +68,16 @@ engine = StrategyEngine(
     preferred_liquidity_usd=PREFERRED_LIQUIDITY_USD,
     risk_per_trade=RISK_PER_TRADE, long_only=LONG_ONLY,
     allow_counter_trend=ALLOW_COUNTER_TREND,
+    block_1d_conflict=BLOCK_1D_CONFLICT,
+    require_1d_alignment=REQUIRE_1D_ALIGNMENT,
+    require_15m_confirmation=REQUIRE_15M_CONFIRMATION,
+    require_rvol_filter=REQUIRE_RVOL_FILTER,
+    min_rr2=MIN_RR2,
+    swing_lookback=SWING_LOOKBACK,
 )
 
 db_lock = threading.RLock()
+signal_lock = threading.Lock()
 seen_updates = deque(maxlen=1000)
 last_signal = {}
 boot_lock = threading.Lock()
@@ -110,9 +125,16 @@ def tg(text, chat_id=None):
         log.info("Telegram not configured; message: %s", text[:300])
         return False
     try:
-        r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-            data={"chat_id": target, "text": text, "parse_mode": "HTML",
-                  "disable_web_page_preview": True}, timeout=15)
+        r = requests.post(
+            f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+            data={
+                "chat_id": target,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
         data = r.json()
         return bool(r.ok and data.get("ok"))
     except Exception:
@@ -148,9 +170,10 @@ def markets_usdt():
 def btc_context():
     try:
         rows = candles("BTC/USDT:USDT", "4h", 80)
-        if len(rows) < 55: return None, None
+        if len(rows) < 55:
+            return None, None
         closes = [float(x[4]) for x in rows[:-1]]
-        return closes[-1] > sum(closes[-21:])/21, closes
+        return closes[-1] > sum(closes[-21:]) / 21, closes
     except Exception:
         return None, None
 
@@ -165,10 +188,20 @@ def active_symbol(symbol):
 
 def fmt_price(x):
     x = float(x)
-    if x >= 100: return f"{x:.3f}"
-    if x >= 1: return f"{x:.5f}"
-    if x >= 0.01: return f"{x:.7f}"
+    if x >= 100:
+        return f"{x:.3f}"
+    if x >= 1:
+        return f"{x:.5f}"
+    if x >= 0.01:
+        return f"{x:.7f}"
     return f"{x:.10f}"
+
+
+def rules_summary_text():
+    rvol_floor = max(MIN_RVOL, 0.85) if REQUIRE_RVOL_FILTER else MIN_RVOL
+    d1_rule = "توافق 1D إجباري" if REQUIRE_1D_ALIGNMENT else ("منع تعارض 1D" if BLOCK_1D_CONFLICT else "1D مرن")
+    m15_rule = "تأكيد 15M إجباري" if REQUIRE_15M_CONFIRMATION else "15M اختياري"
+    return f"{d1_rule} | {m15_rule} | RVOL>={rvol_floor:.2f}x | TP2 Swing>={MIN_RR2:.1f}R"
 
 
 def signal_text(symbol, s):
@@ -182,12 +215,13 @@ def signal_text(symbol, s):
         f"سعر التحليل: <code>{fmt_price(s['entry_price'])}</code>\n"
         f"وقف الخسارة: <code>{fmt_price(s['stop_loss'])}</code> ({s['stop_pct']:.2f}%)\n"
         f"TP1: <code>{fmt_price(s['tp1'])}</code>\n"
-        f"TP2: <code>{fmt_price(s['tp2'])}</code>\n"
+        f"TP2 (Swing): <code>{fmt_price(s['tp2'])}</code>\n"
         f"TP3: <code>{fmt_price(s['tp3'])}</code>\n"
         f"R:R إلى TP2: <b>1:{s['rr_ratio_num']:.2f}</b>\n"
         f"1D: {safe(s['trend_1d'])} | 4H: {safe(s['trend_4h'])}\n"
         f"15M: {safe(s['structure_15m'])}\n"
         f"الحجم النسبي: {s['rvol']:.2f}x\n"
+        f"القيود: <i>{safe(rules_summary_text())}</i>\n"
         f"<i>إشارة تحليلية فقط — البوت لا ينفذ صفقات.</i>"
     )
 
@@ -209,22 +243,24 @@ def analyze_symbol(symbol, chat_id=None, auto=False, btc_bullish=None):
         m15 = candles(symbol, "15m", 230)
         sig = engine.analyze_multi_timeframe(
             symbol, d1, h4, h1, m15, current_price=live,
-            btc_bullish=btc_bullish, volume_24h_usd=vol_usd)
+            btc_bullish=btc_bullish, volume_24h_usd=vol_usd,
+        )
         if not sig.get("valid"):
             return None
         threshold = AUTO_MIN_SCORE if auto else BASE_MIN_SCORE
         if int(sig["score"]) < threshold:
             return None
-        # Use the same strategy entry for stored position, RR and target calculations.
         entry = float(sig["entry_price"])
-        if abs(live-entry)/entry > float(os.getenv("ENTRY_MAX_DEVIATION_PCT", "1.0"))/100:
+        if abs(live - entry) / entry > float(os.getenv("ENTRY_MAX_DEVIATION_PCT", "1.0")) / 100:
             return None
         if active_symbol(symbol) or active_count() >= MAX_POSITIONS:
             return None
         now = int(time.time())
-        last = last_signal.get(symbol, 0)
-        if auto and now-last < COOLDOWN_SECONDS:
-            return None
+        with signal_lock:
+            last = last_signal.get(symbol, 0)
+            if auto and now - last < COOLDOWN_SECONDS:
+                return None
+            last_signal[symbol] = now
         risk = engine.calculate_risk_management(entry, sig["stop_loss"])
         if not risk.get("valid"):
             return None
@@ -233,7 +269,6 @@ def analyze_symbol(symbol, chat_id=None, auto=False, btc_bullish=None):
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
           (pos_id, symbol, sig["direction"], entry, sig["stop_loss"], sig["tp1"],
            sig["tp2"], sig["tp3"], "NEW", now, sig["score"], risk["position_size"]))
-        last_signal[symbol] = now
         tg(signal_text(symbol, sig), chat_id)
         return sig
     except Exception as e:
@@ -271,15 +306,14 @@ def run_scan(chat_id=None, auto=False, requested_symbol=None):
 def close_position(p, exit_price, result):
     entry = float(p["entry"])
     direction = p["direction"]
-    ret = ((exit_price-entry)/entry*100) if direction == "LONG" else ((entry-exit_price)/entry*100)
-    # Approximate virtual scale-out PnL, excluding fees/slippage.
+    ret = ((exit_price - entry) / entry * 100) if direction == "LONG" else ((entry - exit_price) / entry * 100)
     stage = p["stage"]
     if result == "TP3":
-        pnl = 0.25*abs((float(p["tp1"])-entry)/entry*100) + 0.35*abs((float(p["tp2"])-entry)/entry*100) + 0.40*abs((float(p["tp3"])-entry)/entry*100)
+        pnl = 0.25 * abs((float(p["tp1"]) - entry) / entry * 100) + 0.35 * abs((float(p["tp2"]) - entry) / entry * 100) + 0.40 * abs((float(p["tp3"]) - entry) / entry * 100)
     elif stage == "TP2":
-        pnl = 0.25*abs((float(p["tp1"])-entry)/entry*100) + 0.35*abs((float(p["tp2"])-entry)/entry*100) + 0.40*ret
+        pnl = 0.25 * abs((float(p["tp1"]) - entry) / entry * 100) + 0.35 * abs((float(p["tp2"]) - entry) / entry * 100) + 0.40 * ret
     elif stage == "TP1":
-        pnl = 0.25*abs((float(p["tp1"])-entry)/entry*100) + 0.75*ret
+        pnl = 0.25 * abs((float(p["tp1"]) - entry) / entry * 100) + 0.75 * ret
     else:
         pnl = ret
     q("INSERT INTO history(id,symbol,direction,entry,exit,pnl_pct,result,closed_at,score) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -305,12 +339,10 @@ def monitor_positions():
                 close_position(p, px, "TP3")
                 tg(f"🏁 تحقق TP3 — إغلاق افتراضي كامل لـ {safe(p['symbol'])}.")
             elif t2 and stage != "TP2":
-                q("UPDATE positions SET stage='TP2', stop=? WHERE id=?",
-                  (p["tp1"], p["id"]))
+                q("UPDATE positions SET stage='TP2', stop=? WHERE id=?", (p["tp1"], p["id"]))
                 tg(f"🎯 تحقق TP2 لـ {safe(p['symbol'])}. تم رفع الوقف الافتراضي إلى TP1.")
             elif t1 and stage == "NEW":
-                q("UPDATE positions SET stage='TP1', stop=? WHERE id=?",
-                  (p["entry"], p["id"]))
+                q("UPDATE positions SET stage='TP1', stop=? WHERE id=?", (p["entry"], p["id"]))
                 tg(f"🎯 تحقق TP1 لـ {safe(p['symbol'])}. تم نقل الوقف الافتراضي للتعادل.")
         except Exception as e:
             log.warning("Monitor %s failed: %s", p["symbol"], e)
@@ -325,11 +357,13 @@ def performance_report():
     if total - int(state["last_report_count"]) < 10:
         return
     wins = sum(1 for x in rows if float(x["pnl_pct"]) > 0)
-    avg = sum(float(x["pnl_pct"]) for x in rows)/len(rows)
-    body = (f"📊 تقرير آخر 10 صفقات الافتراضية\n"
-            f"الرابحة: {wins}/10\n"
-            f"متوسط العائد: {avg:.2f}%\n"
-            f"تنبيه: النتائج افتراضية ولا تشمل الرسوم والانزلاق.")
+    avg = sum(float(x["pnl_pct"]) for x in rows) / len(rows)
+    body = (
+        f"📊 تقرير آخر 10 صفقات الافتراضية\n"
+        f"الرابحة: {wins}/10\n"
+        f"متوسط العائد: {avg:.2f}%\n"
+        f"تنبيه: النتائج افتراضية ولا تشمل الرسوم والانزلاق."
+    )
     q("INSERT INTO report_outbox(body,sent) VALUES(?,0)", (body,))
     q("UPDATE report_state SET last_report_count=? WHERE id=1", (total,))
     for item in q("SELECT * FROM report_outbox WHERE sent=0", fetch=True):
@@ -343,13 +377,22 @@ def handle_text(text, chat_id):
     cmd = text.strip()
     lower = cmd.lower()
     if lower in ("/start", "start", "/help"):
-        tg("أهلاً بك في MY EXPERT AI REGIME PRO\n/scan — فحص السوق\n/positions — الصفقات الافتراضية المفتوحة\n/stats — الأداء\n/health — حالة الخدمة\nأرسل رمزاً مثل BTC/USDT:USDT لتحليله.", chat_id)
+        tg(
+            "أهلاً بك في MY EXPERT AI REGIME PRO\n"
+            "/scan — فحص السوق\n"
+            "/positions — الصفقات الافتراضية المفتوحة\n"
+            "/stats — الأداء\n"
+            "/health — حالة الخدمة\n"
+            "أرسل رمزاً مثل BTC/USDT:USDT لتحليله.",
+            chat_id,
+        )
     elif lower in ("/scan", "scan", "ابدأ"):
         threading.Thread(target=run_scan, args=(chat_id, False, None), daemon=True).start()
     elif lower in ("/positions", "positions"):
         rows = q("SELECT * FROM positions ORDER BY opened_at DESC", fetch=True)
         if not rows:
-            tg("لا توجد صفقات افتراضية مفتوحة.", chat_id); return
+            tg("لا توجد صفقات افتراضية مفتوحة.", chat_id)
+            return
         lines = ["📌 الصفقات الافتراضية المفتوحة:"]
         for p in rows:
             lines.append(f"{safe(p['symbol'])} {p['direction']} | Entry {fmt_price(p['entry'])} | SL {fmt_price(p['stop'])} | {p['stage']}")
@@ -358,7 +401,14 @@ def handle_text(text, chat_id):
         rows = q("SELECT COUNT(*) n, SUM(CASE WHEN pnl_pct>0 THEN 1 ELSE 0 END) w, AVG(pnl_pct) a FROM history", fetch=True)[0]
         tg(f"📊 الصفقات المغلقة: {rows['n'] or 0}\nالرابحة: {rows['w'] or 0}\nمتوسط العائد: {float(rows['a'] or 0):.2f}%", chat_id)
     elif lower in ("/health", "health"):
-        tg(f"الخدمة تعمل ✅\nالاستراتيجية: {STRATEGY_TITLE}\nالصفقات المفتوحة: {active_count()}\nSignal-only: نعم", chat_id)
+        tg(
+            f"الخدمة تعمل ✅\n"
+            f"الاستراتيجية: {STRATEGY_TITLE}\n"
+            f"القيود: {safe(rules_summary_text())}\n"
+            f"الصفقات المفتوحة: {active_count()}\n"
+            f"Signal-only: نعم",
+            chat_id,
+        )
     elif cmd.startswith("/"):
         tg("أمر غير معروف. استخدم /scan أو /positions أو /stats أو /health.", chat_id)
     else:
@@ -369,7 +419,8 @@ def handle_text(text, chat_id):
             elif ":USDT" not in symbol:
                 symbol = symbol + ":USDT"
             if symbol not in exchange.load_markets():
-                tg("رمز غير معروف في عقود BingX USDT Futures.", chat_id); return
+                tg("رمز غير معروف في عقود BingX USDT Futures.", chat_id)
+                return
             threading.Thread(target=run_scan, args=(chat_id, False, symbol), daemon=True).start()
         except Exception as e:
             tg(f"تعذر التحقق من الرمز: {safe(e)}", chat_id)
@@ -382,15 +433,21 @@ def telegram_polling():
     while True:
         try:
             params = {"timeout": 25}
-            if offset is not None: params["offset"] = offset
-            response = requests.get(f"https://api.telegram.org/bot{TOKEN}/getUpdates",
-                                    params=params, timeout=35)
+            if offset is not None:
+                params["offset"] = offset
+            response = requests.get(
+                f"https://api.telegram.org/bot{TOKEN}/getUpdates",
+                params=params,
+                timeout=35,
+            )
             data = response.json()
             if not data.get("ok"):
-                time.sleep(5); continue
+                time.sleep(5)
+                continue
             for update in data.get("result", []):
                 offset = update["update_id"] + 1
-                if update["update_id"] in seen_updates: continue
+                if update["update_id"] in seen_updates:
+                    continue
                 seen_updates.append(update["update_id"])
                 msg = update.get("message") or update.get("edited_message")
                 if msg and msg.get("text"):
@@ -415,24 +472,26 @@ def worker_loop():
 def bootstrap():
     global bootstrapped, worker_started
     with boot_lock:
-        if bootstrapped: return
+        if bootstrapped:
+            return
         init_db()
         bootstrapped = True
         if ENABLE_BACKGROUND_WORKERS and not worker_started:
             worker_started = True
-            threading.Thread(target=worker_loop, daemon=True, name="scan-monitor").start()
+            if not DISABLE_SCHEDULER:
+                threading.Thread(target=worker_loop, daemon=True, name="scan-monitor").start()
             if TOKEN and POLL_TELEGRAM and not os.getenv("WEBHOOK_URL"):
                 threading.Thread(target=telegram_polling, daemon=True, name="telegram-poll").start()
 
 
 @app.route("/", methods=["GET"])
 def home():
-    return jsonify({"ok": True, "name": STRATEGY_TITLE, "signal_only": True})
+    return jsonify({"ok": True, "name": STRATEGY_TITLE, "signal_only": True, "rules": rules_summary_text()})
 
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"ok": True, "strategy": STRATEGY_NAME, "open_positions": active_count()})
+    return jsonify({"ok": True, "strategy": STRATEGY_NAME, "open_positions": active_count(), "rules": rules_summary_text()})
 
 
 @app.route("/telegram", methods=["POST"])
@@ -442,7 +501,10 @@ def telegram_webhook():
     update = request.get_json(silent=True) or {}
     msg = update.get("message") or update.get("edited_message")
     if msg and msg.get("text"):
-        handle_text(msg["text"], msg.get("chat", {}).get("id"))
+        chat_id = msg.get("chat", {}).get("id")
+        if ALLOWED and str(chat_id) not in ALLOWED:
+            return jsonify({"ok": False}), 403
+        handle_text(msg["text"], chat_id)
     return jsonify({"ok": True})
 
 
