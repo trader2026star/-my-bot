@@ -256,6 +256,7 @@ class StrategyEngine:
             'entry_low': min(zone_low, zone_high), 'entry_high': max(zone_low, zone_high),
             'entry_price': entry, 'stop_loss': sl, 'take_profits': tps,
             'risk_pct': risk_pct, 'rr_ratio': f'1 : {rr:.2f}', 'rr_ratio_num': rr,
+            'rvol': round(float(rvol), 2),
             'reasons': reasons, 'rejects': rejects,
             'bias': f'AI {ai_prob:.0f}% | 4H {h4_bias}', 'setup_type': 'AI_REGIME_PULLBACK',
             'adx': adx,
@@ -326,12 +327,14 @@ class StrategyEngine:
             'setup_type': best['setup_type'], 'mtf_summary': best['bias'],
             'confirmation_evidence': '، '.join(best['reasons']),
             'structure_source': best['diagnostics']['structure_source'],
-            'entry_model': best['setup_type']
+            'entry_model': best['setup_type'],
+            'rvol': best.get('rvol', 0.0),
         }
         payload = {
             'signal_id': uuid.uuid4().hex[:16], 'direction': best['direction'], 'score': best['score'],
             'entry_low': best['entry_low'], 'entry_high': best['entry_high'], 'entry_price': best['entry_price'],
             'stop_loss': best['stop_loss'], 'take_profits': best['take_profits'], 'rr_ratio': best['rr_ratio'],
+            'rvol': best.get('rvol', 0.0),
             'reason': ' | '.join(best['reasons']), 'details': {**detail, 'diagnostics': best['diagnostics']},
             'setup_type': best['setup_type']
         }
