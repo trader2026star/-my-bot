@@ -3,9 +3,8 @@ Local rule-based scoring engine. No paid AI/API calls and never submits orders.
 Timeframes: 1D regime, 4H bias, 1H pullback/setup, 15M trigger.
 """
 import logging
-import math
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -20,7 +19,15 @@ class StrategyEngine:
         allow_counter_trend=False, min_adx=16.0, min_rvol=0.85,
         min_liquidity_usd=0.0, entry_min_liquidity_usd=0.0,
         preferred_liquidity_usd=0.0, max_pump_extension_pct=250.0,
-        long_only=False, **kwargs
+        long_only=False,
+        # Hard enforcement flags for the 4 requested rules
+        block_1d_conflict=True,
+        require_1d_alignment=False,
+        require_15m_confirmation=True,
+        require_rvol_filter=True,
+        min_rr2=2.0,
+        swing_lookback=24,
+        **kwargs
     ):
         self.capital = float(capital)
         self.risk_per_trade = float(risk_per_trade)
@@ -36,6 +43,13 @@ class StrategyEngine:
         self.preferred_liquidity_usd = float(preferred_liquidity_usd)
         self.max_pump_extension_pct = float(max_pump_extension_pct)
         self.long_only = bool(long_only)
+
+        self.block_1d_conflict = bool(block_1d_conflict)
+        self.require_1d_alignment = bool(require_1d_alignment)
+        self.require_15m_confirmation = bool(require_15m_confirmation)
+        self.require_rvol_filter = bool(require_rvol_filter)
+        self.min_rr2 = float(min_rr2)
+        self.swing_lookback = int(swing_lookback)
 
     @staticmethod
     def prepare_dataframe(data):
@@ -118,10 +132,82 @@ class StrategyEngine:
                 return True, "شمعة رفض هابطة"
         return False, "لا يوجد كسر أو تأكيد هيكلي واضح"
 
+    @staticmethod
+    def _extract_swing_levels(df: pd.DataFrame, direction: str, lookback: int = 24) -> List[float]:
+        """Extract fractal swing highs (for LONG) or swing lows (for SHORT) excluding the latest bar."""
+        if df is None or len(df) < 5:
+            return []
+        sub = df.iloc[:-1].tail(max(lookback, 6)).reset_index(drop=True)
+        highs = sub["high"].to_numpy(dtype=float)
+        lows = sub["low"].to_numpy(dtype=float)
+        levels: List[float] = []
+
+        if direction == "LONG":
+            for i in range(1, len(highs) - 1):
+                if highs[i] >= highs[i - 1] and highs[i] >= highs[i + 1]:
+                    levels.append(float(highs[i]))
+            if not levels and len(highs) > 0:
+                levels.append(float(np.max(highs)))
+        else:
+            for i in range(1, len(lows) - 1):
+                if lows[i] <= lows[i - 1] and lows[i] <= lows[i + 1]:
+                    levels.append(float(lows[i]))
+            if not levels and len(lows) > 0:
+                levels.append(float(np.min(lows)))
+
+        return levels
+
+    def _swing_tp2(
+        self,
+        direction: str,
+        entry: float,
+        risk: float,
+        h1: pd.DataFrame,
+        d1: Optional[pd.DataFrame] = None,
+    ) -> Tuple[Optional[float], Optional[float], str]:
+        """Find a real swing level for TP2 with R:R >= self.min_rr2."""
+        min_target_dist = risk * self.min_rr2
+        candidates: List[float] = []
+
+        h1_swings = self._extract_swing_levels(h1, direction, lookback=self.swing_lookback)
+        for lvl in h1_swings:
+            if direction == "LONG" and (lvl - entry) >= min_target_dist:
+                candidates.append(lvl)
+            elif direction == "SHORT" and (entry - lvl) >= min_target_dist:
+                candidates.append(lvl)
+
+        # Fallback to 1D swing levels if 1H swings don't reach >= min_rr2
+        if not candidates and d1 is not None:
+            d1_swings = self._extract_swing_levels(d1, direction, lookback=min(self.swing_lookback, 15))
+            for lvl in d1_swings:
+                if direction == "LONG" and (lvl - entry) >= min_target_dist:
+                    candidates.append(lvl)
+                elif direction == "SHORT" and (entry - lvl) >= min_target_dist:
+                    candidates.append(lvl)
+
+        if not candidates:
+            return None, None, "لا يوجد مستوى Swing حقيقي يحقق عائد >= 2R لـ TP2"
+
+        if direction == "LONG":
+            tp2 = min(candidates)  # Nearest valid swing high >= 2R
+            rr2 = (tp2 - entry) / risk
+        else:
+            tp2 = max(candidates)  # Nearest valid swing low >= 2R
+            rr2 = (entry - tp2) / risk
+
+        return float(tp2), float(rr2), f"TP2 Swing ({tp2:.5f}, R:R 1:{rr2:.2f})"
+
     def _evaluate(self, direction, d1, h4, h1, m15, volume_24h_usd=None, btc_bullish=None):
         a, b, c, t = d1.iloc[-1], h4.iloc[-1], h1.iloc[-1], m15.iloc[-1]
         trend1d, trend4h = self._trend(a), self._trend(b)
         reasons, score = [], 50
+
+        # 1) Prevent 1D conflict
+        opposite_1d = (direction == "LONG" and trend1d == "SHORT") or (direction == "SHORT" and trend1d == "LONG")
+        if self.block_1d_conflict and opposite_1d:
+            return None, f"منع تعارض 1D: الاتجاه اليومي {trend1d} يعاكس {direction}"
+        if self.require_1d_alignment and trend1d != direction:
+            return None, f"اشتراط توافق 1D: الاتجاه اليومي {trend1d} وليس {direction}"
 
         if trend1d == direction:
             score += 12; reasons.append("اتجاه 1D متوافق")
@@ -165,12 +251,22 @@ class StrategyEngine:
         else:
             score -= 5; reasons.append("قوة الاتجاه ضعيفة")
 
-        if c.rvol >= self.min_rvol:
-            score += 5; reasons.append(f"حجم نسبي جيد {c.rvol:.2f}x")
+        # 2) Reject relative volume < 0.85x
+        effective_min_rvol = max(self.min_rvol, 0.85) if self.require_rvol_filter else self.min_rvol
+        rvol_val = float(c.rvol)
+        if self.require_rvol_filter and rvol_val < effective_min_rvol:
+            return None, f"رفض الحجم النسبي: {rvol_val:.2f}x أقل من {effective_min_rvol:.2f}x"
+
+        if rvol_val >= effective_min_rvol:
+            score += 5; reasons.append(f"حجم نسبي جيد {rvol_val:.2f}x")
         else:
             score -= 5; reasons.append("الحجم النسبي ضعيف")
 
+        # 3) Require 15M structural confirmation
         structure_ok, structure_text = self._structure(m15, direction)
+        if self.require_15m_confirmation and not structure_ok:
+            return None, f"رفض بدون تأكيد 15M: {structure_text}"
+
         if structure_ok:
             score += 13; reasons.append("تأكيد 15M: " + structure_text)
         else:
@@ -201,25 +297,35 @@ class StrategyEngine:
         if direction == "LONG":
             structural = float(recent.low.min())
             stop = structural - atr*0.25
-            risk = entry-stop
-            if risk <= 0: return None, "وقف الخسارة غير صالح"
-            tp1, tp2, tp3 = entry+risk*1.0, entry+risk*2.0, entry+risk*3.0
+            risk = entry - stop
+            if risk <= 0:
+                return None, "وقف الخسارة غير صالح"
+            tp2, rr2, swing_note = self._swing_tp2(direction, entry, risk, h1, d1)
+            if tp2 is None or rr2 is None:
+                return None, swing_note
+            tp1 = entry + risk * 1.0
+            tp3 = max(tp2 + risk * 1.0, entry + risk * 3.0)
         else:
             structural = float(recent.high.max())
             stop = structural + atr*0.25
-            risk = stop-entry
-            if risk <= 0: return None, "وقف الخسارة غير صالح"
-            tp1, tp2, tp3 = entry-risk*1.0, entry-risk*2.0, entry-risk*3.0
+            risk = stop - entry
+            if risk <= 0:
+                return None, "وقف الخسارة غير صالح"
+            tp2, rr2, swing_note = self._swing_tp2(direction, entry, risk, h1, d1)
+            if tp2 is None or rr2 is None:
+                return None, swing_note
+            tp1 = entry - risk * 1.0
+            tp3 = min(tp2 - risk * 1.0, entry - risk * 3.0)
 
         stop_pct = risk / entry * 100
-        rr2 = abs(tp2-entry) / risk
         if stop_pct > self.max_stop_pct:
             return None, f"وقف الخسارة {stop_pct:.2f}% يتجاوز الحد {self.max_stop_pct:.2f}%"
         if stop_pct < 0.25:
             return None, "وقف الخسارة ضيق جداً ومعرض لضوضاء السوق"
-        if rr2 < 1.95:
-            return None, "العائد إلى المخاطرة للهدف الثاني أقل من 1:2"
+        if rr2 < self.min_rr2:
+            return None, f"العائد إلى المخاطرة للهدف الثاني ({rr2:.2f}R) أقل من {self.min_rr2:.2f}R"
 
+        reasons.append(swing_note)
         score = max(0, min(100, int(round(score))))
         result = {
             "signal_id": str(uuid.uuid4())[:8],
@@ -228,7 +334,7 @@ class StrategyEngine:
             "entry_high": max(entry, ema_ref), "stop_loss": stop,
             "tp1": tp1, "tp2": tp2, "tp3": tp3,
             "stop_pct": stop_pct, "rr_ratio": f"1 : {rr2:.2f}",
-            "rr_ratio_num": rr2, "rvol": float(c.rvol),
+            "rr_ratio_num": rr2, "rvol": rvol_val,
             "atr": atr, "trend_1d": trend1d, "trend_4h": trend4h,
             "structure_15m": structure_text,
             "reasons": reasons, "strategy": "AI_REGIME_PRO",
@@ -236,7 +342,8 @@ class StrategyEngine:
                 "d1": trend1d, "h4": trend4h,
                 "h1_pullback_pct": distance_pct,
                 "trigger15m": structure_ok,
-                "adx": float(c.adx), "rvol": float(c.rvol),
+                "adx": float(c.adx), "rvol": rvol_val,
+                "rr2_swing": rr2,
             }
         }
         return result, None
@@ -256,15 +363,18 @@ class StrategyEngine:
 
         candidates = []
         directions = ["LONG"] if self.long_only else ["LONG", "SHORT"]
+        rejections = []
         for direction in directions:
             item, error = self._evaluate(direction, frames["1D"], frames["4H"],
                                          frames["1H"], frames["15M"],
                                          volume_24h_usd, btc_bullish)
             if item:
                 candidates.append(item)
+            elif error:
+                rejections.append(f"{direction}: {error}")
         if not candidates:
             return {"valid": False, "direction": "WAIT", "score": 0,
-                    "reason": "لم تكتمل شروط الدخول الهيكلية والاتجاهية",
+                    "reason": " | ".join(rejections) if rejections else "لم تكتمل شروط الدخول الهيكلية والاتجاهية",
                     "trend_1d": self._trend(frames["1D"].iloc[-1]),
                     "trend_4h": self._trend(frames["4H"].iloc[-1])}
         best = max(candidates, key=lambda x: x["score"])
