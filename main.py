@@ -45,6 +45,7 @@ ALLOW_COUNTER_TREND = os.getenv("ALLOW_COUNTER_TREND", "0") == "1"
 COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "7200"))
 POLL_TELEGRAM = os.getenv("POLL_TELEGRAM", "1") == "1"
 WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+RETEST_MAX_PCT = float(os.getenv("RETEST_MAX_PCT", "12.0"))
 
 # Hard strategy rules flags
 BLOCK_1D_CONFLICT = os.getenv("BLOCK_1D_CONFLICT", "1") == "1"
@@ -53,6 +54,7 @@ REQUIRE_15M_CONFIRMATION = os.getenv("REQUIRE_15M_CONFIRMATION", "1") == "1"
 REQUIRE_RVOL_FILTER = os.getenv("REQUIRE_RVOL_FILTER", "1") == "1"
 MIN_RR2 = float(os.getenv("MIN_RR2", "2.0"))
 SWING_LOOKBACK = int(os.getenv("SWING_LOOKBACK", "24"))
+ALLOW_PENDING_RETEST = os.getenv("ALLOW_PENDING_RETEST", "1") == "1"
 
 exchange = ccxt.bingx({
     "apiKey": os.getenv("BINGX_API_KEY", ""),
@@ -74,6 +76,8 @@ engine = StrategyEngine(
     require_rvol_filter=REQUIRE_RVOL_FILTER,
     min_rr2=MIN_RR2,
     swing_lookback=SWING_LOOKBACK,
+    allow_pending_retest=ALLOW_PENDING_RETEST,
+    retest_max_pct=RETEST_MAX_PCT,
 )
 
 db_lock = threading.RLock()
@@ -205,22 +209,24 @@ def rules_summary_text():
 
 
 def signal_text(symbol, s):
-    direction = "🟢 LONG" if s["direction"] == "LONG" else "🔴 SHORT"
+    direction = "🟢 BUY / LONG" if s["direction"] == "LONG" else "🔴 SHORT"
+    mode_lbl = "إعادة اختبار منطقة الدخول" if s.get("entry_mode") == "PENDING_RETEST" else "ارتداد/دخول مباشر"
+    vol_m = float(s.get("volume_24h_usd") or 0) / 1_000_000.0
     return (
-        f"🚨 <b>{STRATEGY_TITLE}</b>\n"
-        f"العملة: <b>{safe(symbol)}</b>\n"
-        f"الاتجاه: <b>{direction}</b>\n"
-        f"التقييم: <b>{s['score']}/100</b>\n"
-        f"الدخول: <code>{fmt_price(s['entry_low'])} - {fmt_price(s['entry_high'])}</code>\n"
-        f"سعر التحليل: <code>{fmt_price(s['entry_price'])}</code>\n"
+        f"🚨 <b>خطة تداول محكمة — {safe(symbol)}</b>\n"
+        f"الاتجاه: <b>{direction}</b> | التقييم: <b>{s['score']}/100</b>\n"
+        f"نوع الخطة: <b>{safe(mode_lbl)}</b>\n"
+        f"منطقة الدخول: <code>{fmt_price(s['entry_low'])} - {fmt_price(s['entry_high'])}</code>\n"
         f"وقف الخسارة: <code>{fmt_price(s['stop_loss'])}</code> ({s['stop_pct']:.2f}%)\n"
-        f"TP1: <code>{fmt_price(s['tp1'])}</code>\n"
-        f"TP2 (Swing): <code>{fmt_price(s['tp2'])}</code>\n"
-        f"TP3: <code>{fmt_price(s['tp3'])}</code>\n"
+        f"الهدف الأول (TP1): <code>{fmt_price(s['tp1'])}</code>\n"
+        f"الهدف الثاني (TP2 Swing): <code>{fmt_price(s['tp2'])}</code>\n"
+        f"الهدف الثالث (TP3): <code>{fmt_price(s['tp3'])}</code>\n"
         f"R:R إلى TP2: <b>1:{s['rr_ratio_num']:.2f}</b>\n"
-        f"1D: {safe(s['trend_1d'])} | 4H: {safe(s['trend_4h'])}\n"
-        f"15M: {safe(s['structure_15m'])}\n"
-        f"الحجم النسبي: {s['rvol']:.2f}x\n"
+        f"• <b>شرح الخطة:</b>\n"
+        f"  - الاتجاه: 1D {safe(s['trend_1d'])} | 4H {safe(s['trend_4h'])} (منع تعارض 1D)\n"
+        f"  - التأكيد: 15M {safe(s['structure_15m'])}\n"
+        f"  - السيولة: 24س ~{vol_m:.2f}M USDT | RVOL: {s['rvol']:.2f}x\n"
+        f"  - الزخم: RSI {s.get('rsi', 0):.1f} | ADX {s.get('adx', 0):.1f}\n"
         f"القيود: <i>{safe(rules_summary_text())}</i>\n"
         f"<i>إشارة تحليلية فقط — البوت لا ينفذ صفقات.</i>"
     )
@@ -251,7 +257,8 @@ def analyze_symbol(symbol, chat_id=None, auto=False, btc_bullish=None):
         if int(sig["score"]) < threshold:
             return None
         entry = float(sig["entry_price"])
-        if abs(live - entry) / entry > float(os.getenv("ENTRY_MAX_DEVIATION_PCT", "1.0")) / 100:
+        max_dev = RETEST_MAX_PCT if sig.get("entry_mode") == "PENDING_RETEST" else float(os.getenv("ENTRY_MAX_DEVIATION_PCT", "1.0"))
+        if abs(live - entry) / max(entry, 1e-12) > max_dev / 100.0:
             return None
         if active_symbol(symbol) or active_count() >= MAX_POSITIONS:
             return None
