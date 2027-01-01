@@ -25,15 +25,14 @@ ENABLE_BACKGROUND_WORKERS = os.getenv('ENABLE_BACKGROUND_WORKERS', '1').strip().
 bingx = ccxt.bingx({'enableRateLimit': True, 'timeout': 20000, 'options': {'defaultType': 'swap'}})
 sess = requests.Session()
 
-# إعدادات الاستراتيجية المعتمدة على الذكاء الاصطناعي (مع إمكانية تجاوزها من Render)
 BASE_MIN_SCORE = int(os.getenv('MIN_SIGNAL_SCORE', '78'))
 AUTO_MIN_SCORE = int(os.getenv('AUTO_MIN_SCORE', '80'))
 MAX_STOP_PCT = float(os.getenv('MAX_STOP_PCT', '6.5'))
+MIN_AUTO_RVOL = float(os.getenv('MIN_AUTO_RVOL', '0.85'))
 ALLOW_COUNTER_TREND = os.getenv('ALLOW_COUNTER_TREND', '0').strip().lower() in ('1', 'true', 'yes')
 LONG_ONLY = os.getenv('LONG_ONLY', '0').strip().lower() in ('1', 'true', 'yes')
 MAX_AUTO_SIGNALS = max(3, int(os.getenv('MAX_AUTO_SIGNALS', '4')))
 
-# إلغاء شرط السيولة والاعتماد على التحليل الفني + AI
 MIN_LIQUIDITY_USD = 0.0
 ENTRY_MIN_LIQUIDITY_USD = 0.0
 PREFERRED_LIQUIDITY_USD = 0.0
@@ -154,7 +153,6 @@ def init_db():
 
 
 def adaptive_direction_penalty(direction):
-    """Raise required score after consecutive losses in the same direction."""
     rows = q(
         'SELECT outcome FROM history WHERE direction=? ORDER BY id DESC LIMIT 3',
         (direction,)
@@ -170,7 +168,6 @@ def adaptive_direction_penalty(direction):
 
 
 def prepare_performance_report():
-    """Create durable, non-duplicating batches of exactly 10 newly closed trades."""
     with lock:
         c = db()
         try:
@@ -336,7 +333,6 @@ def btc_context():
 
 
 def discover_setup(sym, volume_24h_usd, h4_bars):
-    """Identify watch-only pre-breakout and confirmed early-breakout conditions."""
     try:
         df = engine._closed_df(engine.prepare_dataframe(h4_bars))
         if len(df) < 55:
@@ -446,16 +442,23 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
             if is_single_manual:
                 tg(f'{b}: التقييم {score}/100 أقل من الحد المطلوب ({effective_req}/100).', chat)
             return False
-        risk = float(details.get('risk_pct') or 0)
-        if risk <= 0 or risk > MAX_STOP_PCT or len(sig.get('take_profits') or []) < 3:
+        rvol_val = float(sig.get('rvol') or details.get('rvol') or 0.0)
+        if not manual and rvol_val and rvol_val < MIN_AUTO_RVOL:
+            return False
+        live = float(t['price'] or closed_px or 0.0)
+        sl = float(sig['stop_loss'])
+        entry = float(sig['entry_price'])
+        tp = list(sig['take_profits'])
+        if live <= 0 or len(tp) < 3:
+            return False
+        live_risk_pct = abs(live - sl) / max(live, 1e-12) * 100.0
+        if live_risk_pct <= 0 or live_risk_pct > MAX_STOP_PCT:
+            if is_single_manual:
+                tg(f'{b}: نسبة الوقف الفعلية ({live_risk_pct:.2f}%) خارج الحد المسموح ({MAX_STOP_PCT:.1f}%).', chat)
             return False
         rr = float(sig.get('rr_ratio_num') or 1.85)
         if rr < 1.85:
             return False
-        live = t['price'] or closed_px
-        sl = float(sig['stop_loss'])
-        entry = float(sig['entry_price'])
-        tp = list(sig['take_profits'])
         band_low = float(sig['entry_low'])
         band_high = float(sig['entry_high'])
         band_tol = max(live * ENTRY_BAND_TOL_PCT, 1e-12)
@@ -482,10 +485,10 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
             f'⚡ <b>{STRATEGY_TITLE} — {direction}</b>\n━━━━━━━━━━━━━━━━━━\n'
             f'💎 <b>{b}/USDT</b> | السعر: <code>{fmt(live)}</code>\n⭐ التقييم: <code>{score}/100</code> (الحد {effective_req})\n'
             f'🧭 <code>{details.get("regime","MTF")}</code>\n📍 الدخول: <code>{fmt(band_low)} - {fmt(band_high)}</code>\n'
-            f'🛑 الوقف: <code>{fmt(sl)}</code> ({risk:.2f}%)\n'
+            f'🛑 الوقف: <code>{fmt(sl)}</code> ({live_risk_pct:.2f}%)\n'
             f'🥇 TP1: <code>{fmt(tp[0])}</code>\n🥈 TP2: <code>{fmt(tp[1])}</code>\n🏆 TP3: <code>{fmt(tp[2])}</code>\n'
             f'⚖️ TP2 R:R: <code>{sig.get("rr_ratio","1 : 1.85")}</code>\n'
-            f'🧩 نموذج الدخول: <code>{details.get("entry_model", sig.get("setup_type", STRATEGY_NAME))}</code>\n'
+            f'🧩 نموذج الدخول: <code>{STRATEGY_NAME}</code>\n'
             f'🧠 {sig.get("reason","")}'
         )
         if tg(msg, chat):
@@ -493,7 +496,7 @@ def analyze(sym, chat=None, manual=False, counts=None, btc=None):
             sent_cache[key] = now
             q(
                 'INSERT OR REPLACE INTO positions VALUES(?,?,?,?,?,?,?,?,?,?)',
-                (sig.get('signal_id') or uuid.uuid4().hex[:16], b, direction, entry, sl, *tp[:3], 'NEW', now)
+                (sig.get('signal_id') or uuid.uuid4().hex[:16], b, direction, live, sl, *tp[:3], 'NEW', now)
             )
             if counts is not None:
                 counts['TOTAL'] += 1
@@ -595,7 +598,7 @@ def run_scan(chat=None):
         if chat:
             tg(
                 f'بدأ فحص {len(syms)} عقد Futures — {STRATEGY_TITLE}\n'
-                f'الحد: {AUTO_MIN_SCORE}/100 | الوقف: {MAX_STOP_PCT:.1f}% | '
+                f'الحد: {AUTO_MIN_SCORE}/100 | الوقف: {MAX_STOP_PCT:.1f}% | RVOL: {MIN_AUTO_RVOL:.2f}x | '
                 f'الوضع: {"Long-Only" if LONG_ONLY else "اتجاهين"} | بدون شرط سيولة.',
                 chat
             )
@@ -689,6 +692,7 @@ def index():
         'long_only': LONG_ONLY,
         'min_score': AUTO_MIN_SCORE,
         'max_stop_pct': MAX_STOP_PCT,
+        'min_auto_rvol': MIN_AUTO_RVOL,
         'entry_band_tol_pct': ENTRY_BAND_TOL_PCT,
         'allow_counter_trend': ALLOW_COUNTER_TREND,
         'max_auto_signals': MAX_AUTO_SIGNALS,
